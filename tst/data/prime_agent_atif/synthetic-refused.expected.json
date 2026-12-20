@@ -1,0 +1,95 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-prime-agent-synthetic-refused",
+ "agent": {
+  "name": "Prime Agent",
+  "version": "1.0.0",
+  "model_name": "PrimeIntellect/INTELLECT-4"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-21T10:59:59.600Z",
+   "source": "user",
+   "message": "Reply with ok.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-refused",
+     "task_id": "task-synthetic-refused-0",
+     "message_id": "msg-synthetic-refused-0",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-21T11:00:00.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "error": {
+      "kind": "infra_error",
+      "message": "502 upstream connect error or disconnect/reset before headers"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-21T11:00:10.000Z",
+   "source": "system",
+   "message": "Your previous turn was interrupted by a transient API error before it finished. The conversation above is intact. Continue the original request from where you stopped, without redoing work that is already complete, and finish it.",
+   "extra": {
+    "agentenv": {
+     "attempt": 2
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-12-21T11:00:10.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "message": "",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "attempt": 2,
+     "error": {
+      "kind": "infra_error",
+      "message": "502 upstream connect error or disconnect/reset before headers"
+     }
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-12-21T11:00:14.500Z",
+   "source": "agent",
+   "message": "502 upstream connect error or disconnect/reset before headers on attempt 2 (attempt 1: 502 upstream connect error or disconnect/reset before headers)",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "attempt": 2,
+     "state": "failed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_steps": 5
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "prime-agent-json/1",
+   "adapter": {
+    "name": "prime-agent-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

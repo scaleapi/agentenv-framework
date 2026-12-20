@@ -1,0 +1,544 @@
+{
+ "scenario": "synthetic-refused",
+ "cli": "0.10.10",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-prime-agent-synthetic-refused",
+    "task_id": "task-synthetic-refused-0",
+    "message_id": "msg-synthetic-refused-0",
+    "agent_name": "Prime Agent",
+    "agent_version": "1.0.0",
+    "agent_model": "PrimeIntellect/INTELLECT-4",
+    "started_at": "2026-12-21T10:59:59.600Z",
+    "inbound": [
+     "Reply with ok."
+    ],
+    "state": "failed",
+    "final": [
+     "502 upstream connect error or disconnect/reset before headers on attempt 2 (attempt 1: 502 upstream connect error or disconnect/reset before headers)"
+    ],
+    "ended_at": "2026-12-21T11:00:14.500Z"
+   },
+   "native": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+     "timestamp": "2026-12-21T11:00:00.000Z",
+     "cwd": "/app"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "user",
+      "content": "Reply with ok.",
+      "timestamp": 1797850800000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": "Reply with ok.",
+      "timestamp": 1797850800000
+     }
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+      "timestamp": 1797850800100
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+      "timestamp": 1797850800100
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+      "timestamp": 1797850800100
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": []
+    },
+    {
+     "type": "session",
+     "version": 3,
+     "id": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+     "timestamp": "2026-12-21T11:00:10.000Z",
+     "cwd": "/app"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "user",
+      "content": "Your previous turn was interrupted by a transient API error before it finished. The conversation above is intact. Continue the original request from where you stopped, without redoing work that is already complete, and finish it.",
+      "timestamp": 1797850810000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": "Your previous turn was interrupted by a transient API error before it finished. The conversation above is intact. Continue the original request from where you stopped, without redoing work that is already complete, and finish it.",
+      "timestamp": 1797850810000
+     }
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+      "timestamp": 1797850810100
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+      "timestamp": 1797850810100
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 0,
+       "cost": {
+        "input": 0.0,
+        "output": 0.0,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0
+       }
+      },
+      "stopReason": "error",
+      "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+      "timestamp": 1797850810100
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": []
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "effort": "high",
+      "session_id": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 502,
+      "outcome": "refused",
+      "started": "2026-12-21T11:00:00.100Z",
+      "timestamp": "2026-12-21T11:00:00.400Z"
+     },
+     "after": 5
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 502,
+      "outcome": "refused",
+      "started": "2026-12-21T11:00:02.100Z",
+      "timestamp": "2026-12-21T11:00:02.400Z"
+     },
+     "after": 5
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 502,
+      "outcome": "refused",
+      "started": "2026-12-21T11:00:04.100Z",
+      "timestamp": "2026-12-21T11:00:04.400Z"
+     },
+     "after": 5
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "session",
+       "version": 3,
+       "id": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+       "timestamp": "2026-12-21T11:00:00.000Z",
+       "cwd": "/app"
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "model_change",
+       "id": "1a2b3c1c",
+       "parentId": null,
+       "timestamp": "2026-12-21T11:00:00.000Z",
+       "provider": "agentenv",
+       "modelId": "PrimeIntellect/INTELLECT-4"
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "thinking_level_change",
+       "id": "1a2b3c1d",
+       "parentId": null,
+       "timestamp": "2026-12-21T11:00:00.000Z",
+       "thinkingLevel": "high"
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c1b",
+       "parentId": null,
+       "timestamp": "2026-12-21T11:00:00.000Z",
+       "message": {
+        "role": "user",
+        "content": "Reply with ok.",
+        "timestamp": 1797850800000
+       }
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c1e",
+       "parentId": "1a2b3c1b",
+       "timestamp": "2026-12-21T11:00:04.400Z",
+       "message": {
+        "role": "assistant",
+        "content": [],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 0,
+         "output": 0,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "totalTokens": 0,
+         "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0
+         }
+        },
+        "stopReason": "error",
+        "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+        "timestamp": 1797850800100
+       }
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "attempt",
+     "record": {
+      "type": "agentenv.attempt",
+      "attempt": 2
+     },
+     "after": 9
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 502,
+      "outcome": "refused",
+      "started": "2026-12-21T11:00:10.100Z",
+      "timestamp": "2026-12-21T11:00:10.400Z"
+     },
+     "after": 14
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 502,
+      "outcome": "refused",
+      "started": "2026-12-21T11:00:12.100Z",
+      "timestamp": "2026-12-21T11:00:12.400Z"
+     },
+     "after": 14
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 502,
+      "outcome": "refused",
+      "started": "2026-12-21T11:00:14.100Z",
+      "timestamp": "2026-12-21T11:00:14.400Z"
+     },
+     "after": 14
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c1f",
+       "parentId": null,
+       "timestamp": "2026-12-21T11:00:10.000Z",
+       "message": {
+        "role": "user",
+        "content": "Your previous turn was interrupted by a transient API error before it finished. The conversation above is intact. Continue the original request from where you stopped, without redoing work that is already complete, and finish it.",
+        "timestamp": 1797850810000
+       }
+      }
+     },
+     "after": 18
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a40-4051-7e83-9b5f-9c0d1e2f3a05",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c20",
+       "parentId": null,
+       "timestamp": "2026-12-21T11:00:14.400Z",
+       "message": {
+        "role": "assistant",
+        "content": [],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 0,
+         "output": 0,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "totalTokens": 0,
+         "cost": {
+          "input": 0.0,
+          "output": 0.0,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0
+         }
+        },
+        "stopReason": "error",
+        "errorMessage": "502 upstream connect error or disconnect/reset before headers",
+        "timestamp": 1797850810100
+       }
+      }
+     },
+     "after": 18
+    }
+   ],
+   "usage": {
+    "tool_call_count": 0
+   }
+  }
+ ]
+}
