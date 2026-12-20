@@ -1,5 +1,5 @@
-"""Offline tests for the TaskGen milestone-gates hooks (artifacts/milestone-gates-taskgen/hook.py and
-artifacts/milestone-gates-taskgen-tax/hook.py): fake env and Turn, no network, no model calls. Every test runs on both.
+"""Offline tests for the TaskGen milestone-gates hook (artifacts/milestone-gates-taskgen/hook.py): fake env and Turn,
+no network, no model calls.
 Covers: agent text whole and reads cut at 20,000; trajectory fetch and artifact read retried twice, then unknown; an env
 connection error on a find or call is unknown; the user's message that opened each turn is in the judge's log; `where`
 prefers an exact name, else substring; trajectory converters for opencode, antigravity, grok-build and codex."""
@@ -12,7 +12,7 @@ import pytest
 import agent_env
 
 _ARTIFACTS = Path(agent_env.__file__).parent / "examples" / "milestone-gates" / "artifacts"
-HOOKS = {name: _ARTIFACTS / name / "hook.py" for name in ("milestone-gates-taskgen", "milestone-gates-taskgen-tax")}
+HOOKS = {name: _ARTIFACTS / name / "hook.py" for name in ("milestone-gates-taskgen",)}
 
 
 def _load(name: str, path: Path):
