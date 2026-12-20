@@ -768,7 +768,8 @@ async def _call(env, spec, call) -> Any:
             if absent:  # v5: a field no result has can never match; the gate can't be checked, it must not fail
                 raise Uncheckable(f"where field(s) {absent} are on none of the {len(value)} results of {call['tool']}")
         value = [item for item in value if all(_where_match(_dig(item, k), v) for k, v in where.items())]
-        exact = [item for item in value if all(_where_exact(_dig(item, k), v) for k, v in where.items())]
+        plain = {k: v for k, v in where.items() if isinstance(v, str)}  # only plain text can match exactly
+        exact = [item for item in value if all(_where_exact(_dig(item, k), v) for k, v in plain.items())] if plain else []
         value = exact or value  # v9: an exact match, when there is one, wins over names that only contain the text
     if call.get("number"):  # a count the tool reports (the first item's field), not the length of a list
         item = value[0] if isinstance(value, list) and value else value
@@ -785,8 +786,8 @@ def _where_match(got: Any, want: Any) -> bool:
 
 
 def _where_exact(got: Any, want: Any) -> bool:
-    """v9: plain text equal to the whole field, ignoring case and surrounding spaces. {"contains": text} never counts
-    as exact, so it keeps every item that contains the text."""
+    """v9: plain text equal to the whole field, ignoring case and surrounding spaces. Only plain-text filters are
+    compared this way; a {"contains": text} filter in the same ``where`` still keeps every item that contains it."""
     return isinstance(want, str) and got is not None and str(got).strip().lower() == want.strip().lower()
 
 
