@@ -1,0 +1,321 @@
+{
+  "_about": "build_config's output for Hermes as shipped, captured before Hermes tuned's settings existed (tuned settings unset); test_tuned.py holds every later build to it byte for byte.",
+  "anthropic/claude-opus-4-7|False": {
+    "model": {
+      "provider": "litellm",
+      "default": "anthropic/claude-opus-4-7"
+    },
+    "providers": {
+      "litellm": {
+        "api": "https://litellm-proxy.ml.scale.com/v1",
+        "transport": "chat_completions",
+        "api_key": "sk-model",
+        "extra_headers": {
+          "x-litellm-tags": "taskId:t-1"
+        }
+      }
+    },
+    "skills": {
+      "external_dirs": [
+        "/skills"
+      ]
+    },
+    "plugins": {
+      "enabled": [
+        "agentenv"
+      ]
+    },
+    "auxiliary": {
+      "background_review": {
+        "enabled": false
+      }
+    },
+    "mcp_servers": {
+      "env": {
+        "url": "https://mcp.example/mcp",
+        "headers": {
+          "X-Key": "k",
+          "AgentEnv-Role": "solver"
+        }
+      }
+    },
+    "agent": {
+      "disabled_toolsets": [
+        "delegation",
+        "cronjob",
+        "web",
+        "search",
+        "browser",
+        "x_search"
+      ]
+    }
+  },
+  "anthropic/claude-opus-4-7|True": {
+    "model": {
+      "provider": "litellm",
+      "default": "anthropic/claude-opus-4-7"
+    },
+    "providers": {
+      "litellm": {
+        "api": "https://litellm-proxy.ml.scale.com/v1",
+        "transport": "chat_completions",
+        "api_key": "sk-model",
+        "extra_headers": {
+          "x-litellm-tags": "taskId:t-1"
+        }
+      }
+    },
+    "skills": {
+      "external_dirs": [
+        "/skills"
+      ]
+    },
+    "plugins": {
+      "enabled": [
+        "agentenv"
+      ]
+    },
+    "auxiliary": {
+      "background_review": {
+        "enabled": false
+      }
+    },
+    "terminal": {
+      "env_passthrough": [
+        "SSL_CERT_FILE",
+        "TZ"
+      ]
+    },
+    "mcp_servers": {
+      "env": {
+        "url": "https://mcp.example/mcp",
+        "headers": {
+          "X-Key": "k",
+          "AgentEnv-Role": "solver"
+        }
+      }
+    },
+    "agent": {
+      "disabled_toolsets": [
+        "delegation",
+        "cronjob",
+        "web",
+        "search",
+        "browser",
+        "x_search"
+      ]
+    }
+  },
+  "openai/gpt-6.2-astra|False": {
+    "model": {
+      "provider": "litellm",
+      "default": "openai/gpt-6.2-astra"
+    },
+    "providers": {
+      "litellm": {
+        "api": "https://litellm-proxy.ml.scale.com/v1",
+        "transport": "chat_completions",
+        "api_key": "sk-model",
+        "extra_headers": {
+          "x-litellm-tags": "taskId:t-1"
+        }
+      }
+    },
+    "skills": {
+      "external_dirs": [
+        "/skills"
+      ]
+    },
+    "plugins": {
+      "enabled": [
+        "agentenv"
+      ]
+    },
+    "auxiliary": {
+      "background_review": {
+        "enabled": false
+      }
+    },
+    "mcp_servers": {
+      "env": {
+        "url": "https://mcp.example/mcp",
+        "headers": {
+          "X-Key": "k",
+          "AgentEnv-Role": "solver"
+        }
+      }
+    },
+    "agent": {
+      "disabled_toolsets": [
+        "delegation",
+        "cronjob",
+        "web",
+        "search",
+        "browser",
+        "x_search"
+      ]
+    }
+  },
+  "openai/gpt-6.2-astra|True": {
+    "model": {
+      "provider": "litellm",
+      "default": "openai/gpt-6.2-astra"
+    },
+    "providers": {
+      "litellm": {
+        "api": "https://litellm-proxy.ml.scale.com/v1",
+        "transport": "chat_completions",
+        "api_key": "sk-model",
+        "extra_headers": {
+          "x-litellm-tags": "taskId:t-1"
+        }
+      }
+    },
+    "skills": {
+      "external_dirs": [
+        "/skills"
+      ]
+    },
+    "plugins": {
+      "enabled": [
+        "agentenv"
+      ]
+    },
+    "auxiliary": {
+      "background_review": {
+        "enabled": false
+      }
+    },
+    "terminal": {
+      "env_passthrough": [
+        "SSL_CERT_FILE",
+        "TZ"
+      ]
+    },
+    "mcp_servers": {
+      "env": {
+        "url": "https://mcp.example/mcp",
+        "headers": {
+          "X-Key": "k",
+          "AgentEnv-Role": "solver"
+        }
+      }
+    },
+    "agent": {
+      "disabled_toolsets": [
+        "delegation",
+        "cronjob",
+        "web",
+        "search",
+        "browser",
+        "x_search"
+      ]
+    }
+  },
+  "gemini/gemini-3-pro|False": {
+    "model": {
+      "provider": "litellm",
+      "default": "gemini/gemini-3-pro"
+    },
+    "providers": {
+      "litellm": {
+        "api": "https://litellm-proxy.ml.scale.com/v1",
+        "transport": "chat_completions",
+        "api_key": "sk-model",
+        "extra_headers": {
+          "x-litellm-tags": "taskId:t-1"
+        }
+      }
+    },
+    "skills": {
+      "external_dirs": [
+        "/skills"
+      ]
+    },
+    "plugins": {
+      "enabled": [
+        "agentenv"
+      ]
+    },
+    "auxiliary": {
+      "background_review": {
+        "enabled": false
+      }
+    },
+    "mcp_servers": {
+      "env": {
+        "url": "https://mcp.example/mcp",
+        "headers": {
+          "X-Key": "k",
+          "AgentEnv-Role": "solver"
+        }
+      }
+    },
+    "agent": {
+      "disabled_toolsets": [
+        "delegation",
+        "cronjob",
+        "web",
+        "search",
+        "browser",
+        "x_search"
+      ]
+    }
+  },
+  "gemini/gemini-3-pro|True": {
+    "model": {
+      "provider": "litellm",
+      "default": "gemini/gemini-3-pro"
+    },
+    "providers": {
+      "litellm": {
+        "api": "https://litellm-proxy.ml.scale.com/v1",
+        "transport": "chat_completions",
+        "api_key": "sk-model",
+        "extra_headers": {
+          "x-litellm-tags": "taskId:t-1"
+        }
+      }
+    },
+    "skills": {
+      "external_dirs": [
+        "/skills"
+      ]
+    },
+    "plugins": {
+      "enabled": [
+        "agentenv"
+      ]
+    },
+    "auxiliary": {
+      "background_review": {
+        "enabled": false
+      }
+    },
+    "terminal": {
+      "env_passthrough": [
+        "SSL_CERT_FILE",
+        "TZ"
+      ]
+    },
+    "mcp_servers": {
+      "env": {
+        "url": "https://mcp.example/mcp",
+        "headers": {
+          "X-Key": "k",
+          "AgentEnv-Role": "solver"
+        }
+      }
+    },
+    "agent": {
+      "disabled_toolsets": [
+        "delegation",
+        "cronjob",
+        "web",
+        "search",
+        "browser",
+        "x_search"
+      ]
+    }
+  }
+}

@@ -221,6 +221,20 @@ async def test_a_task_that_builds_an_atif_copy_is_fed_the_turns_effort_and_herme
 
 
 @pytest.mark.asyncio
+async def test_hermes_tuneds_atif_copy_names_the_level_its_turn_sends(hermes, turns, fed):
+    """Hermes tuned sends a model its family's level of the run's effort (hermes_bridge.EFFORTS): Gemini 4 carbon's
+    high for a run's max, which the copy names, while run_hermes is given the run's own and picks the same."""
+    async with hermes.client() as client:
+        config = {"effort": "max", "model": "gemini-4-carbon", "native_transports": True}
+        (await client.post("/ext/agent-config", json=config)).raise_for_status()
+        (await client.post("/ext/trajectory/prescribe", json={"formats": ["atif/1"]})).raise_for_status()
+        await hermes.send(client, "what is 6*7?")
+
+    assert fed[0] == ("turn", {"type": "start", "effort": "high"})
+    assert [(call["effort"], call["native_transports"]) for call in turns] == [("max", True)]
+
+
+@pytest.mark.asyncio
 async def test_a_task_that_builds_no_atif_copy_is_fed_nothing_beside_its_events(hermes, turns, fed):
     async with hermes.client() as client:
         (await client.post("/ext/trajectory/prescribe", json={"formats": []})).raise_for_status()

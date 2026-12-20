@@ -46,6 +46,7 @@ async def test_hermes_is_told_to_keep_image_bytes_only_when_asked(fake_hermes, f
 async def test_a_turn_runs_in_its_contexts_profile_with_the_endpoint_and_servers_it_was_given(
         monkeypatch, fake_hermes, folders, tmp_path):
     monkeypatch.setenv("LITELLM_BASE_URL", "http://litellm.example")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-test")
     monkeypatch.setenv("LITELLM_EXTRA_HEADERS", json.dumps({"X-Team": "evals", "x-litellm-tags": "taskId:mine"}))
     events: list[dict] = []
 
@@ -66,7 +67,7 @@ async def test_a_turn_runs_in_its_contexts_profile_with_the_endpoint_and_servers
     config = json.loads((home / "config.yaml").read_text())
     assert config["model"] == {"provider": "litellm", "default": "provider/model"}
     assert config["providers"]["litellm"] == {
-        "api": "http://litellm.example/v1", "key_env": "LITELLM_API_KEY", "transport": "chat_completions",
+        "api": "http://litellm.example/v1", "api_key": "sk-test", "transport": "chat_completions",
         # [model.headers], then the run's attribution, its tags joining the configured ones they don't name.
         "extra_headers": {"x-team": "evals", "x-litellm-tags": "taskId:mine,projectId:p-1",
                           "x-litellm-customer-id": "p-1"}}
