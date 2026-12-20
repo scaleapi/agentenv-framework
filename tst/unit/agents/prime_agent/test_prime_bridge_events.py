@@ -133,6 +133,18 @@ def test_a_run_the_bridge_stopped_says_why(stopped, error):
     assert result.error.startswith(error)
 
 
+def test_a_timeout_between_runs_leaves_the_runs_answer_standing():
+    """The CLI holds the turn after the model has answered, for a cell it left running: a timeout then cuts only that
+    cell. One inside a run, or after a run that ended in an error, still fails the run."""
+    answered = r.run_events(SESSION, "go", r.assistant(r.text("Done; the poll reports overnight.")))
+    held = _parse(*answered).result(b"", -9, "timeout", 30)
+    mid_run = _parse(*answered, r.event("agent_start")).result(b"", -9, "timeout", 30)
+    errored = _parse(*r.run_events(SESSION, "go", r.assistant(stop="error"))).result(b"", -9, "timeout", 30)
+
+    assert (held.error, held.response) == (None, "Done; the poll reports overnight.")
+    assert mid_run.error == errored.error == "prime-agent timed out after 30s"
+
+
 def test_the_turn_limit_is_reached_at_the_last_allowed_response_that_asks_for_tools():
     asks = r.assistant(r.tool_call("call_0", "x"))
     events = r.run_events(SESSION, "go", asks)

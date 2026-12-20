@@ -105,7 +105,8 @@ times (2 by default), while its time and turn limit allow. A CLI that prints not
 `AGENT_CLI_INACTIVITY_TIMEOUT_S` (600 by default) in a run of its root loop while no tool call runs is stopped as
 stalled. Between runs it may wait quietly as long as the turn's timeout allows: it holds the turn open for work the
 model started, such as a Python cell auto-backgrounded past its call's wait budget, until that work's notice wakes a
-continuation run. A cancel or a timeout
+continuation run. A timeout that comes then leaves the run's answer standing, since the model has answered; the
+CLI's headless mode would wait on that work without end. A cancel or a timeout
 kills the CLI's process group and every process under it, the kernel's commands included.
 
 **Usage and atif/1.** Each CLI run calls the endpoint through a model relay of its own on loopback (`model_relay.py`,

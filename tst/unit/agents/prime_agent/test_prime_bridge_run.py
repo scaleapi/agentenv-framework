@@ -359,6 +359,20 @@ def test_a_continuation_run_that_goes_quiet_is_killed_as_stalled(cli, monkeypatc
     assert result.error.startswith("prime-agent printed nothing and wrote no session log") and hung[0].killed
 
 
+def test_a_turn_held_for_a_cell_past_its_timeout_answers_and_kills_the_cli(cli, monkeypatch):
+    """A cell the model left polling may never end, and the headless CLI holds the turn for it without end: the turn's
+    timeout ends the wait, kills the CLI and answers with what the model said."""
+    queue, _ = cli
+    monkeypatch.setattr(prime_bridge, "_INACTIVITY_TIMEOUT_S", 0.2)
+    held: list[FakeCLI] = []
+    queue.append(lambda run: held.append(FakeCLI(_answer("Approved; the poll reports overnight."), hang=True))
+                 or held[-1])
+
+    result, _ = _run(model=I4, timeout_s=1)
+
+    assert (result.error, result.response) == (None, "Approved; the poll reports overnight.") and held[0].killed
+
+
 def test_structured_output_is_asked_for_in_the_system_prompt_and_held_to_the_schema(cli):
     queue, started = cli
     schema = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}

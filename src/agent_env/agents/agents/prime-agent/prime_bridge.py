@@ -1072,7 +1072,8 @@ class EventParser:
     holds the turn open, printing nothing, for work the model started, a Python cell it auto-backgrounded past its
     call's wait budget or a subagent, until that work's notice wakes a continuation run or nothing is left and it
     exits (crates/pa-cli/src/print_rlm.rs ``has_unsettled_rlm_work``). No model call of the root's is in flight then,
-    so only the turn's timeout bounds the wait."""
+    so only the turn's timeout bounds the wait, and a timeout that comes then leaves the run's answer standing: the
+    model has answered, and only work it left running, which the headless CLI would wait on without end, is cut."""
 
     # A failed run's error is the end of its stderr, up to this many characters; the log line carries a shorter cut.
     STDERR_ERROR_CHARS = 600
@@ -1098,6 +1099,11 @@ class EventParser:
         """Whether the CLI may rightly print nothing for now: a tool call or a compaction runs, or the root loop is
         between runs."""
         return self.tools_running() or self._between_runs
+
+    def answered(self) -> bool:
+        """Whether the root loop is between runs and its last run ended in an answer, not an error."""
+        answer = self._answer()
+        return self._between_runs and answer is not None and answer.get("stopReason") not in ("error", "aborted")
 
     def limited(self) -> bool:
         """Whether the root loop has made its last allowed response and that response asked for tools, so the next
@@ -1153,8 +1159,11 @@ class EventParser:
         error: str | None = None
         failure: str | None = None
         answer = self._answer()
-        if stopped == "timeout":
+        if stopped == "timeout" and not self.answered():
             error = f"prime-agent timed out after {timeout_s:.0f}s"
+        elif stopped == "timeout":
+            logger.warning(f"prime-agent's turn reached its {timeout_s:.0f}s timeout between runs of its root loop, "
+                           "held open for work the model left running; the run's answer stands")
         elif stopped == "stall":
             error = (f"prime-agent printed nothing and wrote no session log for {_INACTIVITY_TIMEOUT_S}s in a run "
                      "with no tool call running (stalled, likely a hung model call)")
