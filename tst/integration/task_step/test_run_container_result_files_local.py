@@ -20,6 +20,7 @@ from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier 
     RunContainerUnitTestsVerifierTaskStep,
 )
 from tst.util.capabilities import missing_capability_reason
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -52,8 +53,7 @@ async def _container(before=None, user="0"):
     container = sandbox.scoped_name(f"tests-{uuid.uuid4().hex[:8]}")
     name = container.removesuffix(f"-{sandbox.sandbox_id}")
     try:
-        subprocess.run(["docker", "run", "-d", "--user", user, "--name", container, IMAGE, "sleep", "infinity"],
-                       check=True, capture_output=True)
+        docker_cli("run", "-d", "--user", user, "--name", container, IMAGE, "sleep", "infinity", check=True, text=False)
         if before:
             subprocess.run(["docker", "exec", container, "sh", "-c", before], check=True, capture_output=True)
         yield TaskStepContext(
@@ -190,8 +190,7 @@ async def test_hidden_tests_of_a_grading_container_never_reach_the_agents(local_
     async with _container() as (context, agents):
         grader = f"grader-{uuid.uuid4().hex[:8]}"
         scoped = _scoped(context, grader)
-        subprocess.run(["docker", "run", "-d", "--name", scoped, IMAGE, "sleep", "infinity"], check=True,
-                       capture_output=True)
+        docker_cli("run", "-d", "--name", scoped, IMAGE, "sleep", "infinity", check=True, text=False)
         context.metadata["deployed_docker_containers"].append({"container_name": grader, "sandbox_name": "box"})
         try:
             await _tests(grader, "bash /tests/test.sh", reward_paths=["/tmp/verifier/reward.txt"],

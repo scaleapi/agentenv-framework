@@ -17,6 +17,7 @@ from agent_env.env.envs.computer.utils.android_emulator import (layout, librarie
                                                                 unpack_deb, unzip)
 from agent_env.env.envs.computer.utils.pinned import fetched
 from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
+from tst.util.docker_cli import docker_cli
 
 SDK = "https://dl.google.com/android/repository/"
 UBUNTU = "public.ecr.aws/docker/library/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c"
@@ -158,9 +159,8 @@ def _as_root(member: tarfile.TarInfo) -> tarfile.TarInfo:
 
 def _image(tag: str, dockerfile: str, context: Path, *args: str) -> str:
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
-        built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
-                                f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context)],
-                               input=dockerfile, text=True, capture_output=True)
+        built = docker_cli("build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
+                           f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context), input=dockerfile)
         if built.returncode:
             raise RuntimeError(f"building {tag} failed:\n{built.stderr}")
     return tag

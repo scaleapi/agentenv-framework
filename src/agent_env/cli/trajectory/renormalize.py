@@ -24,8 +24,9 @@ def renormalize(instance_id: str, agent_version: int | None, sandbox_type: str |
     its native records give. Each is redacted as an export is, checked, and stored beside the run's native copies under
     `renormalized/<attempt>/`, one folder per run of this command, with every context's outcome recorded beside it;
     `agent-env trajectory export INSTANCE_ID --renormalized <attempt>`, which this prints, writes that attempt's
-    documents out, and `--renormalized latest` the newest attempt's. An always_on wake's prompt is kept as its step
-    kept it, each text part cut to 4,000 characters. Exits 1 when a context was refused, failed or didn't check."""
+    documents out, and `--renormalized latest` the newest attempt's. An always_on turn's prompt, which its step kept
+    with each text part cut to 4,000 characters, is whole again from the run's stored timeline; a turn the timeline
+    doesn't give keeps its cut prompt, and is named. Exits 1 when a context was refused, failed or didn't check."""
     try:
         instance = get_task_instance_store().get(instance_id)
     except NotFoundError:
@@ -40,6 +41,12 @@ def renormalize(instance_id: str, agent_version: int | None, sandbox_type: str |
                    f"{entry.status}{f' ({detail})' if detail else ''}"
                    f"{f', adapter {entry.adapter_version}' if entry.adapter_version else ''}"
                    f"{f', redacted {redacted}' if redacted else ''}")
+        for cut in entry.prompts_cut:
+            click.echo(f"  turn {cut['turn']}'s prompt is cut, as its step kept it: {cut['reason']}")
+        if entry.prompts_joined:
+            click.echo(f"  turn{'s' if len(entry.prompts_joined) != 1 else ''} "
+                       f"{', '.join(map(str, entry.prompts_joined))}: the prompt's text is one part, as the run's "
+                       "timeline keeps it")
     for entry in refused:
         click.echo(f"{entry.agent}{f', context {entry.context_id}' if entry.context_id else ''}: refused: "
                    f"{entry.reason}", err=True)

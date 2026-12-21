@@ -12,6 +12,7 @@ import pytest
 
 from agent_env.artifact import DockerImageArtifact
 from agent_env.config import get_config
+from tst.util.docker_cli import docker_cli
 
 # Builds a real Docker image, uploads ~70 MB to the object store, pushes to the image store (~80s each).
 pytestmark = [pytest.mark.int_test_slow]
@@ -33,11 +34,8 @@ class TestDockerImageArtifact:
     def test_put_creates_artifact(self):
         """Test that put() creates an artifact from a local Docker image."""
         # Build the test image
-        subprocess.run(
-            ["docker", "build", "-f", str(TEST_DATA_DIR / "email_mcp" / "Dockerfile"),
-             "-t", "test-email-mcp", str(TEST_DATA_DIR)],
-            check=True,
-        )
+        docker_cli("build", "-f", str(TEST_DATA_DIR / "email_mcp" / "Dockerfile"),
+             "-t", "test-email-mcp", str(TEST_DATA_DIR), check=True, text=False)
 
         artifact_id = _unique_id("docker_image")
         artifact = DockerImageArtifact.put(
@@ -58,11 +56,8 @@ class TestDockerImageArtifact:
         """Test that load() returns tar.gz that can be imported back into Docker."""
         # Build and put with a unique local tag (put() retags it for the image store).
         local_tag = f"test-email-mcp-load-{uuid.uuid4().hex[:8]}"
-        subprocess.run(
-            ["docker", "build", "-f", str(TEST_DATA_DIR / "email_mcp" / "Dockerfile"),
-             "-t", local_tag, str(TEST_DATA_DIR)],
-            check=True,
-        )
+        docker_cli("build", "-f", str(TEST_DATA_DIR / "email_mcp" / "Dockerfile"),
+             "-t", local_tag, str(TEST_DATA_DIR), check=True, text=False)
         artifact = DockerImageArtifact.put(
             id=_unique_id("docker_load"),
             description="Test load",

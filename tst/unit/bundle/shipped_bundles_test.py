@@ -52,7 +52,8 @@ def test_the_shipped_aliases_are_agent_envs_alone_and_claude_code_names_the_defa
         "browser-use": "@local/agentenv-framework/agents/browser-use",
         "antigravity": "@local/agentenv-framework/agents/antigravity",
         "grok-build": "@local/agentenv-framework/agents/grok-build",
-        "muse-code": "@local/agentenv-framework/agents/muse-code"}
+        "muse-code": "@local/agentenv-framework/agents/muse-code",
+        "prime-agent": "@local/agentenv-framework/agents/prime-agent"}
     assert table.target("claude-code").target_id == get_config().get_default_a2a_agent_id()
 
 

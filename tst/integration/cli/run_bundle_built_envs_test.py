@@ -16,7 +16,6 @@ import hashlib
 import json
 import logging
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -34,6 +33,7 @@ from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing
 from agent_env.task import Task
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
@@ -591,7 +591,7 @@ ECHO = REPO / "src" / "agent_env" / "examples" / "echo-mcp"
 def _store_echo_server() -> None:
     """The echo example's MCP server, built and put under bare ids, as a registry holds it."""
     tag = "bundle-import-echo:test"
-    build = subprocess.run(["docker", "build", "-t", tag, str(ECHO / "envs" / "echo")], capture_output=True, text=True)
+    build = docker_cli("build", "-t", tag, str(ECHO / "envs" / "echo"))
     assert build.returncode == 0, build.stderr[-2000:]
     image = DockerImageArtifact.put("echo-server-image", description="echo server", image_name=tag)
     MCPServerEnv.put(id="echo-server", docker_image_artifact=image, environment_name="echo")
