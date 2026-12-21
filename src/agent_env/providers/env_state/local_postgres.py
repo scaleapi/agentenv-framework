@@ -29,7 +29,7 @@ from agent_env.env.envs.service_db import (
     PGWEB_SERVICE_NAME,
     SERVICE_DB_PORT,
 )
-from agent_env.env.topology import ENV_NETWORK
+from agent_env.providers.env_providers.constants import ENV_NETWORK
 from agent_env.providers.env_state.env_state_provider import (
     DatabaseStateProvider,
     DEFAULT_STATE_TTL_SECONDS,

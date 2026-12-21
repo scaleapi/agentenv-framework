@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Optional, Self, TYPE_CHECKING
 
-from agent_env.env.topology import ENV_NETWORK
+from agent_env.providers.env_providers.constants import ENV_NETWORK
 from agent_env.plugins import _registration
 
 if TYPE_CHECKING:

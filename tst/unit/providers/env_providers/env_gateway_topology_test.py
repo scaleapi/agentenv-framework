@@ -2,21 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
 
+from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.envs.service_db import ServiceDBConfig
+from agent_env.env.gateway import GatewayMode
 from agent_env.providers.env_providers import env_gateway_provider
 from agent_env.providers.env_providers.env_gateway_provider import (
     EnvironmentGatewayProvider,
     MCPServerConfig,
     WebsiteConfig,
 )
-from agent_env.providers.env_state import LocalPostgresStateProvider
+from agent_env.providers.env_state import DatabaseStateProvider, LocalPostgresStateProvider
 from tst.util.sandbox_providers import mock_provider
 
 ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db", "@sidecars"], "dev": ["shell", "github"]}}
@@ -24,7 +26,6 @@ ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db", "@sideca
 
 def _compose(topology: dict | None, *, sites: bool = False, browser: bool = False) -> dict:
     provider = EnvironmentGatewayProvider()
-    provider._topology = topology
     servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("slack", "github", "shell")]
     if browser:
         servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=("website-network",)))
@@ -32,7 +33,7 @@ def _compose(topology: dict | None, *, sites: bool = False, browser: bool = Fals
     return yaml.safe_load(provider.create_docker_compose(
         mcp_servers=servers, website_configs=websites,
         state_provider=LocalPostgresStateProvider(service_db_config=ServiceDBConfig(db_web_image="pgweb", db_mcp_image="db-mcp")),
-        state_instance=LocalPostgresStateProvider.default_instance(),
+        state_instance=LocalPostgresStateProvider.default_instance(), topology=topology,
     ))
 
 
@@ -112,10 +113,10 @@ class _OldStore(LocalPostgresStateProvider):
 
 def _compose_on(store, topology):
     provider = EnvironmentGatewayProvider()
-    provider._topology = topology
     servers = [MCPServerConfig(image="mcp-shell", environment_name="shell"),
                MCPServerConfig(image="mcp-github", environment_name="github")]
-    return provider.create_docker_compose(mcp_servers=servers, state_provider=store, state_instance=store.default_instance())
+    return provider.create_docker_compose(mcp_servers=servers, state_provider=store, state_instance=store.default_instance(),
+                                          topology=topology)
 
 
 def test_a_store_that_cant_take_the_segments_networks_is_named_when_they_move_its_containers():
@@ -198,3 +199,36 @@ def test_a_server_config_still_takes_the_networks_it_took_before_segments():
     assert MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=["website-network"]).is_website_browser
     with pytest.raises(ValueError, match="the env's topology places a server in any other network"):
         MCPServerConfig(image="mcp-shell", environment_name="shell", networks=("env-network", "website-network"))
+
+
+def _loadable(image_name: str) -> DockerImageArtifact:
+    return DockerImageArtifact(id=image_name, description="d", image_name=image_name,
+                               tar_gz_object_url="s3://bucket/image.tar.gz")
+
+
+def test_a_vm_deploy_hands_the_envs_topology_to_its_compose_file_and_its_schemas():
+    gp = EnvironmentGatewayProvider()
+    gp._topology = ISOLATED
+    gp._state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock())
+    gp._state_instance = MagicMock()
+    rendered = {}
+
+    class _Stop(Exception):
+        """Abort at compose up, once the compose file is rendered."""
+
+    def compose(**kwargs):
+        rendered.update(kwargs)
+        return "services: {}"
+
+    servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("github", "shell")]
+    with patch("agent_env.env.env.Env.get", return_value=MagicMock(docker_image_artifact=_loadable("gw"))), \
+         patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
+         patch.object(gp, "create_docker_compose", side_effect=compose), \
+         patch.object(gp, "_compose_up", side_effect=_Stop), pytest.raises(_Stop):
+        asyncio.run(gp._deploy_via_vm(
+            sandbox_provider=MagicMock(create_vm=AsyncMock(return_value=AsyncMock())), mcp_servers=servers,
+            mcp_server_images=[_loadable(f"mcp-{s.environment_name}") for s in servers], gateway_port=18765,
+            website_configs=None, website_images=None, gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60,
+            disk_size_gb=10))
+    assert rendered["topology"] == ISOLATED
+    gp._state_provider.prepare.assert_awaited_once_with(["github"], instance=gp._state_instance)

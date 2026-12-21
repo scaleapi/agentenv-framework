@@ -63,13 +63,16 @@ from agent_env.env.envs.service_db import (
     PGWEB_SERVICE_NAME,
 )
 from agent_env.env.envs.computer.utils.boot import control_token as new_control_token
+from agent_env.providers.env_providers import gateway_topology
 from agent_env.providers.env_providers.constants import (
     AGENT_ENV_WEBSITE_BACKEND_PORT,
     AGENT_ENV_WEBSITE_BACKEND_SUFFIX,
     AGENT_ENV_WEBSITE_FRONTEND_SUFFIX,
     AGENT_ENV_WEBSITE_HEALTH_PATH,
+    ENV_NETWORK,
     GATEWAY_SERVICE_NAME,
     GATEWAY_SERVICE_NAMES,
+    SITES_NETWORK,
 )
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
@@ -111,8 +114,8 @@ logger = logging.getLogger(__name__)
 
 _TRAJECTORY_READ_ATTEMPTS = 3
 
-_ENV_NETWORK = env_topology.ENV_NETWORK
-_SITES_NETWORK = env_topology.SITES_NETWORK
+_ENV_NETWORK = ENV_NETWORK
+_SITES_NETWORK = SITES_NETWORK
 # A gateway deploy's website browser when its caller names none: the run's, for one with websites.
 _THE_RUNS = object()
 
@@ -348,35 +351,36 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         except Exception as e:
             logger.warning(f"Failed to install changelog triggers for schema '{environment_name}': {type(e).__name__}: {e}")
 
-    def _all_environments(self, mcp_servers, website_configs) -> list[str]:
+    def _all_environments(self, mcp_servers, website_configs, topology: dict | None = None) -> list[str]:
         """The DB-client services (one schema each) for a deploy: the MCP servers other than the website browser,
         and the website backends, that share a segment with the database, deduped. This is the authoritative list: it drives the rendered compose,
         the local store's schemas and the state provider's ``prepare``."""
-        placement = self._placement(mcp_servers, website_configs)
+        placement = self._placement(mcp_servers, website_configs, topology=topology)
         return list(dict.fromkeys(
             [s.environment_name for s in mcp_servers if placement.server_gets_schema(s.environment_name)]
             + [wc.environment_name for wc in (website_configs or []) if placement.site_gets_schema(wc.environment_name)]
         ))
 
     def _placement(self, mcp_servers: list[MCPServerConfig], website_configs: list[WebsiteConfig] | None = None,
-                   sidecars: list[SidecarConfig] | None = None, *, store_in_stack: bool = True) -> env_topology.Placement:
+                   sidecars: list[SidecarConfig] | None = None, *, topology: dict | None,
+                   store_in_stack: bool = True) -> gateway_topology.Placement:
         browser = next((s.environment_name for s in mcp_servers if s.is_website_browser), None)
-        stack = env_topology.Stack(
+        stack = gateway_topology.Stack(
             servers=tuple(s.environment_name for s in mcp_servers if not s.is_website_browser),
-            sites=tuple(env_topology.Site(
+            sites=tuple(gateway_topology.Site(
                 name=wc.environment_name, backend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_BACKEND_SUFFIX}",
                 frontend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_FRONTEND_SUFFIX}" if wc.frontend_image else None,
                 live=wc.live) for wc in (website_configs or [])),
             browser=browser, sidecars=tuple(sc.environment_name for sc in (sidecars or [])),
             store_in_stack=store_in_stack,
         )
-        return env_topology.realize(self._topology, stack)
+        return gateway_topology.realize(topology, stack)
 
     def _placed_store(self, mcp_servers, website_configs, sidecars, state_provider, state_instance, *,
-                      host_port, host_ips) -> tuple[list[str], env_topology.Placement]:
-        names = self._all_environments(mcp_servers, website_configs)
+                      host_port, host_ips, topology: dict | None) -> tuple[list[str], gateway_topology.Placement]:
+        names = self._all_environments(mcp_servers, website_configs, topology)
         lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port, host_ips=host_ips)
-        placement = self._placement(mcp_servers, website_configs, sidecars, store_in_stack=bool(lines))
+        placement = self._placement(mcp_servers, website_configs, sidecars, topology=topology, store_in_stack=bool(lines))
         if placement.db_networks != (_ENV_NETWORK,) and lines:
             try:
                 lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
@@ -405,10 +409,12 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         external_children: tuple[ExternalChild, ...] = (),
         control_token: str | None = None,
         require_role_tokens: bool = False,
+        topology: dict | None = None,
     ) -> str:
         """Generate docker-compose.yml content for a gateway deployment onto a VM/laptop/arbitrary machine.
 
-        Supports MCP servers, websites, or both. The gateway receives WEBSITE_URLS env var for discovery.
+        Supports MCP servers, websites, or both. The gateway receives WEBSITE_URLS env var for discovery. ``topology``
+        is the env's (``MultiEnv.topology``), which places every service on its segments' networks; None is the default.
 
         Args:
             mcp_servers: List of MCP server configurations for internal servers.
@@ -510,7 +516,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         lines = ["services:"]
 
         store_lines, placement = self._placed_store(mcp_servers, website_configs, sidecars, state_provider,
-                                                    state_instance, host_port=host_port, host_ips=host_ips)
+                                                    state_instance, host_port=host_port, host_ips=host_ips,
+                                                    topology=topology)
         for warning in placement.warnings:
             logger.warning("topology: %s", warning)
         lines.extend(store_lines)
@@ -987,7 +994,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         # remote/external stores create schemas here.
         if self._state_provider is not None:
             await self._state_provider.prepare(
-                self._all_environments(mcp_servers, website_configs), instance=state_instance
+                self._all_environments(mcp_servers, website_configs, self._topology), instance=state_instance
             )
 
         compose = functools.partial(
@@ -1005,6 +1012,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             extra_hosts=sandbox.extra_hosts,
             mcp_server_name=mcp_server_name,
             control_token=control_token,
+            topology=self._topology,
             require_role_tokens=require_role_tokens,
         )
         compose_content = compose()
@@ -1166,7 +1174,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             # no-ops (its servicedb init runs above); remote/external stores create schemas here.
             if self._state_provider is not None:
                 await self._state_provider.prepare(
-                    self._all_environments(mcp_servers, None), instance=state_instance
+                    self._all_environments(mcp_servers, None, self._topology), instance=state_instance
                 )
 
             sidecar_specs = (
@@ -1516,7 +1524,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             LocalPostgresStateProvider,
         )
 
-        environment_names = self._all_environments(mcp_servers, website_configs)
+        environment_names = self._all_environments(mcp_servers, website_configs, self._topology)
         provider = self._state_provider  # set by _deploy_gateway
         assert isinstance(provider, LocalPostgresStateProvider)
         spec = provider.store_spec(environment_names)
