@@ -1,4 +1,5 @@
 # The image installs the newest agentenv-framework-protocol at or above this floor; a release doesn't pin it, so the
-# image is built again only when this folder changes. The floor is the first whose proxy gives each turn's counts by
-# the model each recorded call named (Usage.models); raise it when the agent needs a newer protocol.
-agentenv-framework-protocol[agent]>=0.1.643
+# image is built again only when this folder changes. The floor is the first whose proxy offers atif/1, its adapter
+# reached through the trajectory extension's convert with no task running; raise it when the agent needs a newer
+# protocol.
+agentenv-framework-protocol[agent]>=0.1.727
