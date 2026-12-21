@@ -766,11 +766,13 @@ class PromptAgentTaskStep(TaskStep):
         if checkpoints.enabled(context, self.checkpoint_turns):
             unsaveable = [a.agent_name for a, _, _ in session_agents if not checkpoints.can_snapshot(a)]
             triggers = checkpoints.registered_triggers(context)
-            if unsaveable or triggers or atif_copies.replaces_native:
+            copied = atif_copies.replaces_native or (sim is not None and sim.trajectories.replaces_native)
+            if unsaveable or triggers or copied:
                 why = (f"no snapshot/v1 on {unsaveable}" if unsaveable else
                        f"the run registers triggers ({triggers}), whose state a checkpoint can't keep" if triggers else
-                       "the run's atif/1 copies replace native trajectories, and a turn's copy is read only once the "
-                       "conversation ends, so a checkpoint has no trajectory of the turns before it")
+                       "the run's atif/1 copies replace native trajectories (the agent's or its user sim's), and a "
+                       "copy is read only once the conversation ends, so a checkpoint has no trajectory of the turns "
+                       "before it")
                 logger.warning(f"prompt_agent '{self.id}': checkpoints are off: {why}")
                 context.metadata.setdefault(checkpoints.CHECKPOINTS_KEY, {})[self.id] = {"disabled": why}
             else:
@@ -1030,10 +1032,9 @@ class PromptAgentTaskStep(TaskStep):
                     stop_copies()
                     raise
         try:
-            for index, url in (await atif_copies.join()).items():
+            urls, *_ = await asyncio.gather(atif_copies.join(), *([sim.settle()] if sim is not None else []))
+            for index, url in urls.items():
                 per_turn_trajectory_urls[index] = url
-            if sim is not None:
-                await sim.settle()
         finally:
             stop_copies()
 
@@ -1586,7 +1587,7 @@ class _UserSide:
         term = turn.reply
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         return {"text": raw, "structured": term.structured_output if isinstance(term.structured_output, dict) else None,
-                **await self._built_in.trajectories.read(turn.task_id, message_id, _USER_SIM_TRAJECTORY_FETCH_SECONDS)}
+                **await self._built_in.trajectories.read(turn.task_id, message_id, TRAJECTORY_FETCH_SECONDS)}
 
     async def triggers(self, number: int, solver_message: str) -> Optional[dict]:
         """Agent triggers alone: their answer, recorded as ``ask`` records it, or None, recording nothing."""
@@ -1930,7 +1931,7 @@ class _BuiltInUserSim:
     async def settle(self) -> None:
         """Once the user sim calls' copies are stored, each read stored again with their urls and records, which its
         summary has now; the store is write-once, so the read as first stored stays at its own key."""
-        if not await self.trajectories.settle(_USER_SIM_TRAJECTORY_FETCH_SECONDS):
+        if not await self.trajectories.settle(TRAJECTORY_FETCH_SECONDS):
             return
         for summary, full in self._reads:
             if "object_url" not in summary:
@@ -1945,8 +1946,8 @@ class _BuiltInUserSim:
                 summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
 
 
-# How long one user sim trajectory fetch may take, as in always_on.
-_USER_SIM_TRAJECTORY_FETCH_SECONDS = 120.0
+#: How long a trajectory read may take: a native fetch, or the wait at a step's end for the atif/1 copies still going.
+TRAJECTORY_FETCH_SECONDS = 120.0
 #: How long an agent may take to answer a trajectory prescription, and how often one that can't be reached is tried,
 #: the wait growing by this many seconds each time.
 _PRESCRIBE_TIMEOUT_SECONDS = 30.0
@@ -2114,6 +2115,11 @@ class UserSimTrajectories:
         for index, into, at in self._fills:
             into[at] = urls.get(index)
         return bool(self._fills)
+
+    @property
+    def replaces_native(self) -> bool:
+        """Whether each call's trajectory is its atif/1 copy, read once the call ends but stored only by ``settle``."""
+        return self._copies.replaces_native
 
     def cancel(self) -> None:
         self._copies.cancel()

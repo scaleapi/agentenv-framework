@@ -178,6 +178,7 @@ from agent_env.task_step.task_steps.notification_delivery import delivered_parts
 from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_turn_error
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
 from agent_env.task_step.task_steps.prompt_agent import (
+    TRAJECTORY_FETCH_SECONDS,
     PromptAgentTaskStep,
     UserSimTrajectories,
     fetch_native_trajectory,
@@ -221,10 +222,10 @@ CONTACT_TIMEOUT_DEFAULT_SECONDS = 120.0
 CONTACT_GRACE_SECONDS = 30.0
 # The hard caps that bound one turn of the loop (wake_reserve_seconds adds them up): past an agent's or user sim's turn
 # limit, how long send_and_wait's own retries and polls still get before the turn is cut off; how long a trajectory
-# fetch may take; how many user sim turns one read may take; and what the step's own gateway and store calls (takes,
-# changes, the chat, clock reads) are allowed per wake and per read, beyond which the loop's turn is cut off.
+# fetch may take (prompt_agent's TRAJECTORY_FETCH_SECONDS); how many user sim turns one read may take; and what the
+# step's own gateway and store calls (takes, changes, the chat, clock reads) are allowed per wake and per read, beyond
+# which the loop's turn is cut off.
 TURN_GRACE_SECONDS = 60.0
-TRAJECTORY_FETCH_SECONDS = 120.0
 READ_ASKS = 2
 GATEWAY_ALLOWANCE_SECONDS = 300.0
 # At the end, how long taking the agent's messages no turn took may take (the run's record comes first).
@@ -1651,19 +1652,25 @@ class _Run:
 
     async def _settle_copies(self) -> None:
         """Each copied turn's url and record, and its timeline events' too, once its copy is stored, and each copied
-        user sim call's in its read's event: the copies still going get one fetch cap more (TRAJECTORY_FETCH_SECONDS),
-        none when the step is being cancelled, and one still going then has no url."""
+        user sim call's in its read's event: the copies still going, the agent's and the user sim's alike, get one
+        fetch cap more (TRAJECTORY_FETCH_SECONDS), none when the step is being cancelled, and one still going then has
+        no url."""
         task = asyncio.current_task()
         timeout = 0 if task is not None and task.cancelling() else TRAJECTORY_FETCH_SECONDS
-        if self.user_sim_trajectories is not None:
-            await self.user_sim_trajectories.settle(timeout)
+
+        async def agent_copies() -> dict[int, Optional[str]]:
+            if self.copies is None:
+                return {}
+            try:
+                return await self.copies.join(timeout=timeout)
+            except Exception as e:  # the record matters more than this part of it
+                logger.warning(f"always_on: the agent's atif/1 copies could not be joined: {type(e).__name__}: {e}")
+                return {}
+
+        user_sim = [self.user_sim_trajectories.settle(timeout)] if self.user_sim_trajectories is not None else []
+        urls, *_ = await asyncio.gather(agent_copies(), *user_sim)
         if self.copies is None:
             return
-        try:
-            urls = await self.copies.join(timeout=timeout)
-        except Exception as e:  # the record matters more than this part of it
-            logger.warning(f"always_on: the agent's atif/1 copies could not be joined: {type(e).__name__}: {e}")
-            urls = {}
         for index, url in urls.items():
             self.per_turn_trajectory_urls[index] = url
         for event in self.timeline:

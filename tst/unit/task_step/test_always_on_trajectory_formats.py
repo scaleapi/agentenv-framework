@@ -14,6 +14,7 @@ from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps import prompt_agent as pa
 from agent_env.task_step.task_steps.prompt_agent import StoredTrajectory
 from tst.unit.task_step.always_on_harness import SOLVER, Rig
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _opened_once_both_wait
 
 pytestmark = pytest.mark.usefixtures("local_stores")
 
@@ -385,3 +386,27 @@ async def test_a_user_sim_copy_still_going_when_the_run_is_stopped_before_it_set
         await asyncio.sleep(0)
 
     assert "user-1" in seen["cancelled"] and "user-1" not in seen["copies"]
+
+
+@pytest.mark.asyncio
+async def test_the_agent_s_and_the_user_sim_s_copies_still_going_when_the_run_ends_are_waited_on_side_by_side(
+        monkeypatch, tmp_path):
+    gate = asyncio.Event()
+    seen = _reads(monkeypatch, gate=gate)
+    monkeypatch.setattr(ao, "TRAJECTORY_FETCH_SECONDS", 5)
+    joining, waiting = atif_copies.AtifCopies.join, set()
+
+    async def join(self, timeout=None):
+        waiting.add(self._agent.agent_name)
+        return await joining(self, timeout)
+
+    monkeypatch.setattr(atif_copies.AtifCopies, "join", join)
+    rig = _asking_rig(monkeypatch, tmp_path)
+    await rig.arm()
+    opener = asyncio.create_task(_opened_once_both_wait(gate, waiting, {"solver", "user-sim"}))
+
+    context = await asyncio.wait_for(rig.run(rig.step(), _offering(rig, prescribed=True, user_sim=TRAJECTORY)), 20)
+
+    assert await opener == {"solver", "user-sim"}
+    [read] = _sim_reads(rig, context)
+    assert read["user_sim_trajectory_urls"] == [SIM_DOCUMENT] and "user-1" in seen["copies"]

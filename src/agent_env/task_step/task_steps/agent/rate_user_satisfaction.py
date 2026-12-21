@@ -64,12 +64,16 @@ from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_tur
 from agent_env.task_step.task_steps.always_on import (
     ERROR_ENDS,
     READ_ASKS,
-    TRAJECTORY_FETCH_SECONDS,
     TURN_GRACE_SECONDS,
     AlwaysOnTaskStep,
 )
 from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, record_ended_on_agent_failure
-from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep, UserSimTrajectories, is_prompt_step
+from agent_env.task_step.task_steps.prompt_agent import (
+    TRAJECTORY_FETCH_SECONDS,
+    PromptAgentTaskStep,
+    UserSimTrajectories,
+    is_prompt_step,
+)
 from agent_env.task_step.usage import StepUsage
 
 logger = logging.getLogger(__name__)

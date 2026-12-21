@@ -153,7 +153,7 @@ or one of them only where it is used.
   `website_browser_env_id`) beat both. A multi env's `browser_envs` names its own website browser instead, `[]` none.
 - `[trajectories] formats`: the trajectory formats beside native, such as `atif/1`, that a run prescribes to each
   agent whose trajectory it reads (prompt_agent and always_on call the trajectory extension's `prescribe` on the agent
-  they prompt before its conversation starts); a run's `user_overrides.trajectory_formats` beats it. None by default,
+  they prompt, and on the user sim they play, before its conversation starts); a run's `user_overrides.trajectory_formats` beats it. None by default,
   so an agent builds native only, and an `atif/1` read of a conversation not prescribed it is refused
   (`format_not_prescribed`). A prompt step or always_on step of a run that prescribes `atif/1` reads each turn's copy
   off the turn's path once the turn ends (always_on fills in each turn's url, record and timeline fields when its run
@@ -164,7 +164,10 @@ or one of them only where it is used.
   earlier document names the next in `continued_trajectory_ref`. Each turn's record says how its copy checked
   (`AtifRecord`: `valid`, `invalid`, `newer`, `unavailable`), and a copy never fails the run. When the agent offers
   atif/1 the copy is the turn's trajectory, labelled `atif/1` in its `TurnTrajectory`, and a turn whose copy can't be
-  had, or whose copy's media didn't all arrive, has its native trajectory read in its place. Judges read each turn's trajectory by its label
+  had, or whose copy's media didn't all arrive, has its native trajectory read in its place. Each call to a user sim
+  (prompt_agent's built-in one, always_on's, `rate_user_satisfaction`'s ask) gets its copy the same way, stored under
+  the user sim's name (`prompt_agent.UserSimTrajectories`), its record beside its url (`user_sim_trajectories`), and
+  no judge reads them. Judges read each turn's trajectory by its label
   (`verifiers/judge_utils/atif_turns.py`): an `atif/1` turn as its own A2A task cut out of the document
   (`agentenv_protocol.atif.task_document`), its media read from the document's `media/` and checked against their
   names, any other turn as native; always_on's judge stages an `atif/1` wake from that task's events

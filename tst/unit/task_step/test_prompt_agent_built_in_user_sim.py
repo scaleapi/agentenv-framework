@@ -838,7 +838,7 @@ async def test_a_user_sim_copy_still_going_when_the_step_ends_is_left_without_a_
         monkeypatch):
     Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
     seen = _trajectory_reads(monkeypatch, asyncio.Event())
-    monkeypatch.setattr(pa, "_USER_SIM_TRAJECTORY_FETCH_SECONDS", 0.05)
+    monkeypatch.setattr(pa, "TRAJECTORY_FETCH_SECONDS", 0.05)
     ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
 
     await asyncio.wait_for(_step().execute(ctx), 10)
@@ -925,3 +925,36 @@ async def test_copies_still_going_when_the_step_is_cancelled_as_it_ends_are_canc
         await asyncio.sleep(0)
 
     assert sorted(cancelled) == ["hannah", "solver"] and seen["copies"] == []
+
+
+async def _opened_once_both_wait(gate: asyncio.Event, waiting: set[str], both: set[str]) -> set[str]:
+    """Who was waiting on their copies when ``gate`` opened: once ``both`` wait, or after 3 s."""
+    for _ in range(300):
+        if waiting >= both:
+            break
+        await asyncio.sleep(0.01)
+    gate.set()
+    return set(waiting)
+
+
+@pytest.mark.asyncio
+async def test_the_agent_s_and_the_user_sim_s_copies_are_waited_on_side_by_side_at_the_step_s_end(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two")], USER: [said("reply", "more"), said("done")]})
+    gate = asyncio.Event()
+    seen = _trajectory_reads(monkeypatch, gate)
+    joining, waiting = atif_copies.AtifCopies.join, set()
+
+    async def join(self, timeout=None):
+        waiting.add(self._agent.agent_name)
+        return await joining(self, timeout)
+
+    monkeypatch.setattr(atif_copies.AtifCopies, "join", join)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    next(a for a in ctx.deployed_agents if a.agent_name == "solver").a2a_card = {
+        "capabilities": {"extensions": [_OFFERS_ATIF]}}
+    opener = asyncio.create_task(_opened_once_both_wait(gate, waiting, {"solver", "hannah"}))
+
+    await asyncio.wait_for(_step().execute(ctx), 10)
+
+    assert await opener == {"solver", "hannah"}
+    assert len(seen["copies"]) == 4 and _calls(ctx)[0] == [_SIM_DOCUMENT] * 2
