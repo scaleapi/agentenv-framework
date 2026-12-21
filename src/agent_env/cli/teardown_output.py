@@ -23,9 +23,9 @@ def gone(sandbox: RecordedSandbox) -> bool:
     return sandbox.sandbox_type == "local" and LocalSandbox.find_work_dir(sandbox.sandbox_id) is None
 
 
-def echo_finish_teardown(instance_ids: list[str]) -> None:
+def echo_finish_teardown(instance_ids: list[str], err: bool = False) -> None:
     """The command that finishes the teardown of each instance whose run left sandboxes up."""
     if instance_ids:
-        click.echo("Tear down what's left with:")
+        click.echo("Tear down what's left with:", err=err)
         for instance_id in instance_ids:
-            click.echo(f"  agent-env task teardown --instance {instance_id}")
+            click.echo(f"  agent-env task teardown --instance {instance_id}", err=err)

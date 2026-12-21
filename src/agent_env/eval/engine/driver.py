@@ -18,8 +18,8 @@ How a driver ends, and what it writes:
   ``interrupted``; slots never submitted stay ``planned``;
 - cancelled again, or twice at once: it stops waiting, ends the attempts still in flight ``cancelled`` with no result,
   and releases the instance ``interrupted``; their runs may still be up;
-- failed, as on a store write or a runner call that raised: as when cancelled, then it raises; the attempts of runs the
-  runner can't say the end of end ``interrupted``;
+- failed, as on a store write or a runner call that raised: as when cancelled, recording what stopped it as the
+  instance's ``error``, then it raises; the attempts of runs the runner can't say the end of end ``interrupted``;
 - its lease moved on: it raises at once and writes nothing more, since the instance is its new driver's.
 """
 
@@ -324,7 +324,8 @@ class EvalDriver:
         summary = read_summary_inputs(self.instance_id, tasks=self.plan.grades, agents=self.plan.agents,
                                       ledgers=dict(self._ledgers), final=True,
                                       between_reads=self._renew_if_due).summarize(status=status)
-        self._lease.release(status=status, summary=summary.stored())
+        error = None if self.failure is None else {"type": type(self.failure).__name__, "message": str(self.failure)}
+        self._lease.release(status=status, summary=summary.stored(), error=error)
         self.result = EvalRun(self.instance_id, status, summary)
         self._event(EventKind.RELEASED)
         return self.result
@@ -339,13 +340,19 @@ class EvalDriver:
 
 
 def drive(request: EvalRequest, runner: Optional[Runner] = None, *,
-          on_event: Optional[Callable[[EvalEvent], None]] = None) -> EvalRun:
+          on_event: Optional[Callable[[EvalEvent], None]] = None,
+          on_plan: Optional[Callable[[EvalPlan], None]] = None) -> EvalRun:
     """Plan ``request`` and drive it to its end in this process, through ``runner`` (the configured one by default):
     the blocking entry point a command calls. It takes over Ctrl-C and SIGTERM while it runs, and stops the runner at
     the end, so a runner that runs in this process tears its runs down; a process that serves its runner to others
-    awaits ``EvalDriver.run`` instead. A refusal while planning raises before anything is written."""
+    awaits ``EvalDriver.run`` instead. A refusal while planning raises before anything is written; ``on_plan`` is
+    handed the plan once it's made, before anything is written, as a command printing what resolution pinned takes
+    it."""
     runner = runner or get_runner()
-    driver = EvalDriver(plan_eval(request, runner), runner, on_event)
+    plan = plan_eval(request, runner)
+    if on_plan is not None:
+        on_plan(plan)
+    driver = EvalDriver(plan, runner, on_event)
     with Interrupts() as interrupts:
         driver.start()
         [outcome] = interrupts.run(interrupts.gather([_owning(driver)], lambda count: None))
