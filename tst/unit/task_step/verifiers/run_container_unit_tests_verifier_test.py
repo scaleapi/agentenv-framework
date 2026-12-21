@@ -439,6 +439,18 @@ def test_reward_comes_from_this_verifier_run(local_stores, monkeypatch, agent_fi
     assert recorded["results"][0]["result"] is (expected_score == 1.0)
 
 
+def test_a_reward_that_spells_a_value_the_run_scrubs_is_graded_as_written_and_recorded_redacted(local_stores,
+                                                                                                monkeypatch):
+    sandbox = _ContainerSandbox({}, lambda files: files.update({"/logs/verifier/reward.txt": '"1.00000000"'}) or 0)
+
+    ctx = _executed(monkeypatch, sandbox, _step(command="bash /tests/test.sh", reward_path="/logs/verifier/reward.txt"),
+                    scrubbed=["1.00000000"])
+
+    recorded = ctx.metadata["verifications"]["scrape"]
+    assert recorded["score"] == 1.0 and recorded["results"][0]["result"] is True
+    assert recorded["extracted_files"]["/logs/verifier/reward.txt"] == "[redacted:10]"
+
+
 @pytest.mark.parametrize("reward_path", ["/logs/verifier/reward.txt", None], ids=["reward-mode", "exit-code-mode"])
 def test_only_the_reward_file_is_cleared(local_stores, monkeypatch, reward_path):
     """A step can extract what an earlier step's job wrote, as a supervisor step adopting a running engine does."""

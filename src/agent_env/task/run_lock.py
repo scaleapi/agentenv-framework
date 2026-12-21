@@ -128,8 +128,9 @@ def started_runtime(attempt_epoch: int, steps: Sequence[TaskStep]) -> RunRuntime
 
 
 def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepContext, attempt_epoch: int) -> RunLock:
-    """The lock of an attempt this process starts: its intent and its verifiers as they stand at the start. ``steps``
-    are the task's steps, its seed applied; ``task`` the task as stored, whose content its hash names."""
+    """The lock of an attempt this process starts: its intent and its verifiers as they stand at the start, the run's
+    scrubbed values redacted from their overrides and settings. ``steps`` are the task's steps, its seed applied;
+    ``task`` the task as stored, whose content its hash names."""
     user_overrides = context.metadata.get("user_overrides") or {}
     overrides = run_overrides(user_overrides, agent_model=context.agent_model,
                               agent_artifact_id=context.agent_artifact_id)
@@ -143,12 +144,12 @@ def started_lock(task: "Task", steps: Sequence[TaskStep], context: TaskStepConte
             trajectory_formats=_prescribed(context),
             pins=checked_pins(user_overrides.get(PINS_KEY)),
             roles=role_models(overrides),
-            overrides=recorded_overrides(overrides),
+            overrides=context.scrub(recorded_overrides(overrides)),
             result_rules_version=RESULT_RULES_VERSION,
             sandbox_defaults=_asked_sandboxes(),
         ),
         verifiers={step.id: VerifierRecord(step.type, distribution_of(type(step)), distribution_version(type(step)),
-                                           step.recorded_settings(context))
+                                           context.scrub(step.recorded_settings(context)))
                    for step in steps if isinstance(step, VerifierTaskStep)},
     )
 
@@ -182,13 +183,14 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
                      ran: Optional[StepsRan] = None, steps: Sequence[TaskStep] = (), stopped: bool = False,
                      deployments: Optional[Deployments] = None) -> tuple[RunRuntime, RunLock]:
     """The attempt's records once its run ends: in its lock, ``reads``, every entity version it read; each verifier
-    whose grade graded, neither failed nor skipped, with the settings its grade records (``graded_settings``), which a
-    judge completes as it calls; and, from ``ran``, the steps it ran in the order of ``steps`` and whether each reached
-    its end, which it didn't when the block was ``stopped`` (an exception other than a verdict, or a cancel), both left
-    None when no step was noted and the block wasn't stopped, as for a worker that doesn't note its steps; and, as its
-    evidence, the sandboxes its deployments ran on (``ran_on``), with the ``deployments`` it noted and didn't keep in
-    its context and the images it noted they ran, None without them, as for a caller that doesn't record them. In its
-    runtime, the types of the envs, artifacts and providers it used, every sandbox's provider among them."""
+    whose grade graded, neither failed nor skipped, with the settings its grade records (``graded_settings``, the run's
+    scrubbed values redacted), which a judge completes as it calls; and, from ``ran``, the steps it ran in the order of
+    ``steps`` and whether each reached its end, which it didn't when the block was ``stopped`` (an exception other than
+    a verdict, or a cancel), both left None when no step was noted and the block wasn't stopped, as for a worker that
+    doesn't note its steps; and, as its evidence, the sandboxes its deployments ran on (``ran_on``), with the
+    ``deployments`` it noted and didn't keep in its context and the images it noted they ran, None without them, as for
+    a caller that doesn't record them. In its runtime, the types of the envs, artifacts and providers it used, every
+    sandbox's provider among them."""
     reads = list(reads)
     sandboxes = None if deployments is None else _evidence(context, deployments)
     types = {group: dict(found) for group, found in runtime.types.items()}
@@ -200,7 +202,8 @@ def finished_records(runtime: RunRuntime, lock: RunLock, reads: Iterable[Read], 
         for name, impl in used.items():
             types.setdefault(group, {})[name] = distribution_of(impl) if impl is not None else None
     grades = context.metadata.get(GRADES_KEY) or {}
-    verifiers = {step_id: (dataclasses.replace(verifier, graded_settings=grades[step_id].get("verifier_settings"))
+    verifiers = {step_id: (dataclasses.replace(verifier,
+                                               graded_settings=context.scrub(grades[step_id].get("verifier_settings")))
                            if _graded_in(grades.get(step_id), lock.attempt_epoch) else verifier)
                  for step_id, verifier in lock.verifiers.items()}
     steps_run, completed = None, None

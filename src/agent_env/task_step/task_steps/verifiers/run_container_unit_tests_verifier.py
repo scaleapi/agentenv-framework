@@ -375,7 +375,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                 sandbox, merged_env, command)
         if reward_file is not None and reward_file.text is not None:
             extracted_files.setdefault(reward_file.path, _parsed(reward_file.text))
-        stdout, stderr, extracted_files = context.scrub(stdout), context.scrub(stderr), context.scrub(extracted_files)
+        stdout, stderr = context.scrub(stdout), context.scrub(stderr)
         timed_out = exit_code in (124, 137)
         logger.info(
             f"[{self.verifier_id}] exit_code={exit_code} timed_out={timed_out} "
@@ -425,7 +425,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             },
             "stdout_head": stdout[:_OUTPUT_PREVIEW_CHARS],
             "stderr_head": stderr[:_OUTPUT_PREVIEW_CHARS],
-            "extracted_files": extracted_files,
+            "extracted_files": context.scrub(extracted_files),
         }
         if hidden_tests is not None:
             output["hidden_tests"] = hidden_tests

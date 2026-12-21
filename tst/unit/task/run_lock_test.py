@@ -322,6 +322,26 @@ def test_the_grades_verifier_version_and_settings_are_the_locks():
     assert grade["verifier_version"] == locked.version == FRAMEWORK is not None
 
 
+def test_the_lock_and_the_result_keep_a_value_the_run_scrubs_redacted(monkeypatch):
+    secret = "sk-lock-0123456789"
+    monkeypatch.setattr(_Score, "verifier_settings", lambda self, context: {"said": f"say {secret}"})
+    context = TaskStepContext(metadata={"user_overrides": {"step_params": {"score": {"note": secret}}}})
+    context.scrub_registry.add(secret, "API_TOKEN")
+
+    asyncio.run(_task(_Score(id="score", version=None, verifier_id="score")).run(context=context))
+    assert record_writer.flush_run_records(10)
+
+    stored = get_config().get_document_store().find_one(TASK_INSTANCES_COLLECTION,
+                                                         Filter.of(instance_id=context.instance_id))
+    assert secret not in json.dumps(stored, default=str)
+    lock = find_task_instance(context.instance_id).run_locks[0]
+    verifier = lock.verifiers["score"]
+    assert verifier.settings["said"] == verifier.graded_settings["said"] == "say [redacted:18]"
+    assert lock.intent.overrides["step_params"]["score"]["note"] == "[redacted:18]"
+    assert stored["result"][0]["grades"]["score"]["verifier_settings"]["said"] == "say [redacted:18]"
+    assert context.metadata["grades"]["score"]["verifier_settings"]["said"] == f"say {secret}"
+
+
 def test_settings_a_verifier_completes_as_it_grades_are_in_the_lock_beside_those_it_started_with(monkeypatch):
     def settings(self, context):
         return {"threshold": self.threshold, **({"temperature": 0.3} if context.metadata.get("grading") else {})}
