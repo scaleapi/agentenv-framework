@@ -275,10 +275,26 @@ async def test_each_user_sim_turn_records_its_trajectory_as_always_on_does(monke
 
     await step.execute(ctx)
 
-    # always_on's prefix for the user sim's trajectories, joined the same way
-    assert fetched == [(USER, "task-2", step._trajectory_prefix() + "user_sim/", "local")]
+    # user_sim/ in the step's own folder, which the local store's url names without its trailing slash
+    folder = f"/prompt_agent_trajectories/prompt_id={step.prompt_id}/user_sim/"
+    [(url, task_id, prefix, sandbox_type)] = fetched
+    assert (url, task_id, prefix.endswith(folder), sandbox_type) == (USER, "task-2", True, "local")
     [url] = _reads(ctx)[0]["user_sim_trajectory_urls"]
-    assert url.startswith(step._trajectory_prefix() + "user_sim/") and url.endswith(".json")
+    assert url.startswith(prefix) and url.endswith(".json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", ["s3://bucket/runs/talk", "s3://bucket/runs/talk/"], ids=["no_slash", "slash"])
+async def test_a_given_trajectory_prefix_keeps_the_user_sim_s_trajectories_in_its_user_sim_folder(monkeypatch, given):
+    Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("done")]})
+    seen = _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _NATIVE_ONLY, prescribed=False)
+
+    await _step(trajectory_output_prefix=given).execute(ctx)
+
+    assert seen["prefixes"] == ["s3://bucket/runs/talk/user_sim/"]
+    [url] = _reads(ctx)[0]["user_sim_trajectory_urls"]
+    assert url.rsplit("/", 1)[0] == "s3://bucket/runs/talk/user_sim"
 
 
 _SCHEDULE = {"wake": "07:00", "sleep": "23:00"}
@@ -727,12 +743,14 @@ _SIM_DOCUMENT = "file:///store/atif/instance_id=ti-1/hannah/conversation.json"
 
 
 def _trajectory_reads(monkeypatch, gate: asyncio.Event | None = None) -> dict[str, list]:
-    """The user sim's native reads and atif/1 copies, by task, and the copies cancelled while waiting; each copy, once
+    """The user sim's native reads, by task and by the folder each went in, and its atif/1 copies, by task, and the copies
+    cancelled while waiting; each copy, once
     ``gate`` is set, a valid record of its conversation's document in the run's folder for the user sim."""
-    seen: dict[str, list] = {"native": [], "copies": [], "cancelled": []}
+    seen: dict[str, list] = {"native": [], "prefixes": [], "copies": [], "cancelled": []}
 
     async def native(url, ext, task_id, prefix, name, **kwargs):
         seen["native"].append(task_id)
+        seen["prefixes"].append(prefix)
         return StoredTrajectory(f"{prefix}{name}.json", "shots/1")
 
     async def stored(self, task_id, name):

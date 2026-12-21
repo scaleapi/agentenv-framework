@@ -646,13 +646,17 @@ async def test_a_rating_whose_copy_isn_t_had_keeps_its_native_trajectory(monkeyp
     Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("no_reply"), text(json.dumps(rated(4)))]})
     seen = _trajectory_reads(monkeypatch)
     ctx = await _offering(monkeypatch, extension, prescribed=prescribed)
-    await _step().execute(ctx)
+    step = _step()
+    await step.execute(ctx)
 
     await _hannah_rater().execute(ctx)
 
     rating = ctx.metadata[SATISFACTION_KEY]["talk"]
     [url], [record] = rating["user_sim_trajectory_urls"], rating["user_sim_trajectories"]
     assert seen["copies"] == [] and len(seen["native"]) == 2 and url.endswith(".json")
+    # the rating's read goes in the run step's user_sim/ folder, as the run's own user sim turns' did
+    folder = f"/prompt_agent_trajectories/prompt_id={step.prompt_id}/user_sim/"
+    assert len(set(seen["prefixes"])) == 1 and seen["prefixes"][0].endswith(folder) and folder in url
     assert record["format"] == "shots/1"
     assert (record["atif"] and (record["atif"]["status"], record["atif"]["reason"])) == atif
 
