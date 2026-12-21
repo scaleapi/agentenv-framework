@@ -36,7 +36,9 @@ Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
 
 Each CLI run calls the endpoint through a model relay of its own on loopback (`model_relay.py`, shared with the other
 agents'), given to it as a `-c` override of the provider's `base_url`, which forwards each call and its answer as they
-come.
+come. The CLI sends every image its conversation has seen with each call. When the endpoint refuses a call for carrying
+more images than it takes (Azure takes 50), the relay sends it again with its oldest images left out, a note in each
+one's place, and leaves them out of the run's later calls from the start (`codex_images.py`).
 
 | Extension | Implementation |
 |---|---|

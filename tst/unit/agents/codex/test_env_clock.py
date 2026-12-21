@@ -12,7 +12,7 @@ import tomllib
 
 import pytest
 
-from tst.unit.agents.codex.agent import agent_egress, codex_bridge, codex_config, codex_date
+from tst.unit.agents.codex.agent import agent_egress, codex_bridge, codex_config, codex_date, codex_images
 
 PROXY = "http://127.0.0.1:3128"
 SERVERS = {"env": {"url": "http://gateway:8080/mcp"}, "remote": {"url": "https://abc-123.w.modal.host/mcp"}}
@@ -92,7 +92,8 @@ def _cli_command(monkeypatch, relay) -> list[str]:
     return cmd
 
 
-def test_each_cli_run_calls_the_endpoint_through_a_relay_that_puts_the_env_date_in_its_model_calls(monkeypatch):
+def test_each_cli_run_calls_the_endpoint_through_a_relay_that_puts_the_env_date_in_and_caps_the_images_of_its_calls(
+        monkeypatch):
     opened, closed = [], []
 
     @contextlib.asynccontextmanager
@@ -104,7 +105,11 @@ def test_each_cli_run_calls_the_endpoint_through_a_relay_that_puts_the_env_date_
     monkeypatch.setenv("LITELLM_BASE_URL", "https://llm.example.com/v1/")
     cmd = _cli_command(monkeypatch, relay)
 
-    assert opened == [("https://llm.example.com", {"rewrite": codex_date.env_date_rewrite})]
+    [(upstream, options)] = opened
+    cap = options["rewrite"].__self__
+    assert upstream == "https://llm.example.com" and set(options) == {"rewrite", "resend"}
+    assert isinstance(cap, codex_images.ImageCap) and options["resend"].__self__ is cap
+    assert cap._rewrite is codex_date.env_date_rewrite
     assert closed == ["https://llm.example.com"]  # however the run ends
     assert cmd[-4:] == ["-c", "features.goals=false",
                         "-c", 'model_providers.litellm.base_url="http://127.0.0.1:9/token/openai/v1"']

@@ -26,6 +26,7 @@ from pathlib import Path
 from agent_egress import clock_armed, egress_env
 from codex_config import MODEL_HEADERS_ENV, endpoint_root, model_headers, relayed_provider
 from codex_date import env_date_rewrite
+from codex_images import ImageCap
 from codex_rollout import ROLLOUT_POLL_S, RolloutTail
 from model_relay import Calls, model_relay
 from tail_follow import following
@@ -913,7 +914,9 @@ async def _run_codex_once(
     proc = None
     try:
         if (upstream := endpoint_root(os.environ)) is not None:
-            relay = await relays.enter_async_context(model_relay(upstream, calls or Calls(), rewrite=env_date_rewrite))
+            cap = ImageCap(env_date_rewrite)
+            relay = await relays.enter_async_context(model_relay(upstream, calls or Calls(), rewrite=cap.rewrite,
+                                                                 resend=cap.resend))
             cmd += [arg for override in relayed_provider(relay) for arg in ("-c", override)]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
