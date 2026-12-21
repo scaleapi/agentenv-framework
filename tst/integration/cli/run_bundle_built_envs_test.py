@@ -10,6 +10,8 @@ echo-mcp example agent-env ships runs by name, and a rerun writes nothing, and a
 holds it, imports as a bundle that runs through the gateway; an output a bundle's task wrote is written under the folder
 that imports the task. A script run on an env's host reaches the env's gateway and MCP endpoint at the addresses its
 input gives. A server that crashes on start fails its deploy with an error that names it and ends with what it printed.
+A multi env whose env.toml sets segments deploys with its isolated server reaching the gateway and nothing else of the
+stack, and a segment naming a server the env lacks is refused before anything deploys.
 Needs a Docker daemon and the local registry."""
 
 import hashlib
@@ -695,3 +697,108 @@ def test_a_server_that_crashes_on_start_fails_its_deploy_naming_it_and_ending_wi
     assert "The env's services didn't start:\nitems exited (1):" in run.output, run.output
     assert "    ModuleNotFoundError: No module named 'psycopg'" in run.output, run.output
     assert "Error dependency" not in run.output, run.output
+
+
+# Checks a multi env whose topology keeps its items server alone: from this machine's docker, the items container
+# resolves the gateway and neither the mail server nor the database and has no DATABASE_URL, while mail reaches the
+# database; and through the gateway both serve their tools.
+VERIFY_TOPOLOGY = '''
+import json
+import subprocess
+from urllib.parse import urlparse
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+RESOLVES = "import socket, sys\\ntry:\\n    socket.gethostbyname(sys.argv[1])\\nexcept OSError:\\n    sys.exit(1)"
+
+
+def docker(*args):
+    return subprocess.run(["docker", *args], capture_output=True, text=True)
+
+
+async def verify(mcp_url):
+    results = []
+
+    def check(id, passed, description):
+        results.append({"id": id, "result": bool(passed), "description": description})
+
+    gateway = docker("ps", "-q", "--filter", f"publish={urlparse(mcp_url).port}").stdout.split()
+    project = (docker("inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', gateway[0]).stdout.strip()
+               if len(gateway) == 1 else "")
+
+    def container(service):
+        found = docker("ps", "-q", "--filter", f"label=com.docker.compose.project={project}",
+                       "--filter", f"label=com.docker.compose.service={service}").stdout.split()
+        return found[0] if project and len(found) == 1 else None
+
+    def resolves(source, target):
+        return docker("exec", source, "python3", "-c", RESOLVES, target).returncode == 0
+
+    items, mail = container("items"), container("mail")
+    check("found", items and mail, f"the items and mail containers behind gateway {gateway}: {items}, {mail}")
+    if items and mail:
+        check("isolated", resolves(items, "gateway") and not resolves(items, "mail")
+              and not resolves(items, "servicedb"), "items reaches the gateway, and neither mail nor the database")
+        check("database", resolves(mail, "servicedb") and not resolves(mail, "items"),
+              "mail reaches the database and not items")
+        check("no-database-url", "DATABASE_URL" not in docker("inspect", "-f", "{{json .Config.Env}}", items).stdout,
+              "items gets no DATABASE_URL")
+    async with streamablehttp_client(mcp_url) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            names = [tool.name for tool in (await session.list_tools()).tools]
+
+            async def call(suffix, arguments):
+                name = next((name for name in names if name.endswith(suffix)), None)
+                if name is None:
+                    return None
+                result = await session.call_tool(name, arguments)
+                return None if result.isError else " ".join(getattr(part, "text", "") for part in result.content)
+
+            added = await call("items_add_item", {"item": "segmented"})
+            listed = json.loads(await call("list_items", {}) or "{}")
+            check("items-tools", added and "segmented" in listed.get("items", []),
+                  f"the isolated items server serves its tools through the gateway: {listed}, among {names}")
+            channels = await call("channels_list", {"channel_types": "public_channel"})
+            check("mail-tools", channels and json.loads(channels).get("ok"), f"channels_list answers: {channels}")
+    return results
+'''
+
+
+
+def _suite_toml(solo: list[str]) -> str:
+    """A multi of items and inbox whose topology keeps items in a segment of its own with ``solo``."""
+    return ('type = "multi"\nmcp_server_envs = ["items", "inbox"]\nname = "suite"\n\n'
+            f'[topology.segments]\nenv = ["@servers", "-items", "@db"]\nsolo = {json.dumps(solo)}\n')
+
+
+def test_a_bundle_multi_env_with_segments_plans_deploys_isolates_and_tears_down(state):
+    _put_inbox()
+    root = state / "topology-bundle"
+    _items(root / "envs/items", "v1")
+    (root / "envs/suite").mkdir(parents=True)
+    (root / "envs/suite/env.toml").write_text(_suite_toml(["items"]))
+    (root / "artifacts/check-suite").mkdir(parents=True)
+    (root / "artifacts/check-suite/verify.py").write_text(VERIFY_TOPOLOGY)
+    (root / "tasks").mkdir()
+    (root / "tasks/suite.json").write_text(json.dumps([
+        {"id": "env", "type": "deploy_env", "env_id": "suite", "sandbox_type": "local"},
+        {"id": "check", "type": "env_outcome_verifier", "env_id": "suite", "file_artifact_id": "check-suite",
+         "verifier_id": "suite", "depends_on": ["env"]},
+    ]))
+
+    ran = _run(root)
+
+    assert ran.exit_code == 0, ran.output
+    assert "tasks/suite.json v1: passed (check: 1)" in ran.output, ran.output
+    with namespace_routing():
+        suite = Env.get(next(entry.id for entry in parse_bundle(root).entries if entry.name == "suite"))
+    assert suite.topology == {"segments": {"env": ["@servers", "-items", "@db"], "solo": ["items"]}}
+
+    (root / "envs/suite/env.toml").write_text(_suite_toml(["items", "gitlab"]))
+    refused = _run(root)
+
+    assert refused.exit_code != 0, refused.output
+    assert "topology.segments.solo: the env has no server or site named 'gitlab'" in refused.output, refused.output
+    assert "tasks/suite.json" not in refused.output, refused.output

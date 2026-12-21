@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_env.env.env import DeployedGatewayEnv
+from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.providers.env_providers import EnvironmentGatewayProvider
 from agent_env.providers.env_state import LocalPostgresStateProvider
@@ -144,3 +145,37 @@ async def test_from_deployed_env_rehydrates_state_provider():
         assert env._env_provider._state_instance.instance_id == record.instance_id
     finally:
         reset_env_state_instance_store()
+
+
+OFF_DATABASE = {"segments": {"env": ["github", "@db"], "dev": ["shell", "github"]}}
+
+
+def _server(name):
+    return MCPServerEnv(id=f"mcp-{name}", version=1, docker_image_artifact=MagicMock(image_name=f"mcp-{name}"),
+                        environment_name=name)
+
+
+@pytest.mark.asyncio
+async def test_an_env_with_a_server_off_the_database_skips_the_snapshot_fast_path():
+    env = _multi_env_with_backend(LocalPostgresStateProvider())
+    env.mcp_server_envs, env.topology = [_server("shell"), _server("github")], OFF_DATABASE
+    store = MagicMock()
+    store.get_clean.return_value = MagicMock()
+
+    with patch("agent_env.env.snapshot_store.get_env_snapshot_store", return_value=store):
+        await env.load_environment_universe_artifact(_empty_universe())
+
+    store.get_clean.assert_not_called()
+    env._load_from_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_capture_is_refused_for_an_env_with_a_server_off_the_database():
+    from agent_env.env.snapshot_store import EnvSnapshot
+
+    env = MultiEnv(id="env-1", version=1, mcp_server_envs=[_server("shell"), _server("github")], topology=OFF_DATABASE)
+    deployed = DeployedGatewayEnv(env_id="env-1", env_version=1, sandbox_id="sb-1", gateway_url="https://gw", mcp_url="https://gw/mcp")
+    with patch("agent_env.env.store.get_env_instance_store", return_value=MagicMock(get=MagicMock(return_value=deployed))), \
+         patch("agent_env.env.env.Env.get", return_value=env), \
+         pytest.raises(NotImplementedError, match="env 'env-1' has a topology that keeps shell out of it"):
+        await EnvSnapshot.create("inst-1")

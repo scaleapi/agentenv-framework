@@ -24,6 +24,7 @@ from agent_env.entity.refs import EntityKind
 from agent_env.env import legacy_protocol
 from agent_env.env.env import Env
 from agent_env.env.legacy_protocol import BackingServer
+from agent_env.env.topology import OffDatabase
 from agent_env.store import get_config
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import conversation_checkpoint as cp
@@ -812,6 +813,16 @@ async def test_a_checkpoint_exports_every_service_whose_changes_the_changelog_do
     assert calls == [({"gdocs", "fresh", "playwright", "desktop"}, ["gdrive"])]
     assert entry["reused"] == ["gdrive"] and entry["exported"] == ["desktop", "fresh", "gdocs", "playwright"]
     assert entry["exported_services"] == ["desktop", "fresh", "gdocs", "playwright"]
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_exports_a_service_the_envs_topology_keeps_out_of_the_database(monkeypatch):
+    deployed, calls = _multi_env_world(monkeypatch, [])
+    Env.get(deployed.env_id).off_database = lambda: OffDatabase(servers=frozenset({"gdrive"}))
+
+    entry = await cp.save_env(TaskStepContext(instance_id="ti-1"), deployed, "talk", "cp/", 0)
+
+    assert entry["reused"] == ["gdocs"] and "gdrive" in entry["exported"]
 
 
 @pytest.mark.asyncio

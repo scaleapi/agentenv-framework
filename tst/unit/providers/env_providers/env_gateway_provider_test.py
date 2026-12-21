@@ -1528,7 +1528,7 @@ async def test_deploy_via_vm_adds_the_website_browser_and_prepares_schemas_witho
     assert set(names) == {"slack", "shop"}
     assert compose.call_args.kwargs["mcp_server_name"] == "crm"
     browser = next(s for s in compose.call_args.kwargs["mcp_servers"] if s.environment_name == browser_name)
-    assert browser == MCPServerConfig(image=browser.image, environment_name=browser_name, networks=("website-network",))
+    assert browser == MCPServerConfig(image=browser.image, environment_name=browser_name, website_browser=True)
 
 
 @pytest.mark.asyncio
@@ -2755,10 +2755,10 @@ def test_a_one_image_website_env_is_fronted_with_only_its_server_image():
     server = MagicMock(image_name="mail-server")
     env = WebsiteEnv(id="web-mail", version=1, server_docker_image_artifact=server, environment_name="mail",
                      health_path="/healthz")
-    topology = env_gateway_provider._gateway_topology(env)
-    assert topology.website_configs == [WebsiteConfig(backend_image="mail-server", frontend_image=None,
+    fronted = env_gateway_provider._fronted(env)
+    assert fronted.website_configs == [WebsiteConfig(backend_image="mail-server", frontend_image=None,
                                                       environment_name="mail", health_path="/healthz")]
-    assert topology.website_images == [server]
+    assert fronted.website_images == [server]
 
 
 def test_a_websites_server_reaches_the_gateways_clock_at_the_url_the_gateway_hands_it():
