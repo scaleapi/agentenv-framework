@@ -98,8 +98,8 @@ async def test_a_failed_agent_turn_is_logged_and_raised_with_the_runs_scrubbed_v
     async def poll(url, task_id, timeout, interval, **_):
         return _reply(TaskState.failed, f"it broke on {SECRET}")
 
-    async def logs(agent):
-        return f"Traceback: token {SECRET} refused"
+    async def logs(agent, secrets):
+        return secrets.scrub(f"Traceback: token {SECRET} refused")
 
     _poll(monkeypatch, poll)
     monkeypatch.setattr(pa_mod, "fetch_container_logs", logs)

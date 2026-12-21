@@ -430,7 +430,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         if hidden_tests is not None:
             output["hidden_tests"] = hidden_tests
         if reward_file is not None:
-            return self._graded_by_reward_paths(reward_file, exit_code, timed_out, output)
+            return self._graded_by_reward_paths(reward_file, exit_code, timed_out, output, context.scrub)
 
         # The entry's shape is the one aggregate_verifiers reads.
         # Harbor-style verifiers (reward_path set) grade by the reward file, not
@@ -473,7 +473,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         return verification
 
     def _graded_by_reward_paths(self, found: RewardFile, exit_code: int, timed_out: bool,
-                                output: dict[str, Any]) -> Verification:
+                                output: dict[str, Any], scrub: Callable[[Any], Any]) -> Verification:
         """The grade the reward ``found`` gives by Harbor's rules: a row per key, passed at 1, and their mean. Under
         ``on_invalid_reward`` ``fail``, an unusable reward, one outside 0 to 1, or a timeout is a failed grade with no
         score, the reason naming the file and its value; under ``zero``, an unusable reward is one row, ``reward``,
@@ -484,11 +484,11 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         elif found.text is None:
             rewards, problem = {}, f"reward file {found.path!r} couldn't be read: {found.unreadable}"
         else:
-            rewards, problem = _harbor_rewards(found.path, found.text)
+            rewards, problem = _harbor_rewards(found.path, found.text, scrub)
         failing = self.on_invalid_reward == "fail"
         if failing and problem is None and (outside := next(
                 ((key, value) for key, value in rewards.items() if not 0.0 <= value <= 1.0), None)):
-            problem = f"reward file {found.path!r} holds {outside[0]} = {_quoted(outside[1])}, outside 0 to 1"
+            problem = f"reward file {found.path!r} holds {outside[0]} = {_quoted(outside[1], scrub)}, outside 0 to 1"
         if failing and (timed_out or problem is not None):
             why = f"Verifier '{self.verifier_id}' timed out after {self.timeout_sec}s" if timed_out else problem
             return Verification(output=output, error=f"{why} ({ran})")
@@ -806,10 +806,10 @@ def _parsed(text: str) -> Any:
         return None
 
 
-def _harbor_rewards(path: str, text: str) -> tuple[dict[str, float], Optional[str]]:
+def _harbor_rewards(path: str, text: str, scrub: Callable[[Any], Any]) -> tuple[dict[str, float], Optional[str]]:
     """The rewards reward file ``path`` holds by Harbor's rules, by key, or why it holds none: a ``.json`` file holds a
     number, kept as ``reward``, or a map of numbers, any other file one number as text; every value finite."""
-    quoted = _quoted(text)
+    quoted = _quoted(text, scrub)
     if not text.strip():
         return {}, f"reward file {path!r} is empty"
     if path.endswith(".json"):
@@ -830,13 +830,13 @@ def _harbor_rewards(path: str, text: str) -> tuple[dict[str, float], Optional[st
     numbers = {}
     for key, value in rewards.items():
         if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return {}, f"reward file {path!r} holds {key} = {_quoted(value)}, which isn't a number"
+            return {}, f"reward file {path!r} holds {key} = {_quoted(value, scrub)}, which isn't a number"
         try:
             number = float(value)
         except OverflowError:
             number = math.inf
         if not math.isfinite(number):
-            return {}, f"reward file {path!r} holds {key} = {_quoted(value)}, which isn't finite"
+            return {}, f"reward file {path!r} holds {key} = {_quoted(value, scrub)}, which isn't finite"
         numbers[key] = number
     return numbers, None
 
@@ -851,7 +851,8 @@ def _hidden_tests_ok(value: Any) -> bool:
             and (version is None or (isinstance(version, int) and not isinstance(version, bool) and version >= 1)))
 
 
-def _quoted(value: Any) -> str:
-    """``value`` as a reason quotes it, cut at ``_QUOTED_CHARS``."""
-    text = repr(value)
+def _quoted(value: Any, scrub: Callable[[Any], Any]) -> str:
+    """``value`` as a reason quotes it, cut at ``_QUOTED_CHARS``: scrubbed first, so the quote neither escapes a
+    value out of the form the run scrubs nor cuts one short."""
+    text = repr(scrub(value))
     return text if len(text) <= _QUOTED_CHARS else f"{text[:_QUOTED_CHARS]}… ({len(text)} characters)"

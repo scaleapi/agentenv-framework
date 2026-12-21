@@ -177,20 +177,10 @@ def test_a_value_under_eight_characters_is_never_scrubbed():
 
 
 def test_a_registry_that_holds_nothing_hands_back_what_it_is_given():
-    registry, value, body = ScrubRegistry(), {"said": [f"saw {SECRET}"]}, f"saw {SECRET}".encode()
+    registry, value = ScrubRegistry(), {"said": [f"saw {SECRET}"]}
     registry.add(SECRET, "MODE")
 
-    assert registry.scrub(value) is value and registry.scrub_bytes(body) is body
-    assert ScrubRegistry().scrub_bytes(body) is body
-
-
-def test_scrub_bytes_redacts_a_utf8_body():
-    registry = ScrubRegistry()
-    registry.add(SECRET, "API_TOKEN")
-
-    body = json.dumps({"v": f"é {SECRET}"}, ensure_ascii=False).encode()
-
-    assert registry.scrub_bytes(body) == json.dumps({"v": f"é {REDACTED}"}, ensure_ascii=False).encode()
+    assert registry.scrub(value) is value and ScrubRegistry().scrub(value) is value
 
 
 def test_a_copy_of_the_context_shares_its_registry_and_no_stored_form_holds_it():
@@ -329,7 +319,6 @@ async def test_names_that_dont_look_secret_leave_the_runs_records_as_they_were(s
 
     scrubbed = await stored()
     monkeypatch.setattr(scrub_mod.ScrubRegistry, "scrub", lambda self, value: value)
-    monkeypatch.setattr(scrub_mod.ScrubRegistry, "scrub_bytes", lambda self, body: body)
 
     assert scrubbed == await stored()
     assert scrubbed["metadata"]["said"]["late"] == f"late saw {SECRET}"

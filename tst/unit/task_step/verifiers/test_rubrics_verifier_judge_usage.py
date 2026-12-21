@@ -150,8 +150,8 @@ async def test_an_agent_judges_failure_is_logged_and_raised_with_the_runs_scrubb
     secret = "sk-judge-failed-0123"
     verifier = _agent_judge(monkeypatch, "failed", f"it broke on {secret}", {"input_tokens": 1, "output_tokens": 0})
 
-    async def logs(agent):
-        return f"Traceback: token {secret} refused"
+    async def logs(agent, secrets):
+        return secrets.scrub(f"Traceback: token {secret} refused")
 
     monkeypatch.setattr(rubrics_verifier, "fetch_container_logs", logs)
     context = TaskStepContext()

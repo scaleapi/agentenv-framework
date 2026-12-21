@@ -724,6 +724,21 @@ def test_under_zero_an_unusable_reward_is_one_row_scoring_0(local_stores, monkey
     assert recorded_scores([step], ctx) == {"scrape": 0.0}
 
 
+@pytest.mark.parametrize("on_invalid_reward", ["fail", "zero"])
+@pytest.mark.parametrize(("written", "left_out"), [
+    ("x" * 90 + "sk-verify-0123456789", ["sk-v", "0123456789"]),
+    ("sk-'both\"-0123456789", ["both", "0123456789"]),
+], ids=["cut", "escaped"])
+def test_an_unusable_reward_is_quoted_scrubbed_so_no_part_of_a_value_survives(local_stores, monkeypatch, written,
+                                                                              left_out, on_invalid_reward):
+    value = written.lstrip("x")
+    grade, *_ = _graded(monkeypatch, {REWARD_JSON: written}, scrubbed=[value], on_invalid_reward=on_invalid_reward)
+
+    said = (grade["verifier_error_reasoning"] if on_invalid_reward == "fail"
+            else grade["verifier_criteria"][0]["message"])
+    assert "isn't JSON" in said and "[redact" in said and not any(part in said for part in left_out)
+
+
 def test_a_reward_outside_0_to_1_fails_the_grade_under_fail_and_is_clamped_under_zero(local_stores, monkeypatch):
     failed, *_ = _graded(monkeypatch, {REWARD_JSON: '{"a": 1.5, "b": 0.5}'}, on_invalid_reward="fail")
     zero, *_ = _graded(monkeypatch, {REWARD_JSON: '{"a": 1.5, "b": -2}'})

@@ -1761,8 +1761,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             return _CompactedTrajectory(inline_text=text)
         config = get_config()
         compact_key = f"{config.get_artifact_key_prefix()}compacted-trajectories/{uuid.uuid4().hex}.json"
-        compact_url = config.get_object_store().put(compact_key, secrets.scrub(text).encode(),
-                                                    content_type="application/json")
+        body = json.dumps(secrets.scrub(json.loads(text)), ensure_ascii=False) if secrets.held else text
+        compact_url = config.get_object_store().put(compact_key, body.encode(), content_type="application/json")
         return _CompactedTrajectory(inline_text=text, tool_result_files=files, compact_object_url=compact_url)
 
     def _compact_atif_screenshot(self, source: TurnSource, documents: AtifDocuments, tf: TrajectoryFilter,
@@ -2077,7 +2077,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             body = agent_error_text(tr.error_message, tr.response_text, secrets)
             # Fetched here, inside execute()'s try, so it runs before the finally
             # terminates an auto-deployed judge sandbox.
-            container_logs = secrets.scrub(await fetch_container_logs(judge_agent))
+            container_logs = await fetch_container_logs(judge_agent, secrets)
             if container_logs:
                 logger.error(
                     "Judge container logs for failed A2A task %s (verifier=%s):\n%s",

@@ -98,14 +98,14 @@ class LiveTrajectoryChunks:
                 meta.update(schema_version=batch.schema_version, profile_version=batch.profile_version,
                             session_id=header.get("session_id"), trajectory_id=header.get("trajectory_id"),
                             media_base=self._atif.media_base if self._atif else None)
-            await self._put("meta.json", json.dumps(meta).encode(), "application/json")
+            await self._put("meta.json", self._json(meta), "application/json")
             self._format_written = True
         if batch.last:
             await self.end(batch.state)
 
     async def _store_events(self, batch: TrajectoryBatch) -> None:
-        body = b"".join(json.dumps(event, separators=(",", ":")).encode() + b"\n" for event in batch.events)
-        await self._put(f"{batch.after:08d}-{batch.next:08d}.jsonl", body, "application/x-ndjson")
+        await self._put(f"{batch.after:08d}-{batch.next:08d}.jsonl", _lines(self._secrets.scrub(batch.events)),
+                        "application/x-ndjson")
         self._stored = batch.next
 
     async def _store_atif(self, batch: TrajectoryBatch) -> None:
@@ -113,7 +113,7 @@ class LiveTrajectoryChunks:
         while the turn runs, a pull of the media these new steps name."""
         name = f"{batch.after:08d}-{batch.next:08d}"
         if batch.events:
-            await self._put(f"{name}.jsonl", _lines(batch.events), "application/x-ndjson")
+            await self._put(f"{name}.jsonl", _lines(self._secrets.scrub(batch.events)), "application/x-ndjson")
         if batch.header is not None:
             self._session = batch.header.get("session_id", self._session)
             await self._header("", name, batch.header)
@@ -136,7 +136,7 @@ class LiveTrajectoryChunks:
                  and isinstance(step.get("step_id"), int) and step["step_id"] > last]
         name = f"{last:08d}-{(steps[-1]['step_id'] if steps else last):08d}"
         if steps:
-            await self._put(f"{where}{name}.jsonl", _lines(steps), "application/x-ndjson")
+            await self._put(f"{where}{name}.jsonl", _lines(self._secrets.scrub(steps)), "application/x-ndjson")
             self._sub_steps[where] = steps[-1]["step_id"]
         await self._header(where, name, {k: v for k, v in sub.items() if k not in ("steps", "subagent_trajectories")})
         found = [{"steps": steps}] if steps else []
@@ -145,7 +145,7 @@ class LiveTrajectoryChunks:
         return found
 
     async def _header(self, where: str, name: str, header: Mapping[str, Any]) -> None:
-        body = json.dumps(header, separators=(",", ":"), sort_keys=True).encode()
+        body = self._json(header, separators=(",", ":"), sort_keys=True)
         digest = hashlib.sha256(body).hexdigest()
         seen, versions = self._headers.get(where, (None, 0))
         if digest != seen:
@@ -166,11 +166,16 @@ class LiveTrajectoryChunks:
         if self._storing is not None:
             await asyncio.wait({self._storing})
         end = {"state": state.value, "next": self._stored, **({"stopped": self._stopped} if self._stopped else {})}
-        await self._put("end.json", json.dumps(end).encode(), "application/json")
+        await self._put("end.json", self._json(end), "application/json")
         self._ended = True
 
+    def _json(self, value: Any, **dumps: Any) -> bytes:
+        """``value`` as JSON, the run's values redacted in its strings before it is written, so a value that is also a
+        bare number leaves the page JSON."""
+        return json.dumps(self._secrets.scrub(value), **dumps).encode()
+
     async def _put(self, name: str, body: bytes, content_type: str) -> None:
-        await _put(self._store, self._directory + name, self._secrets.scrub_bytes(body), content_type)
+        await _put(self._store, self._directory + name, body, content_type)
 
 
 class LiveTurn:

@@ -36,9 +36,9 @@ def ended_turn_error(state: Any, reply: TerminalResponse, secrets: ScrubRegistry
     return ": ".join(part for part in (f"state {state}", detail, text) if part)
 
 
-async def fetch_container_logs(agent, tail: int = 500) -> Optional[str]:
+async def fetch_container_logs(agent, secrets: ScrubRegistry, tail: int = 500) -> Optional[str]:
     """Tail the docker logs of the agent's container, so a failed A2A task stays diagnosable
-    after its sandbox is reaped.
+    after its sandbox is reaped, each stream scrubbed (``secrets``) before it is cut to its tail.
 
     The agent's own container is the one named ``sandbox.container_name``. When none is, the
     containers are tailed up to ``_FALLBACK_CONTAINER_LIMIT``, agent-named ones first. Best
@@ -72,8 +72,8 @@ async def fetch_container_logs(agent, tail: int = 500) -> Optional[str]:
                     "sudo", "docker", "logs", "--tail", str(tail), cid,
                 )
                 parts = []
-                out_tail = (out or "").strip()[-_STREAM_TAIL_CHARS:]
-                err_tail = (err or "").strip()[-_STREAM_TAIL_CHARS:]
+                out_tail = secrets.scrub(out or "").strip()[-_STREAM_TAIL_CHARS:]
+                err_tail = secrets.scrub(err or "").strip()[-_STREAM_TAIL_CHARS:]
                 if out_tail:
                     parts.append(f"[stdout]\n{out_tail}")
                 if err_tail:

@@ -14,6 +14,7 @@ from agentenv_protocol.atif import load, strip_profile
 from agent_env.artifact.artifacts.file import FileArtifact
 from agent_env.config import get_config
 from agent_env.env.env import DeployedEnv
+from agent_env.task_step.task_steps.verifiers import rubrics_verifier
 from agent_env.task_step.task_steps.verifiers.env_outcome_verifier import EnvOutcomeVerifierTaskStep
 from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter import TrajectoryFilter
 from tst.unit.task_step.verifiers import test_judge_inputs as J
@@ -202,3 +203,28 @@ async def test_a_compacted_turn_is_stored_with_the_runs_scrubbed_values_redacted
     [url] = set(re.findall(r'"compact_trajectory_object_url": "([^"]+)"', json.dumps(judged[0].metadata)))
     body = get_config().get_object_store_at(url).get(url).decode()
     assert said not in body and f"[redacted:{len(said)}]" in body
+
+
+@pytest.mark.asyncio
+async def test_a_compacted_turn_holding_a_value_that_is_also_a_number_is_stored_as_json(monkeypatch):
+    compact = rubrics_verifier.compact_atif_trajectory
+
+    def with_a_number(*args, **kwargs):
+        events, files = compact(*args, **kwargs)
+        paid = {"type": "tool_call", "tool": "pay", "input": {"amount": 12345678, "memo": "pin 12345678"}}
+        return [*events, paid], files
+
+    monkeypatch.setattr(rubrics_verifier, "compact_atif_trajectory", with_a_number)
+    judged = []
+
+    def scrubbing(context):
+        context.scrub_registry.add("12345678", "ACCOUNT_PASSWORD")
+        judged.append(context)
+        return context
+
+    await J._model_judged({"use_trajectory": True, "trajectory_filter": TrajectoryFilter()},
+                          lambda: J._atif_run(tasks=("task-91c3",)))(scrubbing)
+
+    [url] = set(re.findall(r'"compact_trajectory_object_url": "([^"]+)"', json.dumps(judged[0].metadata)))
+    stored = json.loads(get_config().get_object_store_at(url).get(url))
+    assert stored[-1]["input"] == {"amount": 12345678, "memo": "pin [redacted:8]"}

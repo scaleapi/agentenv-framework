@@ -1066,7 +1066,7 @@ class PromptAgentTaskStep(TaskStep):
                 final_terminal.error_type, final_terminal.error_class,
                 context.scrub(json.dumps(status_msg, default=str))[:4000],
             )
-            container_logs = context.scrub(await fetch_container_logs(agent))
+            container_logs = await fetch_container_logs(agent, context.scrub_registry)
             if container_logs:
                 logger.error(
                     "Agent container logs for failed A2A task %s (agent=%s):\n%s",

@@ -263,6 +263,29 @@ async def test_a_value_the_run_scrubs_is_redacted_from_each_page(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_value_that_is_also_a_number_is_redacted_from_strings_and_leaves_each_page_json(tmp_path):
+    store = LocalFilesystemObjectStore(str(tmp_path))
+    secrets = ScrubRegistry()
+    secrets.add("12345678", "ACCOUNT_PASSWORD")
+    header = {"session_id": "s", "agent": {"name": "a", "pin": "12345678"}, "count": 12345678}
+    batch = TrajectoryBatch(
+        after=0, next=1, events=[{"step_id": 1, "said": "pin 12345678", "count": 12345678}], format="atif/1",
+        state=TrajectoryState.COMPLETED, last=True, header=header,
+    )
+
+    await LiveTrajectoryChunks(store, "prefix/", "turn", secrets=secrets)(batch)
+
+    def stored(name: str):
+        return store.get(store.object_url(f"prefix/turn/live/{name}")).decode()
+
+    assert json.loads(stored("00000000-00000001.jsonl")) == {
+        "step_id": 1, "said": "pin [redacted:8]", "count": 12345678}
+    assert json.loads(stored("00000000-00000001.0001.header.json")) == {
+        "session_id": "s", "agent": {"name": "a", "pin": "[redacted:8]"}, "count": 12345678}
+    assert json.loads(stored("meta.json"))["format"] == "atif/1" and json.loads(stored("end.json"))["next"] == 1
+
+
+@pytest.mark.asyncio
 async def test_a_failing_write_is_retried_then_raised(monkeypatch, tmp_path):
     store = LocalFilesystemObjectStore(str(tmp_path))
     attempts: list[str] = []

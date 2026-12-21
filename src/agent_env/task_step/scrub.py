@@ -46,10 +46,6 @@ class ScrubRegistry:
         while there is none."""
         return self._secrets.scrub(value)
 
-    def scrub_bytes(self, body: bytes) -> bytes:
-        """``scrub`` for a UTF-8 body, such as a JSON page."""
-        return self.scrub(body.decode()).encode() if self._held else body
-
     def restore(self, stored: Any, live: Any) -> Any:
         """``stored``, a record of ``live``, with each part that is that part of ``live`` scrubbed taken from ``live``,
         unless it holds a marker two scrubbed strings of one length write, which could stand for either. Below a part
