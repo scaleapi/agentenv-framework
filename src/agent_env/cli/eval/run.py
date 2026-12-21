@@ -4,14 +4,17 @@
 It prints the instance's id first and its summary last. What it prints before the instance exists (the eval, its
 tasks, lint, what resolution pinned) goes to stderr, so stdout opens with the id; with ``--json``, stdout is one JSON
 document and the progress goes to stderr too. It exits with what the instance says, the first of these that applies:
-128 + the signal when a Ctrl-C or SIGTERM stopped it, ``EXIT_UNGRADED`` when a slot didn't end graded, and
-``EXIT_FAIL_UNDER`` when the headline mean, or ``--grade``'s, is under ``--fail-under``; else 0. A signal that comes
-after the run has ended, as the command exits, changes nothing."""
+128 + the signal when a Ctrl-C or SIGTERM stopped it, ``EXIT_UNGRADED`` when a run gave the numbers no value (it
+ended ungraded, but for its agent's own failure, which counts as 0, or never ran), and ``EXIT_FAIL_UNDER`` when the
+headline mean, or ``--grade``'s, is under ``--fail-under``; else 0. A signal before the eval starts exits 128 + the
+signal too, nothing written; one after the instance is released, as the command prints and exits, changes nothing.
+When the engine fails once the instance exists, the instance is still written as ``--json`` and ``--output-dir`` ask,
+its exit code 1, before the error."""
 
 import json
 import os
 import signal
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import click
 
@@ -23,7 +26,7 @@ from agent_env.cli.utils import judge_samples_option, min_judge_agreement_option
 from agent_env.config.model import role_model_overrides
 from agent_env.eval.engine import EvalEvent, EvalPlan, EvalRequest, EvalRun, EventKind, drive
 from agent_env.eval.headline import TaskGrades, resolve_headline
-from agent_env.eval.instance import EvalSettings, EvalSource, Slot, SourceKind
+from agent_env.eval.instance import EvalInstance, EvalSettings, EvalSource, Slot, SourceKind
 from agent_env.eval.instance_store import get_eval_instance, get_slots
 from agent_env.eval.resolve import pinned_lines
 from agent_env.eval.summary.load import read_summary_inputs
@@ -53,7 +56,8 @@ SIGNAL_EXIT_BASE = 128
               help=f"Exit {EXIT_FAIL_UNDER} when the headline mean, or --grade's, is under this; refused when a task "
                    "has no single headline and no --grade names one")
 @click.option("--output-dir", default=None, type=click.Path(file_okay=False),
-              help=f"Write {EVAL_INSTANCE_FILE} here: the eval instance, its summary and every slot's attempts")
+              help=f"Write {EVAL_INSTANCE_FILE} here: the eval instance, its summary and every slot's attempts; "
+                   "created before anything runs")
 @click.option("--json", "as_json", is_flag=True,
               help="Print one JSON document (the instance, its summary, its slots and the exit code) on stdout")
 @click.option("--agent-model", default=None, type=str, help="Override the model used by prompt_agent steps")
@@ -76,6 +80,12 @@ def run(eval_id: str, eval_version: Optional[int], k: int, max_concurrency: Opti
         raise click.BadParameter("must be above 0 and at most 1", param_hint="'--min-passing-score'")
     if fail_under is not None and not 0.0 <= fail_under <= 1.0:
         raise click.BadParameter("must be from 0 to 1", param_hint="'--fail-under'")
+    if output_dir:
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError as e:
+            raise click.BadParameter(f"can't create it: {e.strerror or e}", param_hint="'--output-dir'") from e
+    signals = _Signals()
 
     from agent_env.eval import Eval
     from agent_env.task import Task
@@ -118,15 +128,14 @@ def run(eval_id: str, eval_version: Optional[int], k: int, max_concurrency: Opti
         metadata={"agent_env_hub": {"caller": client_id}} if client_id else {})
     if not as_json:
         print_banner(err=True)
-    progress = _Progress(tasks, k, err=as_json)
+    progress = _Progress(tasks, k, err=as_json, on_released=signals.hold)
     try:
         result = drive(request, on_event=progress, on_plan=_echo_pinned)
     except Exception as e:
-        _hold_late_signals()
+        signals.hold()
         if progress.instance_id is not None:
-            _report_failure(progress.instance_id, e, err=as_json)
+            _report_failure(progress.instance_id, e, output_dir, as_json)
         raise
-    _hold_late_signals()
     _finish(result, fail_under, output_dir, as_json)
 
 
@@ -151,13 +160,15 @@ class _Progress:
     """Prints the engine's events as they come: the instance's id first, then a line per attempt submitted and per
     attempt ended, its result line as ``agent-env run`` prints it."""
 
-    def __init__(self, tasks, k: int, *, err: bool):
+    def __init__(self, tasks, k: int, *, err: bool, on_released: Callable[[], None]):
         self.tasks = {(task.id, task.version): task for task in tasks}
-        self.k, self.err = k, err
+        self.k, self.err, self.on_released = k, err, on_released
         self.instance_id: Optional[str] = None
 
     def __call__(self, event: EvalEvent) -> None:
-        if event.kind is EventKind.CREATED:
+        if event.kind is EventKind.RELEASED:
+            self.on_released()
+        elif event.kind is EventKind.CREATED:
             self.instance_id = event.instance_id
             click.echo(click.style(f"Eval instance {event.instance_id}", bold=True), err=self.err)
         elif event.kind is EventKind.SUBMITTED:
@@ -189,31 +200,37 @@ class _Progress:
 def _finish(result: EvalRun, fail_under: Optional[float], output_dir: Optional[str], as_json: bool) -> None:
     instance, summary = get_eval_instance(result.instance_id), result.summary.to_dict()
     code = exit_code(result, summary, fail_under)
+    _show(instance, summary, code, output_dir, as_json)
+    if code == EXIT_FAIL_UNDER and not as_json:
+        click.echo(click.style(f"\nThe headline mean {_headline_mean(summary)} is under --fail-under {fail_under}",
+                               fg="red"))
+    raise SystemExit(code)
+
+
+def _show(instance: EvalInstance, summary: Mapping[str, Any], code: int, output_dir: Optional[str],
+          as_json: bool) -> None:
+    """The instance, its summary, its slots and ``code`` written to ``output_dir``, what its runs left up, then the
+    document on stdout with ``--json``, else the summary's lines."""
     document = {"eval_instance": instance.to_dict(), "summary": summary,
-                "slots": [slot.to_dict() for slot in get_slots(result.instance_id)], "exit_code": code}
+                "slots": [slot.to_dict() for slot in get_slots(instance.id)], "exit_code": code}
     if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
         path = os.path.join(output_dir, EVAL_INSTANCE_FILE)
         with open(path, "w") as out:
             json.dump(document, out, indent=2)
         click.echo(click.style(f"Wrote {path}", fg="blue"), err=True)
-    _echo_still_up(result.instance_id, err=as_json)
+    _echo_still_up(instance.id, err=as_json)
     if as_json:
         click.echo(json.dumps(document, indent=2))
     else:
         click.echo()
         for line in render_summary(instance, summary):
             click.echo(line)
-        if code == EXIT_FAIL_UNDER:
-            click.echo(click.style(f"\nThe headline mean {_headline_mean(summary)} is under --fail-under {fail_under}",
-                                   fg="red"))
-    raise SystemExit(code)
 
 
 def exit_code(result: EvalRun, summary: Mapping[str, Any], fail_under: Optional[float]) -> int:
     """The command's exit code from how the instance ended: 128 + the signal that stopped it; else ``EXIT_UNGRADED``
-    when a slot didn't end graded; else ``EXIT_FAIL_UNDER`` when the headline mean (or ``--grade``'s) is under
-    ``fail_under``, or no task has one; else 0."""
+    when a run gave the numbers no value, as the summary counts them, a run its agent failed counting as 0; else
+    ``EXIT_FAIL_UNDER`` when the headline mean (or ``--grade``'s) is under ``fail_under``, or no task has one; else 0."""
     if result.signum is not None:
         return SIGNAL_EXIT_BASE + result.signum
     runs = summary["stats"]["runs"]
@@ -249,8 +266,9 @@ def _echo_still_up(instance_id: str, *, err: bool) -> None:
         echo_finish_teardown(list(still_up), err=err)
 
 
-def _report_failure(instance_id: str, error: BaseException, *, err: bool) -> None:
-    """What stopped the engine, and the instance's summary as its slots stand, before the error is raised."""
+def _report_failure(instance_id: str, error: BaseException, output_dir: Optional[str], as_json: bool) -> None:
+    """What stopped the engine, and the instance as its slots stand, shown as a finished one is with exit code 1,
+    before the error is raised."""
     click.echo(click.style(f"The eval stopped: {type(error).__name__}: {error}", fg="red"), err=True)
     try:
         instance = get_eval_instance(instance_id)
@@ -258,13 +276,23 @@ def _report_failure(instance_id: str, error: BaseException, *, err: bool) -> Non
     except Exception as unreadable:
         click.echo(f"Its summary couldn't be read: {type(unreadable).__name__}: {unreadable}", err=True)
         return
-    for line in render_summary(instance, summary):
-        click.echo(line, err=err)
-    _echo_still_up(instance_id, err=err)
+    _show(instance, summary, 1, output_dir, as_json)
 
 
-def _hold_late_signals() -> None:
-    """Once the run has ended, a Ctrl-C or SIGTERM is ignored for the rest of the process: the command still exits with
-    the run's status, never dying of the signal while it prints or shuts down."""
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, signal.SIG_IGN)
+class _Signals:
+    """The command's Ctrl-C and SIGTERM, which the engine takes over while it drives and hands back after: until the
+    instance is released they exit 128 + the signal; from then on, for the rest of the process, they are ignored, so
+    the command still exits with the run's status, never dying of a signal while it prints or shuts down."""
+
+    def __init__(self) -> None:
+        self.held = False
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            if signal.getsignal(signum) is not signal.SIG_IGN:
+                signal.signal(signum, self._on_signal)
+
+    def hold(self) -> None:
+        self.held = True
+
+    def _on_signal(self, signum: int, frame) -> None:
+        if not self.held:
+            raise SystemExit(SIGNAL_EXIT_BASE + signum)

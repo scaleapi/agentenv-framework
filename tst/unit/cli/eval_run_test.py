@@ -1,6 +1,6 @@
 """``agent-env eval run`` on the eval engine, through a fake runner that writes each run's task instance and result:
 the instance's id first on stdout and its summary last, ``--json`` and ``--output-dir``, the exit codes and which wins,
-the refusals made before anything runs, and a Ctrl-C that comes after the run has ended."""
+the refusals made before anything runs, and a Ctrl-C or SIGTERM before the eval starts or after the run has ended."""
 
 import importlib
 import json
@@ -28,6 +28,7 @@ pytestmark = pytest.mark.usefixtures("local_stores")
 PASSED = result("passed", grades={"check": grade(1.0)})
 BELOW = result("below_threshold", grades={"check": grade(0.5)})
 UNGRADED = result("ungraded", cause="verifier_failed")
+AGENT_TIMED_OUT = result("ungraded", cause="agent_timeout")
 
 
 @pytest.fixture
@@ -92,7 +93,10 @@ def test_json_is_one_document_on_stdout_and_output_dir_writes_it_inside_the_fold
     (lambda run: BELOW, ("--fail-under", "0.4"), 0),
     (lambda run: UNGRADED if run.task_id == "tasks/b" else PASSED, (), 2),
     (lambda run: UNGRADED if run.task_id == "tasks/b" else BELOW, ("--fail-under", "0.9"), 2),
-], ids=["graded", "under-fail-under", "over-fail-under", "ungraded", "ungraded-beats-fail-under"])
+    (lambda run: AGENT_TIMED_OUT if run.task_id == "tasks/b" else PASSED, (), 0),
+    (lambda run: AGENT_TIMED_OUT if run.task_id == "tasks/b" else PASSED, ("--fail-under", "0.6"), 1),
+], ids=["graded", "under-fail-under", "over-fail-under", "ungraded", "ungraded-beats-fail-under",
+        "agent-failure-counts-0", "agent-failure-0-under-fail-under"])
 def test_the_exit_code_says_how_the_instance_ended(eval_of, outcome_of, args, code):
     eval_of(("a", None), ("b", None))
     outcome = invoke(FakeRunner(outcome_of), *args)
@@ -177,11 +181,45 @@ def test_a_failed_engine_records_its_error_prints_the_summary_and_exits_non_zero
     assert "· interrupted" in outcome.output
 
 
-def test_a_ctrl_c_after_the_run_has_ended_leaves_the_runs_own_exit_code(eval_of, monkeypatch, sigint_handled):
+def test_a_failed_engine_still_writes_the_instance_as_json_and_to_the_output_dir(eval_of, tmp_path):
+    class RefusesTheSecond(FakeRunner):
+        async def submit(self, task_id, task_version=None, **kwargs):
+            if self.runs:
+                raise RuntimeError("the runner is down")
+            return await super().submit(task_id, task_version, **kwargs)
+
+    eval_of(("a", None), ("b", None))
+    folder = tmp_path / "out"
+    outcome = invoke(RefusesTheSecond(polls=None), "--json", "--output-dir", str(folder))
+    document = json.loads(outcome.stdout)
+    assert outcome.exit_code == 1 and json.loads((folder / "eval_instance.json").read_text()) == document
+    assert (document["exit_code"], document["eval_instance"]["status"]) == (1, "interrupted")
+    assert document["eval_instance"]["error"] == {"type": "RuntimeError", "message": "the runner is down"}
+    assert len(document["slots"]) == 2 and "The eval stopped" in outcome.stderr
+
+
+def test_an_output_dir_that_cant_be_created_is_refused_before_anything_runs(eval_of, tmp_path):
+    (tmp_path / "a-file").write_text("")
+    eval_of(("a", None))
+    outcome = invoke(FakeRunner(lambda run: PASSED), "--output-dir", str(tmp_path / "a-file" / "out"))
+    assert outcome.exit_code == 2 and "can't create it" in outcome.output
+    assert list_eval_instances() == []
+
+
+@pytest.fixture
+def signals_handled():
+    """Ctrl-C and SIGTERM handled as a process handles them by default, for a test that sends them: a CI job started in
+    the background runs with them ignored, and ``eval run`` keeps an ignore it inherits."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+def test_a_signal_after_the_run_has_ended_leaves_the_runs_own_exit_code(eval_of, monkeypatch, signals_handled, signum):
     render = eval_run.render_summary
 
     def interrupted_while_printing(instance, summary):
-        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signum)
         return render(instance, summary)
 
     monkeypatch.setattr(eval_run, "render_summary", interrupted_while_printing)
@@ -189,3 +227,27 @@ def test_a_ctrl_c_after_the_run_has_ended_leaves_the_runs_own_exit_code(eval_of,
     outcome = invoke(FakeRunner(lambda run: PASSED))
     assert outcome.exit_code == 0, outcome.output
     assert "Traceback" not in outcome.output and "finished" in outcome.stdout
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+def test_a_signal_as_the_runner_stops_after_the_release_leaves_the_runs_own_exit_code(eval_of, signals_handled,
+                                                                                      signum):
+    class SignalledAsItStops(FakeRunner):
+        async def stop(self):
+            signal.raise_signal(signum)
+            await super().stop()
+
+    eval_of(("a", None))
+    outcome = invoke(SignalledAsItStops(lambda run: BELOW), "--fail-under", "0.9")
+    [instance] = list_eval_instances()
+    assert (outcome.exit_code, instance.status) == (eval_run.EXIT_FAIL_UNDER, "finished"), outcome.output
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+def test_a_signal_before_the_eval_starts_exits_128_plus_it_and_writes_nothing(eval_of, monkeypatch, signals_handled,
+                                                                              signum):
+    monkeypatch.setattr(eval_run, "_echo_pinned", lambda plan: signal.raise_signal(signum))
+    eval_of(("a", None))
+    outcome = invoke(FakeRunner(lambda run: PASSED))
+    assert outcome.exit_code == 128 + signum, outcome.output
+    assert list_eval_instances() == [] and "Traceback" not in outcome.output

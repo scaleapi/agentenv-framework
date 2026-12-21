@@ -80,7 +80,8 @@ class EvalEvent:
 
 @dataclass(frozen=True)
 class EvalRun:
-    """How a driven instance ended: its status, its final summary and, under ``drive``, the first signal it got."""
+    """How a driven instance ended: its status, its final summary and, under ``drive``, the signal that stopped it, the
+    first to come before the instance was released; one after, as the runner stops, stopped nothing."""
 
     instance_id: str
     status: EvalInstanceStatus
@@ -115,7 +116,7 @@ def engine_result(record: RunRecord) -> dict[str, Any]:
 class EvalDriver:
     """Drives one planned instance through ``runner``: ``start`` records it and takes its lease, ``run`` submits and
     follows its attempts to the end and releases it. ``result`` is how it ended, once it has, and ``failure`` what
-    stopped it, when something other than a cancel did."""
+    stopped it, when something other than a cancel did; ``cancelled`` says a cancel did."""
 
     POLL_SECONDS = 2.0
     RENEW_SECONDS = DRIVER_LEASE_SECONDS / 4
@@ -128,6 +129,7 @@ class EvalDriver:
         self.slots = {slot.id: slot for slot in plan.slots}
         self.result: Optional[EvalRun] = None
         self.failure: Optional[BaseException] = None
+        self.cancelled = False
         self._ledgers: dict[str, list[Mapping[str, Any]]] = {}
         self._in_flight: dict[str, _InFlight] = {}
         self._submitted: list[str] = []
@@ -168,7 +170,9 @@ class EvalDriver:
             self.failure = e
             raise
         except (asyncio.CancelledError, Exception) as e:
-            if not isinstance(e, asyncio.CancelledError):
+            if isinstance(e, asyncio.CancelledError):
+                self.cancelled = True
+            else:
                 self.failure = e
             await self._interrupt()
             raise
@@ -360,7 +364,7 @@ def drive(request: EvalRequest, runner: Optional[Runner] = None, *,
         raise driver.failure
     if not outcome.cancelled() and outcome.exception() is not None:
         raise outcome.exception()
-    return dataclasses.replace(driver.result, signum=interrupts.signum)
+    return dataclasses.replace(driver.result, signum=interrupts.signum if driver.cancelled else None)
 
 
 async def _owning(driver: EvalDriver) -> EvalRun:
