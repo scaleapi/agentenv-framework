@@ -778,10 +778,10 @@ def _site(name: str, live: bool = False) -> MagicMock:
                      allow_hosts=[f"api.{name}.test"] if live else [])
 
 
-def _browsing(*computers, browser_envs=None, websites=("shop",), live=()) -> MultiEnv:
+def _browsing(*computers, browser_envs=None, websites=("shop",), live=(), topology=None) -> MultiEnv:
     return MultiEnv(id="office", version=1, mcp_server_envs=[],
                     website_envs=[*(_site(name) for name in websites), *(_site(name, live=True) for name in live)],
-                    computer_envs=list(computers), browser_envs=browser_envs)
+                    computer_envs=list(computers), browser_envs=browser_envs, topology=topology)
 
 
 @pytest.fixture
@@ -794,6 +794,12 @@ def routes(monkeypatch):
 
 
 # --- its website browser: the field ---
+
+def test_a_topology_cant_place_a_browser_computer_which_runs_on_a_sandbox_of_its_own():
+    with pytest.raises(ValueError, match="@browser names the website browser, which runs on a sandbox of its own"):
+        _browsing(browser_envs=[FakeBrowser()], topology={"segments": {"sites": ["@browser", "@sites"]}})
+    assert _browsing(browser_envs=[_playwright()], topology={"segments": {"sites": ["@browser", "@sites"]}}).topology
+
 
 def test_browser_envs_is_written_only_when_set_and_none_and_empty_read_back_as_they_were():
     chromium = FakeBrowser()
@@ -879,7 +885,7 @@ def test_without_a_run_override_a_multi_env_with_websites_gets_the_configs_defau
 def test_a_runs_browser_the_store_doesnt_hold_yet_is_left_for_the_gateway_to_look_up(local_stores):
     office = _browsing()
     assert office.website_browser() == WebsiteBrowser(runs=True)
-    assert env_gateway_provider._gateway_topology(office).website_browser is env_gateway_provider._THE_RUNS
+    assert env_gateway_provider._fronted(office).website_browser is env_gateway_provider._THE_RUNS
 
 
 @pytest.mark.parametrize("browser_envs, runs, expected", [
@@ -896,7 +902,7 @@ def test_the_gateway_runs_an_mcp_server_browser_and_leaves_a_browser_computer_to
     office = _browsing(browser_envs=named)
     with patch("agent_env.env.env.Env.get", return_value=runs()), \
             patch.object(env_gateway_provider, "website_config", return_value=MagicMock()):
-        browser = env_gateway_provider._gateway_topology(office).website_browser
+        browser = env_gateway_provider._fronted(office).website_browser
     assert getattr(browser, "id", None) == expected
 
 
@@ -913,7 +919,7 @@ def test_the_gateway_lists_the_sites_by_name_only_for_a_browser_computer(browser
     office = _browsing(browser_envs=named)
     with patch("agent_env.env.env.Env.get", return_value=runs()), \
             patch.object(env_gateway_provider, "website_config", return_value=MagicMock()) as config:
-        env_gateway_provider._gateway_topology(office)
+        env_gateway_provider._fronted(office)
     assert config.call_args_list and {call.kwargs["listed_by_name"] for call in config.call_args_list} == {by_name}
 
 
@@ -927,7 +933,7 @@ def test_a_lone_website_with_a_browser_computer_as_the_runs_browser_is_refused_n
 def test_a_browser_mcp_server_joins_the_gateways_mcp_servers_on_the_sites_network():
     servers, images = env_gateway_provider._with_browser([], [], _playwright())
     assert servers == [MCPServerConfig(image="registry.example/playwright-image:v1", environment_name="playwright-mcp",
-                                       networks=(env_gateway_provider._SITES_NETWORK,))]
+                                       website_browser=True)]
     assert [image.id for image in images] == ["playwright-image"]
 
 
@@ -1003,7 +1009,7 @@ async def test_no_browser_deploys_no_child_and_gives_the_gateway_none(gateway, p
     office = _browsing(browser_envs=[])
     await office.deploy()
     assert gateway.options[0]["children"] is None
-    assert env_gateway_provider._gateway_topology(_browsing(browser_envs=[], websites=())).website_browser is None
+    assert env_gateway_provider._fronted(_browsing(browser_envs=[], websites=())).website_browser is None
 
 
 def test_a_browser_computers_entry_is_checked_as_any_computers_and_an_mcp_server_browsers_is_refused(providers):
