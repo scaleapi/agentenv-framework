@@ -33,6 +33,10 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
 from agent_env.task_step.task_steps.verifiers.user_sim_judge_core import Turn, UserSimRun
 from tst.unit.task_step.always_on_harness import Fail
 from tst.unit.task_step.verifiers.test_user_sim_judge import _always_on, _grader, _litellm_answers, _user_sim_steps
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _OFFERS_ATIF, _offering, _trajectory_reads, said
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _step as _chat_step
+from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, text
+from tst.unit.task_step.test_user_sim_satisfaction import _hannah_rater, rated
 from tst.util.config import install_model_config
 
 JUDGE = "anthropic/claude-sonnet-4-6"  # a model LiteLLM knows, so its mock_response answers
@@ -695,6 +699,36 @@ async def test_an_always_on_run_its_agent_s_failed_turns_ended_is_graded_as_its_
     assert (entry["score_1_5"], entry["incidents"]) == (4.4, 1)
     assert ctx.metadata["grades"]["grading"]["verifier_status"] == "graded"
 
+
+
+@pytest.mark.usefixtures("local_stores", "litellm_config")
+@pytest.mark.asyncio
+async def test_a_chat_run_s_and_its_rating_s_user_sim_trajectories_never_reach_the_judge(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), text("glad to help")],
+                        USER: [said("reply", "make it shorter", "D1"), said("done", "perfect, thanks!"),
+                               text(json.dumps(rated(4)))]})
+    _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    await _chat_step().execute(ctx)
+    await _hannah_rater().execute(ctx)
+    _judged(ctx, run_step="talk")
+    calls = _litellm_answers(monkeypatch, lambda kwargs: json.dumps(_answer()))
+    await _step(run_step_id="talk").execute(ctx)
+
+    store = get_config().get_object_store()
+    for n, summary in enumerate([*ctx.metadata["user_sim_reads"]["talk"], ctx.metadata[SATISFACTION_KEY]["talk"]]):
+        full = usj.load_stored(summary["object_url"])
+        assert full["user_sim_trajectories"]
+        for kept in (summary, full):
+            kept["user_sim_trajectory_urls"] = [f"file:///native-{n}.json"] * len(kept["user_sim_trajectory_urls"])
+            del kept["user_sim_trajectories"]
+        summary["object_url"] = store.put(f"stripped/{n}.json", json.dumps(full).encode(),
+                                          content_type="application/json")
+    await _step(run_step_id="talk").execute(ctx)
+
+    with_copies, without = calls
+    assert without["messages"] == with_copies["messages"]
+    assert ctx.metadata["grades"]["grading"]["verifier_status"] == "graded"
 
 def _chat(monkeypatch, run: UserSimRun) -> TaskStepContext:
     """A chat run's context, judged clean by its user sim judge, its reading stubbed as test_user_sim_judge stubs it."""

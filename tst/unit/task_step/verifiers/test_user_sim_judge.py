@@ -696,7 +696,7 @@ async def test_a_chat_run_s_user_sim_trajectories_never_reach_the_judge(monkeypa
 
     store = get_config().get_object_store()
     for n, summary in enumerate(ctx.metadata["user_sim_reads"]["talk"]):
-        full = usj._load(summary["object_url"])
+        full = usj.load_stored(summary["object_url"])
         for read in (summary, full):
             read["user_sim_trajectory_urls"] = [f"file:///native-{n}.json"]
             del read["user_sim_trajectories"]
