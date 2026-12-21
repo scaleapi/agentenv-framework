@@ -99,6 +99,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
 
     # The co-deployed servicedb is snapshottable as a container image
     supports_restore_from_snapshot = True
+    renders_on_networks = True
 
     def __init__(self, service_db_config: "ServiceDBConfig | None" = None):
         """``service_db_config`` (the servicedb image config) is static per provider, so it's held

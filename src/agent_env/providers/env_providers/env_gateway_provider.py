@@ -125,6 +125,10 @@ _LOG_LINE_CHARS = 300
 # Gathering it may stall with the connection; past this, the deploy raises the error it had.
 _DOWN_SERVICES_TIMEOUT_S = 60.0
 
+# What Docker says when its address pools hold no subnet for another network, in current and older releases.
+_ADDRESS_POOLS_EXHAUSTED = ("all predefined address pools have been fully subnetted",
+                            "could not find an available, non-overlapping IPv4 address pool")
+
 # MCP server health-check budget. Some servers wait on an upstream before they bind; a server
 # that is up passes its first probe, so the long start period only delays failing a broken one.
 MCP_HC_RETRIES = 30
@@ -146,6 +150,9 @@ class MCPServerConfig:
     networks: tuple[str, ...] = (_ENV_NETWORK,)
     settings: dict = field(default_factory=dict)
     secret_settings: tuple[str, ...] = ()
+    # The website browser a deploy with websites runs among its servers, which the env's topology places with the sites.
+    # ``networks`` is the older way to say so, (_SITES_NETWORK,), kept for callers that still pass it.
+    website_browser: bool = False
 
     def __post_init__(self) -> None:
         self.networks = tuple(self.networks)
@@ -153,10 +160,8 @@ class MCPServerConfig:
             raise ValueError(f"MCP server {self.environment_name!r}: networks is {(_ENV_NETWORK,)}, or "
                              f"{(_SITES_NETWORK,)} for the website browser, not {self.networks!r}; the env's "
                              "topology places a server in any other network")
-
-    @property
-    def is_website_browser(self) -> bool:
-        return self.networks == (_SITES_NETWORK,)
+        self.website_browser = self.website_browser or self.networks == (_SITES_NETWORK,)
+        self.networks = (_SITES_NETWORK,) if self.website_browser else (_ENV_NETWORK,)
 
 
 @dataclass
@@ -364,9 +369,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
     def _placement(self, mcp_servers: list[MCPServerConfig], website_configs: list[WebsiteConfig] | None = None,
                    sidecars: list[SidecarConfig] | None = None, *, topology: dict | None,
                    store_in_stack: bool = True) -> gateway_topology.Placement:
-        browser = next((s.environment_name for s in mcp_servers if s.is_website_browser), None)
+        browser = next((s.environment_name for s in mcp_servers if s.website_browser), None)
         stack = gateway_topology.Stack(
-            servers=tuple(s.environment_name for s in mcp_servers if not s.is_website_browser),
+            servers=tuple(s.environment_name for s in mcp_servers if not s.website_browser),
             sites=tuple(gateway_topology.Site(
                 name=wc.environment_name, backend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_BACKEND_SUFFIX}",
                 frontend=f"{wc.environment_name}-{AGENT_ENV_WEBSITE_FRONTEND_SUFFIX}" if wc.frontend_image else None,
@@ -382,12 +387,12 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port, host_ips=host_ips)
         placement = self._placement(mcp_servers, website_configs, sidecars, topology=topology, store_in_stack=bool(lines))
         if placement.db_networks != (_ENV_NETWORK,) and lines:
-            try:
-                lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
-                                                                 host_ips=host_ips, networks=placement.db_networks)
-            except TypeError as e:
-                raise ValueError(f"State store {type(state_provider).__name__} can't place its containers in the "
-                                 f"segments the env's topology sets ({e})") from e
+            if not state_provider.renders_on_networks:
+                raise ValueError(f"State store {type(state_provider).__name__} can't place its containers on the networks "
+                                 f"the env's topology puts {env_topology.DB} on ({', '.join(placement.db_networks)}); keep "
+                                 f"{env_topology.DB} in the env segment alone, or deploy on a store that can")
+            lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port,
+                                                             host_ips=host_ips, networks=placement.db_networks)
         return lines, placement
 
     def create_docker_compose(
@@ -927,6 +932,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             website_browser = run_website_browser() if website_configs else None
         if website_browser is not None:
             mcp_servers, mcp_server_images = _with_browser(mcp_servers, mcp_server_images, website_browser)
+        if not env_topology.is_default(self._topology):  # refuses a store that can't keep it before the VM exists
+            self._placed_store(mcp_servers, website_configs, sidecars, self._state_provider, self._state_instance,
+                               host_port=None, host_ips=(), topology=self._topology)
 
         # Local Postgres also preloads its servicedb image set (servicedb + pgweb + db-mcp); an
         # external store has no co-deployed containers, and image pull dominates VM deploy latency.
@@ -1386,6 +1394,11 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             await sandbox.exec_script(f"cd {layout.app_dir} && {layout.compose_command_from_app_dir} up -d {args}".rstrip(),
                                       max_retries=2)
         except RuntimeError as e:
+            if any(marker in str(e) for marker in _ADDRESS_POOLS_EXHAUSTED):
+                raise RuntimeError(
+                    "The sandbox's Docker daemon has no network address space left for this stack's networks: a stock "
+                    "daemon allows about 29 bridge networks across every stack it runs. Remove networks other stacks "
+                    "left (docker network prune), or deploy on a sandbox of its own") from e
             down = await self._down_services(sandbox)
             if down is None:
                 raise
@@ -1813,12 +1826,13 @@ def _with_browser(mcp_servers: list[MCPServerConfig], images: list[DockerImageAr
                   browser: "MCPServerEnv") -> tuple[list[MCPServerConfig], list[DockerImageArtifact]]:
     """``mcp_servers`` and their ``images`` with the website browser ``browser`` among them, on the network it shares
     with the gateway and the sites."""
-    return [*mcp_servers, mcp_server_config(browser, networks=(_SITES_NETWORK,))], [*images, browser.docker_image_artifact]
+    return [*mcp_servers, mcp_server_config(browser, website_browser=True)], [*images, browser.docker_image_artifact]
 
 
-def mcp_server_config(env: "MCPServerEnv", *, networks: tuple[str, ...] = (_ENV_NETWORK,)) -> MCPServerConfig:
+def mcp_server_config(env: "MCPServerEnv", *, website_browser: bool = False) -> MCPServerConfig:
     return MCPServerConfig(image=env.docker_image_artifact.image_name, environment_name=env.environment_name,
-                           networks=networks, settings=dict(env.settings), secret_settings=tuple(env.secret_settings))
+                           settings=dict(env.settings), secret_settings=tuple(env.secret_settings),
+                           website_browser=website_browser)
 
 
 def _gateway_topology(env: Env) -> _GatewayTopology:

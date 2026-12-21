@@ -5,7 +5,7 @@ import pytest
 from agent_env.env import topology
 from agent_env.env.topology import Nodes, database_nodes, segments
 
-NODES = Nodes(servers=("slack", "github", "shell"), sites=("shop",), browser="playwright-mcp", sidecars=("relay",))
+NODES = Nodes(servers=("slack", "github", "shell"), sites=("shop",), browser="playwright-mcp")
 
 
 def _segments(**named) -> dict:
@@ -21,7 +21,7 @@ def test_a_topology_that_names_no_segment_is_the_default(empty):
 
 def test_no_topology_is_the_built_in_segments():
     assert segments(None, NODES) == {
-        "env": {"server:slack", "server:github", "server:shell", "site:shop", "db", "sidecar:relay"},
+        "env": {"server:slack", "server:github", "server:shell", "site:shop", "db"},
         "sites": {"browser", "site:shop"},
     }
     assert list(segments(None, Nodes(servers=("slack",)))) == ["env"]
@@ -59,7 +59,8 @@ def test_a_topology_that_cant_name_the_nodes_is_refused_with_every_reason():
     ({"segments": {"dev": "slack"}}, "topology.segments.dev is a list of names"),
     (_segments(dev=["slack", "gateway"]), "the gateway is in every segment, so leave it out"),
     (_segments(dev=["@everything"]), "there is no group @everything"),
-    (_segments(dev=["gitlab"]), "the env has no server or site named 'gitlab'"),
+    (_segments(dev=["@sidecars"]), "there is no group @sidecars"),
+    (_segments(dev=["gitlab"]), "the env has no server or site named 'gitlab' (the website browser is @browser)"),
 ])
 def test_a_topology_that_cant_place_the_env_says_why(bad, problem):
     found = topology.problems(bad, servers=["slack"], sites=["shop"])

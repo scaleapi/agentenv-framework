@@ -15,13 +15,12 @@ SERVERS = "@servers"
 SITES = "@sites"
 DB = "@db"
 BROWSER = "@browser"
-SIDECARS = "@sidecars"
-GROUPS = (SERVERS, SITES, DB, BROWSER, SIDECARS)
+GROUPS = (SERVERS, SITES, DB, BROWSER)
 
-DEFAULT_SEGMENTS: dict[str, tuple[str, ...]] = {ENV_SEGMENT: (SERVERS, SITES, DB, SIDECARS),
+DEFAULT_SEGMENTS: dict[str, tuple[str, ...]] = {ENV_SEGMENT: (SERVERS, SITES, DB),
                                                 SITES_SEGMENT: (BROWSER, SITES)}
 _SEGMENT_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
-_SERVER, _SITE, _SIDECAR = "server:", "site:", "sidecar:"
+_SERVER, _SITE = "server:", "site:"
 BROWSER_NODE, DB_NODE = "browser", "db"
 
 
@@ -33,17 +32,12 @@ def site_node(name: str) -> str:
     return _SITE + name
 
 
-def sidecar_node(name: str) -> str:
-    return _SIDECAR + name
-
-
 @dataclass(frozen=True)
 class Nodes:
     """What a deploy of an env runs, by the names a topology's entries use."""
     servers: tuple[str, ...] = ()
     sites: tuple[str, ...] = ()
     browser: str | None = None
-    sidecars: tuple[str, ...] = ()
 
 
 def is_default(topology: Any) -> bool:
@@ -145,8 +139,7 @@ def _nodes(name: str, nodes: Nodes) -> tuple[set[str], str | None]:
     sites = {site_node(site) for site in nodes.sites}
     if name in GROUPS:
         return {SERVERS: servers, SITES: sites, DB: {DB_NODE},
-                BROWSER: {BROWSER_NODE} if nodes.browser else set(),
-                SIDECARS: {sidecar_node(sidecar) for sidecar in nodes.sidecars}}[name], None
+                BROWSER: {BROWSER_NODE} if nodes.browser else set()}[name], None
     if name.startswith((_SERVER, _SITE)):
         matches = {name} & (servers | sites)
     else:
@@ -154,7 +147,7 @@ def _nodes(name: str, nodes: Nodes) -> tuple[set[str], str | None]:
         if name == nodes.browser:
             matches.add(BROWSER_NODE)
     if not matches:
-        return set(), f"the env has no server or site named {name!r}"
+        return set(), f"the env has no server or site named {name!r} (the website browser is {BROWSER})"
     if len(matches) > 1:
         return set(), f"{name!r} names more than one of the env's nodes: write server:{name} or site:{name}"
     return matches, None

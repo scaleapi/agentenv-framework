@@ -37,9 +37,9 @@ def multi():
 @click.option("--metadata", "metadata_pairs", multiple=True, help="Metadata key=value pair (repeatable)")
 @click.option("--segment", "segments", multiple=True, metavar="NAME=ENTRY[,ENTRY...]",
               help="A segment of its gateway's containers that reach each other, e.g. dev=shell,github (repeatable). "
-                   "An entry is a server's or a website's environment name, a group (@servers, @sites, @db, @browser, "
-                   "@sidecars), or either after a minus to leave it out. Naming 'env' or 'sites' replaces that "
-                   "built-in segment (default: env=@servers,@sites,@db,@sidecars and sites=@browser,@sites)")
+                   "An entry is a server's or a website's environment name, a group (@servers, @sites, @db, @browser), "
+                   "or either after a minus to leave it out. Naming 'env' or 'sites' replaces that built-in segment "
+                   "(default: env=@servers,@sites,@db and sites=@browser,@sites)")
 @click.option("--name", default=None, help="Name agents see this env's MCP server under, e.g. crm -> mcp__crm__<tool> (default: env + 4 random digits per deploy)")
 @env_provider_type_option("What deploys the env: 'gateway' (a gateway in front of its servers and websites, whatever their own "
                           "env_provider_type), or the type of an installed agent_env.env_providers plugin, which deploys them all", "multi")

@@ -34,8 +34,8 @@ class EnvironmentProvider(ABC):
     """Deploys an env and hands back its record; tears down what it created."""
 
     type: ClassVar[str]  # the name an env declares it by, and that its records carry as env_provider_type
-    # Whether it puts an env's containers on the networks its topology's segments set (``agent_env.env.topology``);
-    # one that doesn't deploys only an env that sets no segments.
+    # Whether it can keep an env's topology (``agent_env.env.topology``): each segment's members reaching each other and
+    # the env's entry point, and nothing else of the deploy; one that can't deploys only an env that sets no segments.
     supports_topology: ClassVar[bool] = False
 
     @abstractmethod

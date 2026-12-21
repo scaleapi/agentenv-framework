@@ -21,7 +21,7 @@ from agent_env.providers.env_providers.env_gateway_provider import (
 from agent_env.providers.env_state import DatabaseStateProvider, LocalPostgresStateProvider
 from tst.util.sandbox_providers import mock_provider
 
-ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db", "@sidecars"], "dev": ["shell", "github"]}}
+ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db"], "dev": ["shell", "github"]}}
 
 
 def _compose(topology: dict | None, *, sites: bool = False, browser: bool = False) -> dict:
@@ -107,6 +107,8 @@ SPLIT_DB = {"segments": {"env": ["@servers", "-shell"], "data": ["shell", "@db"]
 
 
 class _OldStore(LocalPostgresStateProvider):
+    renders_on_networks = False
+
     def render_compose_containers(self, environment_names, *, instance, host_port=None, host_ips=None):
         return ["  servicedb:", "    image: postgres:16"]
 
@@ -120,7 +122,8 @@ def _compose_on(store, topology):
 
 
 def test_a_store_that_cant_take_the_segments_networks_is_named_when_they_move_its_containers():
-    with pytest.raises(ValueError, match="State store _OldStore can't place its containers in the segments"):
+    with pytest.raises(ValueError, match="State store _OldStore can't place its containers on the networks the env's "
+                                         "topology puts @db on"):
         _compose_on(_OldStore(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None)), SPLIT_DB)
 
 
@@ -184,19 +187,23 @@ def test_a_deploy_refuses_a_segment_for_a_browser_that_runs_on_a_sandbox_of_its_
 
 def test_a_store_whose_healthcheck_cant_take_the_networks_is_named_too():
     class OldHealthcheck(LocalPostgresStateProvider):
+        renders_on_networks = False
+
         def render_healthcheck_service(self, environment_names, *, instance=None):
             return ["  servicedb:", "    image: postgres:16"]
 
         def render_sidecar_containers(self, environment_names, *, host_port=None, host_ips=None, networks=()):
             return []
 
-    with pytest.raises(ValueError, match="State store OldHealthcheck can't place its containers in the segments"):
+    with pytest.raises(ValueError, match="State store OldHealthcheck can't place its containers on the networks"):
         _compose_on(OldHealthcheck(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None)), SPLIT_DB)
 
 
 def test_a_server_config_still_takes_the_networks_it_took_before_segments():
     assert MCPServerConfig("mcp-shell", "shell", None, ("env-network",), {"a": 1}, ("token",)).settings == {"a": 1}
-    assert MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=["website-network"]).is_website_browser
+    assert MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=["website-network"]).website_browser
+    browser = MCPServerConfig(image="browser", environment_name="playwright-mcp", website_browser=True)
+    assert browser.networks == ("website-network",) and not MCPServerConfig("mcp-shell", "shell").website_browser
     with pytest.raises(ValueError, match="the env's topology places a server in any other network"):
         MCPServerConfig(image="mcp-shell", environment_name="shell", networks=("env-network", "website-network"))
 
@@ -232,3 +239,32 @@ def test_a_vm_deploy_hands_the_envs_topology_to_its_compose_file_and_its_schemas
             disk_size_gb=10))
     assert rendered["topology"] == ISOLATED
     gp._state_provider.prepare.assert_awaited_once_with(["github"], instance=gp._state_instance)
+
+
+def test_a_vm_deploy_refuses_a_store_that_cant_take_the_segments_networks_before_it_creates_the_vm():
+    gp = EnvironmentGatewayProvider()
+    gp._topology = SPLIT_DB
+    gp._state_provider = _OldStore(service_db_config=ServiceDBConfig(db_web_image=None, db_mcp_image=None))
+    gp._state_instance = gp._state_provider.default_instance()
+    sandbox_provider = MagicMock(create_vm=AsyncMock())
+    servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("github", "shell")]
+    with patch("agent_env.env.env.Env.get", return_value=MagicMock(docker_image_artifact=_loadable("gw"))), \
+         patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
+         pytest.raises(ValueError, match="State store _OldStore can't place its containers"):
+        asyncio.run(gp._deploy_via_vm(
+            sandbox_provider=sandbox_provider, mcp_servers=servers,
+            mcp_server_images=[_loadable(f"mcp-{s.environment_name}") for s in servers], gateway_port=18765,
+            website_configs=None, website_images=None, gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60,
+            disk_size_gb=10))
+    sandbox_provider.create_vm.assert_not_awaited()
+
+
+def test_a_daemon_out_of_network_address_space_says_so_rather_than_listing_services():
+    gp = EnvironmentGatewayProvider()
+    sandbox = MagicMock(exec_script=AsyncMock(side_effect=RuntimeError(
+        "Script failed (exit 1):\nstdout: \nstderr: failed to create network env_dev-segment: Error response from "
+        "daemon: all predefined address pools have been fully subnetted")))
+    with patch.object(gp, "_down_services", AsyncMock()) as down, \
+         pytest.raises(RuntimeError, match="no network address space left for this stack's networks"):
+        asyncio.run(gp._compose_up(sandbox))
+    down.assert_not_awaited()

@@ -14,7 +14,7 @@ from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGa
 from agent_env.providers.env_providers.env_provider import EnvironmentProvider
 from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
 
-ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db", "@sidecars"], "dev": ["shell", "github"]}}
+ISOLATED = {"segments": {"env": ["@servers", "-shell", "@sites", "@db"], "dev": ["shell", "github"]}}
 
 
 def _server(name: str) -> MCPServerEnv:

@@ -278,7 +278,7 @@ def _website(name, toml=""):
      "each site of a multi needs names of its own"),
     ({**_mcp("a", "shell"), **_mcp("b", "github"),
       "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["a", "b"]\n[topology.segments]\ndev = ["shell", "gitlab"]\n'},
-     "envs/x: topology.segments.dev: the env has no server or site named 'gitlab'"),
+     "envs/x: topology.segments.dev: the env has no server or site named 'gitlab' (the website browser is @browser)"),
     ({"envs/x/env.toml": 'type = "gateway_server"\n'},
      "envs/x: a gateway_server env isn't written from a bundle: config names the one every deploy uses "
      "(default_gateway_env_id), and a run builds it when it's missing"),

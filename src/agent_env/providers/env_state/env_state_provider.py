@@ -171,6 +171,10 @@ class EnvStateProvider(ABC):
 class DatabaseStateProvider(EnvStateProvider):
     """Intermediate base for DB-backed state providers."""
 
+    # Whether its compose services take the ``networks`` an env's topology puts the database on; one that doesn't
+    # deploys only where the database stays on the env's network alone.
+    renders_on_networks: ClassVar[bool] = False
+
     def base_url(self, instance: EnvStateInstance) -> str:
         """Unscoped connection URL"""
         return instance._db_url_base

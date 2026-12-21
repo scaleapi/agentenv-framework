@@ -43,7 +43,7 @@ def test_a_topology_that_names_no_segment_places_the_stack_as_none_does(empty):
 
 
 def test_a_segment_isolates_a_server_with_the_one_it_names():
-    placement = realize(_segments(env=["@servers", "-shell", "@sites", "@db", "@sidecars"], dev=["shell", "github"]), STACK)
+    placement = realize(_segments(env=["@servers", "-shell", "@sites", "@db"], dev=["shell", "github"]), STACK)
     assert placement.of("shell") == ("dev-segment",)
     assert placement.of("github") == ("env-network", "dev-segment")
     assert placement.of("slack") == ("env-network",)
@@ -57,8 +57,13 @@ def test_a_minus_leaves_a_node_out_wherever_it_stands():
     assert first == last and "shell" not in _members(first)["env-network"]
 
 
+def test_a_callers_sidecar_joins_the_env_segments_network_whatever_the_topology_names():
+    assert realize(_segments(env=["@servers", "-shell", "@db"], dev=["shell", "github"]), STACK).of("relay") == ("env-network",)
+    assert realize(_segments(env=["@db"]), Stack(sidecars=("relay",))).of("relay") == ("env-network",)
+
+
 def test_a_server_in_no_segment_reaches_the_gateway_alone():
-    placement = realize(_segments(env=["@servers", "-shell", "@sites", "@db", "@sidecars"]), STACK)
+    placement = realize(_segments(env=["@servers", "-shell", "@sites", "@db"]), STACK)
     assert placement.of("shell") == ("shell-link",)
     assert _members(placement)["shell-link"] == ("shell",)
     assert "shell is in no segment, so it reaches the gateway alone" in placement.warnings
