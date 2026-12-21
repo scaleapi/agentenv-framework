@@ -1586,8 +1586,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     ) -> _CompactedTrajectory:
         """Compact per the filter and return every representation; judge-agnostic — the
         caller picks which one its judge path consumes. ``criteria`` / ``label_ids`` (criterion id ->
-        the key the judge sees) only matter to per-criterion frame selection. A compacted copy is stored with
-        ``secrets`` redacted."""
+        the key the judge sees) only matter to per-criterion frame selection. A screenshot compaction reads the run
+        with ``secrets`` redacted, before it cuts a line, and a compacted copy is stored with them redacted."""
         if not self.use_trajectory:
             return _CompactedTrajectory.empty()
 
@@ -1602,7 +1602,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         ctype = filter_to_apply.compaction_type if filter_to_apply else CompactionType.DEFAULT
 
         if filter_to_apply is not None and ctype == CompactionType.SCREENSHOT:
-            raw_text = self._read_trajectory_text(raw_uri)
+            raw_text = secrets.scrub_text(self._read_trajectory_text(raw_uri))
             return self._compact_screenshot(raw_text, raw_uri, filter_to_apply, criteria or [], label_ids or {})
 
         object_url, tool_files = raw_uri, []
@@ -1755,7 +1755,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         """``_compact_trajectory`` for a run of one atif/1 turn: its view's text, its DEFAULT compaction (written back
         as the native one is, for the entry to record), or its SCREENSHOT frames from the media its results name."""
         if filter_to_apply is not None and filter_to_apply.compaction_type == CompactionType.SCREENSHOT:
-            return self._compact_atif_screenshot(source, documents, filter_to_apply, criteria, label_ids)
+            return self._compact_atif_screenshot(source, documents, filter_to_apply, criteria, label_ids, secrets)
         text, files = self._atif_turn_content(source, documents, filter_to_apply)
         if filter_to_apply is None:
             return _CompactedTrajectory(inline_text=text)
@@ -1766,10 +1766,11 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         return _CompactedTrajectory(inline_text=text, tool_result_files=files, compact_object_url=compact_url)
 
     def _compact_atif_screenshot(self, source: TurnSource, documents: AtifDocuments, tf: TrajectoryFilter,
-                                 criteria: list[dict], label_ids: dict[str, str]) -> _CompactedTrajectory:
+                                 criteria: list[dict], label_ids: dict[str, str],
+                                 secrets: ScrubRegistry) -> _CompactedTrajectory:
         """``_compact_screenshot`` for an atif/1 turn: the actions from its tool calls and the frames from its results'
-        image parts, each read from the document's media."""
-        view = documents.view(source)
+        image parts, each read from the document's media, the document read with ``secrets`` redacted."""
+        view = secrets.scrub(documents.view(source))
         transcript, frames = transcript_from_atif(view, lambda path: documents.media(source.url, path))
         per_criterion = tf.frame_strategy == FrameStrategy.PER_CRITERION
         if per_criterion:
@@ -2283,10 +2284,12 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 data = await self._judge_directly(prompt, model=model, context=context, image_blocks=image_blocks,
                                                   usage=usage)
 
-            logger.info(f"Judge response: {context.scrub(data['response'])[:200]}...")
+            # Scrubbed before anything parses or cuts it, so no part of a value it quotes reaches a record.
+            response = context.scrub_registry.scrub_text(data["response"])
+            logger.info(f"Judge response: {response[:200]}...")
             judge_trajectory_url = data.get("trajectory_object_url")
 
-            results, discrepancy = spec.diagnose_response(data["response"], criteria)
+            results, discrepancy = spec.diagnose_response(response, criteria)
             if discrepancy is None:
                 assert results is not None
                 bulk = _bulk_verdicts(results) if reject_bulk_verdicts else None
@@ -2311,7 +2314,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 context.scrub(str(discrepancy)),
             )
             if discrepancy.parse_error:
-                logger.error(f"Raw response: {context.scrub(data['response'])[:500]}")
+                logger.error(f"Raw response: {response[:500]}")
             discrepancy_log.append(discrepancy.to_dict())
             if attempt == self.DEFAULT_MAX_RETRIES:
                 if discrepancy.non_finite_score_ids or discrepancy.row_problems:
@@ -2323,7 +2326,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
             prompt = spec.format_correction_prompt(
                 eval_prompt=eval_prompt,
-                previous_response=data["response"],
+                previous_response=response,
                 discrepancy=discrepancy,
             )
 

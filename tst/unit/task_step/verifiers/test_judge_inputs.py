@@ -147,11 +147,12 @@ async def _pinned_atif(case: str, judged: Callable[[Callable[[TaskStepContext], 
 
 
 def _atif_run(name: str = "two_turns", *, tasks: tuple[str, ...] = ("task-91c2", "task-91c3"),
-              native_first: bool = False, media: bool = True) -> TaskStepContext:
+              native_first: bool = False, media: bool = True, document: dict | None = None) -> TaskStepContext:
     """A prompt step's context whose turns are ``tasks`` of the fixture ``name``, each an atif/1 copy at the one url
     the turns share, the step's own url the last turn's; ``native_first``: the first turn's copy couldn't be had, so
-    its native trajectory was read in its place; ``media`` off, the media it names weren't stored."""
-    url = atif_runs.stored(name, media=media)
+    its native trajectory was read in its place; ``media`` off, the media it names weren't stored; ``document``, the
+    copy stored in place of the fixture."""
+    url = atif_runs.stored(name, document=document, media=media)
     through = atif_runs.through_steps(name)
     urls: list[str | None] = []
     records = []
@@ -289,6 +290,27 @@ async def test_a_model_judges_input_on_atif_turns_graded_up_to_a_turn_is_pinned(
 async def test_a_model_judges_screenshots_from_atif_media_are_pinned():
     await _pinned_atif("model_atif_screenshots_per_criterion", _model_judged(
         _SCREENSHOTS, lambda: _atif_run("computer_use", tasks=("task-c1",)), answer=lambda ids: G._evidence(ids)))
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_before_an_atif_action_log_cuts_a_line_quoting_it():
+    """An atif/1 turn's action log cuts a call's arguments at 110 characters and the agent's words at 200: a value
+    across either cut is redacted whole first, or its head reaches the judge where no scrub of the whole value finds
+    it."""
+    secret = "sk-atif-0123456789abcdef"
+    document = atif_runs.fixture("computer_use")
+    document["steps"][2]["tool_calls"][0]["arguments"] = {"text": "y" * 90 + secret}
+    document["steps"][-1]["message"] = "x" * 190 + secret
+    context = _atif_run("computer_use", tasks=("task-c1",), document=document)
+    context.scrub_registry.add(secret, "API_TOKEN")
+    judge = _Judge(lambda ids: G._evidence(ids))
+    step = G._step(**_SCREENSHOTS)
+    step._prompt_llm_judge = judge.model
+    await step.execute(context)
+
+    prompt = judge.calls[0]["prompt"]
+    assert "y" * 90 + "[redacted:" in prompt and "x" * 190 + "[redacted:" in prompt
+    assert secret[:8] not in json.dumps([judge.given(), context.to_dict()])
 
 
 @pytest.mark.asyncio

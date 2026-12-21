@@ -239,6 +239,56 @@ async def test_execute_attaches_labelled_per_criterion_frames_with_an_action_log
     assert type(entry["results"]) is list
 
 
+_SECRET = "sk-judge-0123456789abcdef"
+
+
+def _run_quoting(value: str) -> str:
+    """``_raw_run`` with the agent's words and one call's arguments ending in ``value``, each across its cut."""
+    spans = json.loads(_raw_run())
+    spans[0]["attributes"]["gen_ai.completion"] = json.dumps({"content": [{"type": "text", "text": "x" * 190 + value}]})
+    spans[5] = _span("gui_type", {"text": "y" * 90 + value})
+    return json.dumps(spans)
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_before_the_action_log_cuts_a_line_quoting_it(monkeypatch):
+    """The action log cuts the agent's words at 200 characters and a call's arguments at 110: a value across either
+    cut is redacted whole first, or its head reaches the judge and the record where no scrub of the whole value finds
+    it."""
+    v = _verifier()
+    captured = _capture_judge(monkeypatch, v, _passing_rows)
+    monkeypatch.setattr(v, "_read_trajectory_text", lambda uri: _run_quoting(_SECRET))
+    ctx = _ctx()
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    await v.execute(ctx)
+
+    text = captured["eval_prompt"]
+    assert 'agent said: "' + "x" * 190 + "[redacted:" in text and "y" * 90 + "[redacted:" in text
+    assert _SECRET[:8] not in json.dumps([text, captured["image_blocks"], ctx.to_dict()])
+
+
+@pytest.mark.asyncio
+async def test_a_judge_reply_quoting_a_value_the_run_scrubs_is_redacted_before_its_reasoning_is_cut(monkeypatch):
+    """A reply's reasoning is kept to its first 2,000 characters: a value across that cut is redacted whole first, or
+    its head is saved where no scrub of the whole value finds it."""
+    v = _verifier()
+    monkeypatch.setattr(v, "_read_trajectory_text", lambda uri: _raw_run())
+    rows = [{"id": cid, "frame": "[c1] action 14", "evidence_status": "visible", "justification": "seen",
+             "score": 1.0} for cid in ("c1", "c2")]
+    reply = json.dumps({"reasoning": "z" * 1990 + _SECRET, "checks": [], "results": rows})
+
+    async def judge(prompt, *, model, context, image_blocks, usage):
+        return {"response": reply}
+    monkeypatch.setattr(v, "_judge_directly", judge)
+    ctx = _ctx()
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    await v.execute(ctx)
+
+    entry = ctx.metadata["verifications"]["vid"]
+    assert entry["score"] == 1.0 and entry["reasoning"] == "z" * 1990 + "[redacted:"
+    assert _SECRET[:8] not in json.dumps(ctx.to_dict())
+
+
 async def _frame_labels(monkeypatch, v: RubricsVerifierTaskStep) -> list[str]:
     captured = _capture_judge(monkeypatch, v, _passing_rows)
     await v.execute(_ctx())
