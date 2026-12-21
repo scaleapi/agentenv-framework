@@ -7,6 +7,7 @@ on an always_on step's prompt; a plain rubrics_verifier grades any other prompt 
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -653,6 +654,82 @@ async def test_without_full_app_changes_the_recorded_changes_are_not_read(monkey
     assert not any("changed_fields" in text for text in sandbox.files.values())
     assert '"changed_fields" has the change in full' not in captured["prompt"]
     assert "app_change_values" not in ctx.metadata["verifications"]["rubric"]["trajectory_staging"]
+
+
+_SECRET = "sk-judge-0123456789abcdef"
+
+
+def _judged_text(ctx: TaskStepContext, sandbox, captured: dict) -> str:
+    """Everything the judge was given and the verifier recorded, as one text to search."""
+    return json.dumps([sorted(sandbox.files.items()), captured["prompt"], ctx.metadata["verifications"]])
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_before_staging_cuts_a_line_quoting_it(monkeypatch):
+    """Staging cuts a call's arguments at 40 characters in the index and a long value's preview at 300: a value
+    across a cut, in a turn's events or an app change's fields, is redacted whole first, or its head reaches the
+    judge where no scrub of the whole value finds it."""
+    ctx, sandbox, sources = _staged_run(monkeypatch)
+    urls = ctx.prompt_responses[0].target_agent_per_turn_trajectory_object_urls
+    sources[urls[1]] = sources[urls[1]].replace("18Wi1exQPfM4W7K9b9qvNGwFDJwsTYg2zmwOrVSIQTzQ", "s" * 32 + _SECRET)
+    changes = copy.deepcopy(RECORDED_CHANGES)
+    changes[0]["changed_fields"]["content"] = "c" * 279 + _SECRET + "c" * 1700
+    sources[CHANGES_URL] = "".join(json.dumps(row) + "\n" for row in changes)
+    ctx.metadata["env_changes"] = {"world": {"object_url": CHANGES_URL, "change_count": 2, "attributed_count": 2,
+                                             "capture_step_id": "snapshot-end"}}
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge", full_app_changes=True)
+    captured = _agent_judge(monkeypatch, verifier, sources)
+
+    await verifier.execute(ctx)
+
+    [root] = {path.split("/")[3] for path in sandbox.files}
+    assert "spreadsheetId=" + "s" * 32 + "[redacte" in sandbox.files[f"/tmp/always_on_run/{root}/index.md"]
+    assert any("c" * 279 + "[redacte" in text for text in sandbox.files.values())
+    assert _SECRET[:8] not in _judged_text(ctx, sandbox, captured)
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_before_staging_cuts_an_atif_wake_quoting_it(monkeypatch):
+    document = atif_runs.fixture("two_turns")
+    document["steps"][3]["tool_calls"][0]["arguments"]["file_path"] = "o" * 32 + _SECRET
+    monkeypatch.setattr(atif_runs, "fixture", lambda name: copy.deepcopy(document))
+    ctx, sandbox, sources = _staged_run(monkeypatch, atif_wakes=2)
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge")
+    captured = _agent_judge(monkeypatch, verifier, sources)
+
+    await verifier.execute(ctx)
+
+    [root] = {path.split("/")[3] for path in sandbox.files}
+    assert "file_path=" + "o" * 32 + "[redacte" in sandbox.files[f"/tmp/always_on_run/{root}/index.md"]
+    assert _SECRET[:8] not in _judged_text(ctx, sandbox, captured)
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_before_a_run_without_its_stored_timeline_is_cut(monkeypatch):
+    """Without the stored timeline, a run is staged by position from the text each turn was sent and shown wake by
+    wake from the record's tail, both held raw: the index cuts a turn's text at 400 characters and the prompt an app
+    change's summary at 200, so a value across either cut is redacted whole first."""
+    ctx, sandbox, sources = _staged_run(monkeypatch, object_url=False)
+    timeline = json.loads((RECORDED / "always_on_timeline.json").read_text())["timeline"]
+    for event in timeline:
+        for change in event.get("changes") or []:
+            change["summary"] = "s" * 192 + _SECRET
+    ctx.metadata[ao.ALWAYS_ON_KEY]["week"]["timeline_tail"] = timeline
+    response = ctx.prompt_responses[0]
+    response.source_agent_per_turn_prompt_parts = [[{"kind": "text", "text": "u" * 392 + _SECRET}]] * len(
+        response.target_agent_per_turn_trajectory_object_urls)
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    verifier = _verifier(use_agent_judge=True, use_trajectory=True, agent_name="judge")
+    captured = _agent_judge(monkeypatch, verifier, sources)
+
+    await verifier.execute(ctx)
+
+    [root] = {path.split("/")[3] for path in sandbox.files}
+    assert "u" * 392 + "[redacte" in sandbox.files[f"/tmp/always_on_run/{root}/index.md"]
+    assert "s" * 192 + "[redacte" in captured["prompt"]
+    assert _SECRET[:8] not in _judged_text(ctx, sandbox, captured)
 
 
 def _snapshot(id: str, after: list[str], changes: bool = True):

@@ -64,6 +64,7 @@ from typing import Any, ClassVar, Optional
 
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.task_step.context import INFRA_ERROR, PromptResponse, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.always_on import (
     AlwaysOnTaskStep,
@@ -482,8 +483,9 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         return record
 
     async def judge_prompt_sections(self, context: TaskStepContext, prompt_response: PromptResponse) -> list[str]:
-        """The run wake by wake, from the always_on step's record of it."""
-        return [await asyncio.to_thread(render_for_judge, self._record(context, prompt_response))]
+        """The run wake by wake, from the always_on step's record of it, the run's scrubbed values redacted before
+        any of it is cut."""
+        return [await asyncio.to_thread(render_for_judge, context.scrub(self._record(context, prompt_response)))]
 
     async def stage_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse,
                                run_context: Optional[Run], sandbox: Any,
@@ -493,7 +495,8 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         position (``turns_by_position``). The run's trajectory filter (``_run_values``, as the generic path resolves
         it) decides whether the turns' thinking is staged (``stages_thinking``) and nothing else: a setting of it the
         staging doesn't read is logged. A trajectory that breaks the harness labels it carries raises
-        ``UngradableRunError``."""
+        ``UngradableRunError``. The timeline, the turns and the app changes are read with the run's scrubbed values
+        redacted, before staging cuts any of them."""
         record = self._record(context, prompt_response)
         timeline: Optional[list[dict]] = None
         if not record.get("object_url"):
@@ -508,10 +511,11 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         by_position = timeline is None
         if timeline is None:
             timeline = turns_by_position(prompt_response)
-        timeline, atif = _keyed_by_turn(timeline, prompt_response, by_position=by_position)
+        timeline, atif = _keyed_by_turn(context.scrub(timeline), prompt_response, by_position=by_position)
         urls = list(dict.fromkeys(e["trajectory_url"] for e in timeline
                                   if e.get("event") in ("agent_turn_end", "nudge") and e.get("trajectory_url")))
-        turns = await self._read_turns(urls, _turn_names(timeline, by_position=by_position), atif)
+        turns = await self._read_turns(urls, _turn_names(timeline, by_position=by_position), atif,
+                                       context.scrub_registry)
         run = run_context or await load_run_context(context, prompt_response)
         # A run staged by position has no app changes to fill in.
         values = await self._change_values(context) if self.full_app_changes and not by_position else None
@@ -536,18 +540,18 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         return StagedTrajectory(path=path, prompt_note=_files_note(path, staged, context_loss=asked),
                                 record=staged.record)
 
-    async def _read_turns(self, urls: list[str], names: dict[str, str],
-                          atif: dict[str, TurnSource]) -> dict[str, Optional[TurnEvents]]:
-        """Each trajectory's events, by url, an atif/1 turn's (``atif``, by its key) from its view; None for one that
-        couldn't be read. One that breaks the harness labels it carries raises ``UngradableRunError`` naming its wake
-        (``names``)."""
+    async def _read_turns(self, urls: list[str], names: dict[str, str], atif: dict[str, TurnSource],
+                          secrets: ScrubRegistry) -> dict[str, Optional[TurnEvents]]:
+        """Each trajectory's events, by url, an atif/1 turn's (``atif``, by its key) from its view, ``secrets`` redacted
+        before staging cuts any of them; None for one that couldn't be read. One that breaks the harness labels it
+        carries raises ``UngradableRunError`` naming its wake (``names``)."""
         gate = asyncio.Semaphore(STAGING_CONCURRENCY)
         documents = AtifDocuments()
 
         def events(url: str) -> TurnEvents:
             if url in atif:
-                return atif_turn_events(documents.view(atif[url]))
-            return turn_events(self._read_trajectory_text(url))
+                return atif_turn_events(secrets.scrub(documents.view(atif[url])))
+            return turn_events(secrets.scrub_text(self._read_trajectory_text(url)))
 
         async def read(url: str) -> Optional[TurnEvents]:
             async with gate:
@@ -582,7 +586,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                                (entry.get("error") if isinstance(entry, dict) else None) or "no object_url")
                 continue
             try:
-                text = await asyncio.to_thread(self._read_trajectory_text, url)
+                text = context.scrub_registry.scrub_text(await asyncio.to_thread(self._read_trajectory_text, url))
                 rows = [json.loads(line) for line in text.splitlines() if line.strip()]
             except Exception as e:
                 logger.warning("Verifier '%s': env %s's changes could not be read from %s (%s: %s); its app changes "
