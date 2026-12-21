@@ -744,7 +744,7 @@ class PromptAgentTaskStep(TaskStep):
         sent_to_target: set[str] = set()
         sim = await _BuiltInUserSim.start(
             self, context, *built_in, initial_parts, clock_envs,
-            UserSimTrajectories(context, user_sim, user_url, trajectory_output_prefix + "user_sim/"),
+            UserSimTrajectories(context, user_sim, user_url, trajectory_output_prefix),
         ) if built_in else None
         user_side = _UserSide(
             self, context, url=user_url, user_sim=user_sim, is_user_sim=is_user_sim, conversation_id=conversation_id,
@@ -2068,10 +2068,12 @@ class UserSimTrajectories:
     """A step's user sim trajectories, one per call to the user sim, each with its record (``TurnTrajectory``). When the
     run prescribes atif/1 to a user sim that offers it, a call's trajectory is its conversation's atif/1 copy, read off
     the path to the agent's next message into the run's folder for the user sim (``AtifCopies``), its url put where
-    the step recorded it by ``settle``; otherwise its native one is read once the call ends, under ``prefix``."""
+    the step recorded it by ``settle``; otherwise its native one is read once the call ends, into ``user_sim/`` under
+    the step's ``prefix``, which a local store's url gives without its trailing slash."""
 
     def __init__(self, context: TaskStepContext, agent: DeployedAgent, a2a_url: str, prefix: Optional[str]) -> None:
-        self._agent, self._a2a_url, self._prefix = agent, a2a_url, prefix
+        self._agent, self._a2a_url = agent, a2a_url
+        self._prefix = f"{prefix.rstrip('/')}/user_sim/" if prefix else None
         self._extension = A2AAgent.find_extension(agent.a2a_card or {}, A2AAgent.EXT_TRAJECTORY)
         self._copies = AtifCopies(context, agent, a2a_url, self._extension,
                                   prescribed=ATIF_FORMAT in prescribed_formats(context))

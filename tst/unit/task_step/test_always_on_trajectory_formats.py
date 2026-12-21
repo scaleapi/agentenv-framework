@@ -55,12 +55,13 @@ def _offering(rig: Rig, prescribed: bool, extension: dict = TRAJECTORY, *, user_
 
 
 def _reads(monkeypatch, *, copy_seconds: float = 0.0, gate: asyncio.Event | None = None) -> dict[str, list]:
-    """Native reads and atif/1 copies, by task: each native read stored under its task, each copy a valid record of
-    its agent's one conversation document, taking ``copy_seconds`` once ``gate`` is set."""
-    seen: dict[str, list] = {"native": [], "copies": [], "cancelled": []}
+    """Native reads, by task and with their folders, and atif/1 copies, by task: each native read stored under its task,
+    each copy a valid record of its agent's one conversation document, taking ``copy_seconds`` once ``gate`` is set."""
+    seen: dict[str, list] = {"native": [], "folders": [], "copies": [], "cancelled": []}
 
     async def native(a2a_url, extension, task_id, prefix, name, **kwargs):
         seen["native"].append(task_id)
+        seen["folders"].append((task_id, prefix))
         return StoredTrajectory(f"file:///store/native-{task_id}.json", "shots/1")
 
     async def stored(self, task_id, name):
@@ -339,8 +340,21 @@ async def test_a_user_sim_call_whose_copy_isn_t_had_keeps_its_native_trajectory(
         assert read["user_sim_trajectory_urls"] == [None] and "user-1" not in seen["native"]
     else:
         assert read["user_sim_trajectory_urls"] == ["file:///store/native-user-1.json"]
+        assert dict(seen["folders"])["user-1"].endswith("/prompt_agent_trajectories/prompt_id=ask/user_sim/")
     assert record["format"] == (None if user_sim is None else "shots/1")
     assert (record["atif"] and (record["atif"]["status"], record["atif"]["reason"])) == atif
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", ["s3://bucket/runs/week", "s3://bucket/runs/week/"], ids=["no_slash", "slash"])
+async def test_a_given_trajectory_prefix_keeps_the_user_sim_s_trajectories_in_its_user_sim_folder(monkeypatch, tmp_path,
+                                                                                                  given):
+    seen = _reads(monkeypatch)
+    rig = _asking_rig(monkeypatch, tmp_path)
+    await rig.arm()
+    await rig.run(rig.step(trajectory_output_prefix=given), _offering(rig, prescribed=False, user_sim=NATIVE_ONLY))
+
+    assert dict(seen["folders"])["user-1"] == "s3://bucket/runs/week/user_sim/"
 
 
 @pytest.mark.asyncio

@@ -246,7 +246,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
                 raise StepContextError(f"{self.type} '{self.id}': step '{run_id}' left no run to rate; run this step "
                                        "after it")
             return _Session("none", skipped=f"the run step failed: {failed}")
-        session.trajectory_prefix = prefix + "user_sim/" if prefix else None
+        session.trajectory_prefix = prefix
         if session.skipped is None and (failed := _failed(context, run_id)) is not None:
             session.skipped = f"the run step failed: {failed}"
         return session
