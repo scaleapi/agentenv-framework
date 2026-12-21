@@ -1877,7 +1877,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         ``eval_prompt`` that each of the run's calls shares: on a Claude model it is sent as its own text block,
         marked for Anthropic's prompt cache, so the calls after the first read it from the cache; a prompt that
         doesn't start with it is sent whole. The step's own calls pass neither, so their request is unchanged; a
-        subclass opts in by overriding this and calling it with them."""
+        subclass opts in by overriding this and calling it with them. The judge reads the run with its scrubbed values
+        redacted, as every record holds it."""
+        eval_prompt, system = context.scrub(eval_prompt), context.scrub(system)
+        cached_prefix = context.scrub(cached_prefix)
         overrides = context.metadata.get("user_overrides", {})
         route = model_call.resolve_route(
             model, api_key=run_api_key(ModelRole.JUDGE, overrides),
@@ -2009,11 +2012,13 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         usage: StepUsage,
         secrets: ScrubRegistry,
     ) -> dict:
-        """Send one evaluation prompt to an A2A judge and return its response. The turn's reported usage goes into
-        ``usage`` as soon as the judge replies, a failed reply's too; a turn cut off waiting for the reply (a time
-        limit, a cancel, a judge that stopped answering) goes in as a call of unknown usage."""
+        """Send one evaluation prompt to an A2A judge, the run's scrubbed values (``secrets``) redacted, and return its
+        response. The turn's reported usage goes into ``usage`` as soon as the judge replies, a failed reply's too; a
+        turn cut off waiting for the reply (a time limit, a cancel, a judge that stopped answering) goes in as a call
+        of unknown usage."""
         from agent_env.a2a_agent import protocol
 
+        eval_prompt = secrets.scrub(eval_prompt)
         host = getattr(judge_agent, "model_endpoint_host", None)
         sent = ({"sent": usage.agent_input(eval_prompt, getattr(judge_agent, "sandbox_id", None))}
                 if isinstance(usage, JudgeUsage) else {})

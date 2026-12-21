@@ -72,6 +72,31 @@ class _Leaky(TaskStep):
         return cls(**cls._base_from_dict(data), failures=data.get("failures", 0))
 
 
+class _Reader(TaskStep):
+    """A step that keeps what it reads of ``early``'s writes, its metadata entry and every reply, on each run, and fails
+    its first ``failures`` runs."""
+
+    type = "test_reader"
+
+    def __init__(self, id: str, version: int | None = None, failures: int = 0, depends_on: list | None = None,
+                 fail_task_on_error: bool = True, retry_config: RetryConfig | None = None):
+        super().__init__(id, version, depends_on, fail_task_on_error, retry_config)
+        self.failures, self.seen = failures, []
+
+    async def execute(self, context: TaskStepContext) -> TaskStepContext:
+        self.seen.append((context.metadata["said"]["early"], [r.response for r in context.prompt_responses]))
+        if len(self.seen) <= self.failures:
+            raise RuntimeError("not yet")
+        return context
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**super().to_dict(), "failures": self.failures}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> _Reader:
+        return cls(**cls._base_from_dict(data), failures=data.get("failures", 0))
+
+
 @pytest.fixture
 def store(tmp_path):
     doc = LocalSqliteDocumentStore(str(tmp_path / "instances.db"))
@@ -127,7 +152,9 @@ def test_a_value_under_eight_characters_is_never_scrubbed():
     registry = ScrubRegistry()
     registry.add("short12", "API_TOKEN")
 
-    assert registry.scrub("a short12") == "a short12"
+    assert registry.scrub("a short12") == "a short12" and not registry.held
+    registry.add("long1234", "API_TOKEN")
+    assert registry.held
 
 
 def test_a_registry_that_holds_nothing_hands_back_what_it_is_given():
@@ -316,6 +343,46 @@ async def test_a_retried_span_keeps_the_value_out_of_its_rollback(store, tmp_pat
     assert late.runs == 2 and SECRET.encode() not in _stored_bytes(tmp_path)
     [failed] = store.get(context.instance_id).context["metadata"]["failed_steps"]
     assert failed["retried"] and REDACTED in json.dumps(failed)
+
+
+
+@pytest.mark.asyncio
+async def test_a_retried_span_reads_the_values_an_earlier_step_wrote_as_its_first_run_did(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("SCRUB_TOKEN", SECRET)
+    reader = _Reader("reader", failures=1, retry_config=RetryConfig(retry_from_step_id="reader", max_retries=1))
+    context = TaskStepContext()
+
+    await Task(id="t", version=1, steps=[_secret_template(), _Leaky("early"), reader]).run(context=context)
+
+    said = f"early saw {SECRET}"
+    assert reader.seen == [(said, [said]), (said, [said])]
+    assert context.metadata["keyed"] == {said: ["early"]}
+    assert SECRET.encode() not in _stored_bytes(tmp_path)
+
+
+def test_restore_takes_each_part_a_record_holds_unchanged_from_the_live_context():
+    registry = ScrubRegistry()
+    registry.add(SECRET, "API_TOKEN")
+    live = {"said": {"early": f"saw {SECRET}"}, "keyed": {f"saw {SECRET}": [1]}, "plain": {"n": 2},
+            "replies": [f"a {SECRET}", "b", f"c {SECRET}"], "changed": f"now {SECRET}"}
+    stored = registry.scrub({**live, "replies": [f"c {SECRET}", f"a {SECRET}"], "changed": f"was {SECRET}"})
+
+    restored = registry.restore(stored, live)
+
+    assert restored == {**live, "replies": [f"c {SECRET}", f"a {SECRET}"], "changed": f"was {REDACTED}"}
+
+
+def test_restore_leaves_a_key_two_live_keys_scrub_to_as_the_record_has_it_where_the_record_changed_their_mapping():
+    other = "sk-other-0123456789"
+    registry = ScrubRegistry()
+    registry.add(SECRET, "API_TOKEN")
+    registry.add(other, "API_TOKEN")
+    live = {SECRET: 1, other: 2, "n": 3}
+
+    assert registry.restore(registry.scrub(live), live) is live
+    assert registry.restore({REDACTED: 2, "n": 4}, live) == {REDACTED: 2, "n": 4}
+    stored = {"said": REDACTED}
+    assert ScrubRegistry().restore(stored, {"said": SECRET}) is stored
 
 
 def test_the_deployed_envs_agents_and_sandboxes_are_recorded_as_they_are():

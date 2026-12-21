@@ -32,10 +32,14 @@ class _Store:
     until it's set."""
 
     def __init__(self, fail=False, gate: threading.Event | None = None):
-        self.fail, self.gate, self.objects, self.puts = fail, gate, {}, 0
+        self.fail, self.gate, self.objects, self.puts, self.reads = fail, gate, {}, 0, 0
 
     def exists(self, key):
         return key in self.objects
+
+    def get(self, url):
+        self.reads += 1
+        return self.objects[url.removeprefix("mem://")]
 
     def object_url(self, key):
         return f"mem://{key}"
@@ -52,7 +56,7 @@ class _Store:
 
 def _using(monkeypatch, store: _Store) -> _Store:
     monkeypatch.setattr(judge_inputs, "get_config", lambda: SimpleNamespace(
-        get_artifact_key_prefix=lambda: "pfx/", get_object_store=lambda: store))
+        get_artifact_key_prefix=lambda: "pfx/", get_object_store=lambda: store, get_object_store_at=lambda url: store))
     return store
 
 
@@ -168,25 +172,80 @@ async def test_the_staging_recorder_keeps_each_file_put_in_the_judges_sandbox(st
         {"path": "/tmp/run/turn_01.json", "object_url": f"mem://pfx/judge-inputs/{hashlib.sha256(text).hexdigest()}",
          "bytes": len(text), "sha256": hashlib.sha256(text).hexdigest()},
         {"path": "/tmp/run/turn_02.json", "object_url": "mem://trajectories/2.json"}]
+    assert store.reads == 0
 
 
 @pytest.mark.asyncio
-async def test_a_value_the_run_scrubs_is_redacted_from_what_the_judges_inputs_store_but_not_from_the_judge(store):
+async def test_a_value_the_run_scrubs_is_redacted_from_what_a_judge_reads_and_what_its_inputs_store(store):
     context = TaskStepContext()
     context.scrub_registry.add("sk-judge-0123456789", "API_TOKEN")
+    frame = b"\x89PNG\xff" + b"sk-judge-0123456789"
+    store.objects |= {"trajectories/1.json": b'{"said": "sk-judge-0123456789"}',
+                      "trajectories/2.json": b'{"said": "nothing"}', "frames/1.png": frame}
     judge = judge_usage.JudgeUsage(context, "verify")
     sandbox = _Sandbox()
     recorder = judge.recording(sandbox)
 
     await recorder.write_file_from_text("saw sk-judge-0123456789", "/tmp/run/turn_01.json")
+    await recorder.write_file_from_object("mem://trajectories/1.json", "/tmp/run/turn_02.json")
+    await recorder.write_file_from_object("mem://trajectories/2.json", "/tmp/run/turn_03.json")
+    await recorder.write_file_from_object("mem://frames/1.png", "/tmp/run/frame.png")
     sent = await judge.uploads.put_json({"messages": [{"content": "saw sk-judge-0123456789"}]})
     await recorder.terminate()
     await judge.settle()
 
-    assert sandbox.files == {"/tmp/run/turn_01.json": "saw sk-judge-0123456789"}
+    copy = judge.staged[1]
+    assert sandbox.files == {"/tmp/run/turn_01.json": "saw [redacted:19]", "/tmp/run/turn_02.json": copy["object_url"],
+                             "/tmp/run/turn_03.json": "mem://trajectories/2.json",
+                             "/tmp/run/frame.png": "mem://frames/1.png"}
+    assert _opened(store, copy) == {"said": "[redacted:19]"}
+    assert [entry["object_url"] for entry in judge.staged[2:]] == ["mem://trajectories/2.json", "mem://frames/1.png"]
     assert _opened(store, sent) == {"messages": [{"content": "saw [redacted:19]"}]}
     assert store.objects[judge.staged[0]["object_url"].removeprefix("mem://")] == b"saw [redacted:19]"
+    holding = [key for key, data in store.objects.items() if b"sk-judge" in data]
+    assert holding == ["trajectories/1.json", "frames/1.png"]
+
+
+@pytest.mark.asyncio
+async def test_a_direct_judge_is_sent_the_run_with_its_scrubbed_values_redacted(monkeypatch, store):
+    requests = _llm(monkeypatch)
+    context = _context(response="it printed sk-judge-0123456789")
+    context.scrub_registry.add("sk-judge-0123456789", "API_TOKEN")
+
+    grade = await _grade(_step(default_model="gpt-4o-mini"), context)
+
+    prompts = [json.dumps(r["messages"]) for r in requests]
+    assert prompts and all("[redacted:19]" in p and "sk-judge" not in p for p in prompts)
+    assert grade["verifier_status"] == "graded"
     assert not any(b"sk-judge" in data for data in store.objects.values())
+
+
+@pytest.mark.asyncio
+async def test_an_agent_judge_is_sent_its_message_with_the_runs_scrubbed_values_redacted(monkeypatch, store):
+    sent = []
+
+    async def send(url, **kwargs):
+        sent.append(kwargs["parts"])
+        return "task-1", None
+
+    async def poll(url, task_id, **kwargs):
+        return {"status": {"state": "completed", "message": {"parts": [{"kind": "text", "text": ANSWER}]}}}
+
+    monkeypatch.setattr(protocol, "send_a2a_message", send)
+    monkeypatch.setattr(protocol, "poll_a2a_task", poll)
+    context = TaskStepContext()
+    context.scrub_registry.add("sk-judge-0123456789", "API_TOKEN")
+    with judge_usage.scope():
+        judge = judge_usage.start(context, "verify")
+        verifier = _step(use_agent_judge=True, criteria=[{"id": "c1", "title": "asked"}])
+        await verifier._invoke_judge_a2a(eval_prompt="grade sk-judge-0123456789", judge_a2a_url="http://judge.test",
+                                         judge_agent_card={},
+                                         judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}),
+                                         model="m", usage=judge, secrets=context.scrub_registry)
+        await judge.settle()
+
+    assert sent == [[{"kind": "text", "text": "grade [redacted:19]"}]]
+    assert _opened(store, judge.calls[0]["input"])["message"] == "grade [redacted:19]"
 
 
 @pytest.mark.asyncio

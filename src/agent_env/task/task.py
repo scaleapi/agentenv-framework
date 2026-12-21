@@ -106,9 +106,14 @@ def _rolled_back_sandboxes(before: dict, after: dict, live: dict) -> dict:
 def _rebuild_context(context: TaskStepContext, stored: dict) -> None:
     """Replace ``context``'s fields in place from the context the store rebuilt. In place,
     because the scheduler and every step hold this object. The stored document never holds
-    secrets (``_REDACTED_KEYS``), so they are grafted back from the live context first."""
+    secrets (``_REDACTED_KEYS``), so they are grafted back from the live context first, and holds
+    the run's scrubbed values redacted, so each part the rollback left as it was is the live one."""
     stored = copy.deepcopy(stored)
     regraft_redacted_keys({"metadata": context.metadata}, stored)
+    live = context.to_dict()
+    for field in ("metadata", "prompt_responses"):
+        if field in stored:
+            stored[field] = context.scrub_registry.restore(stored[field], live[field])
     rebuilt = TaskStepContext.from_dict(stored)
     for f in dataclasses.fields(TaskStepContext):
         setattr(context, f.name, getattr(rebuilt, f.name))
