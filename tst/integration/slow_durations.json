@@ -156,6 +156,7 @@
   "tst/integration/agent/atif_offline_test.py::test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_served[openhands]": 240.0,
   "tst/integration/agent/atif_offline_test.py::test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_served[pi]": 240.0,
   "tst/integration/agent/atif_offline_test.py::test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_served[prime-agent]": 240.0,
+  "tst/integration/agent/atif_offline_test.py::test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_served[proxy]": 240.0,
   "tst/integration/agent/atif_offline_test.py::test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_served[pydantic-ai]": 240.0,
   "tst/integration/agent/proxy_local_container_test.py": 43.4,
   "tst/integration/agent/proxy_modal_vm_test.py": 0.0,
