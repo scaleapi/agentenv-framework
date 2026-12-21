@@ -380,14 +380,15 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         android_emulator.install_packages(root / "composed" / "beside" / name, install.python,
                                           context / "protocol" if checkout else None, python_folder, launcher_image)
         attempt.stage = "prepare"
-        progress.at(pair, "composing", "booting the device once to ready it, its settings applied and its apps in")
+        progress.at(pair, "composing", "booting the device once to ready it, its settings applied and its apps in"
+                    + (", and to save the snapshot deploys boot from" if emulator.snapshot else ""))
         if base_folder is None:
             base_folder = android_emulator.exported_base(base_image, Path(work) / "base")
         android_emulator.prepared(
             root / "composed" / "avd", base_folder,
             [context / layer.folder / apk.path for apk in install.apks or []], Path(work) / "apks", launcher_image,
             gpu=emulator.gpu, cpus=math.ceil(cpus), memory_mb=memory_mb, animations=settings.get("animations"),
-            locale=settings.get("locale"))
+            locale=settings.get("locale"), snapshot=android_emulator.SNAPSHOT if emulator.snapshot else None)
         attempt.stage = "push"
         image = registry.push(android_emulator.built(
             root, android_emulator.composed_dockerfile(base_image), f"agentenv-android:{key[7:23]}", {KEY_LABEL: key}),

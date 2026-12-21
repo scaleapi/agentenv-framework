@@ -49,6 +49,7 @@ home=$android/home
 run=$android/run
 adb_socket=$run/adb.sock
 serial="emulator-5554"
+snapshot=clean  # android_emulator.SNAPSHOT
 mcp_port=""
 for port in ${VM_PORTS:-}; do
     mcp_port=$((port + 10000))
@@ -99,8 +100,10 @@ booted() {
         [ "$("$adb" -s "$serial" shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r')" = stopped ]
 }
 
-boot_android() {
-    stop_beside
+# start_device MODE: the emulator started afresh on a new copy of the composed AVD, from its snapshot (MODE snapshot)
+# or cold (MODE cold), its pid in qemu.pid and its output copied to emulator.log. Returns 0 once Android has booted,
+# 1 if the emulator exited first, 2 if Android didn't boot within 6 minutes, the emulator then killed.
+start_device() {
     rm -rf "$avd" "$run" "$android/avds"
     mkdir -p "$avd" "$run" "$home" "$android/avds"
     # A copy, not links: the emulator writes to the AVD's files, which must neither reach the read-only layer nor
@@ -115,31 +118,70 @@ boot_android() {
         chown -R 65534:65534 "$home" "$run"
     fi
     [ -s "$home/adbkey" ] || "${as[@]}" "$adb" keygen "$home/adbkey" >/dev/null
-    local snapshot=(-no-snapshot-load)
-    [ -d "$avd/snapshots/clean" ] && snapshot=(-snapshot clean)
+    local from=(-no-snapshot-load)
+    [ "$1" = snapshot ] && from=(-snapshot "$snapshot")
     "$sdk/emulator/emulator" -avd agentenv -no-window -no-audio -no-boot-anim -accel on -gpu swiftshader_indirect \
-        -cores "$cpus" -memory "$memory" -grpc 8554 -grpc-use-token -no-snapshot-save "${snapshot[@]}" &
+        -cores "$cpus" -memory "$memory" -grpc 8554 -grpc-use-token -no-snapshot-save "${from[@]}" \
+        > >(tee "$run/emulator.log") 2>&1 &
     local emulator=$!
     echo "$emulator" > "$control/qemu.pid"
     # adb finds a running emulator only as its server starts: an emulator started later announces itself on TCP port
     # 5037, where this server, on a unix socket the guest can't reach, isn't listening.
     until (exec 3<>/dev/tcp/127.0.0.1/5555) 2>/dev/null; do
-        kill -0 "$emulator" 2>/dev/null || return 0
+        kill -0 "$emulator" 2>/dev/null || return 1
         sleep 0.2
     done
     "${as[@]}" "$adb" start-server >/dev/null
-    local status=0
+    local status
     for _ in $(seq 1800); do
         status=0
-        booted "$emulator" && break || status=$?
-        [ "$status" = 2 ] && return 0
+        booted "$emulator" || status=$?
+        case "$status" in 0) return 0 ;; 2) return 1 ;; esac
         sleep 0.2
     done
-    if [ "$status" != 0 ]; then
+    kill "$emulator" 2>/dev/null || true
+    wait "$emulator" 2>/dev/null || true
+    return 2
+}
+
+# loaded_snapshot: whether the emulator start_device last started loaded the snapshot, rather than cold-booting as it
+# does by itself when the snapshot doesn't fit this machine.
+loaded_snapshot() {
+    grep -q "Successfully loaded snapshot '$snapshot'" "$run/emulator.log" 2>/dev/null
+}
+
+# boot_device: Android booted, from the image's snapshot when it has one and it loads here, else cold.
+boot_device() {
+    local status=0
+    local cold_boot_status=0
+    if [ -d "$ro/composed/avd/snapshots/$snapshot" ]; then
+        start_device snapshot || status=$?
+
+        if [ "$status" -eq 0 ]; then
+
+            if ! loaded_snapshot; then
+                echo "launch: the image's snapshot didn't load on this machine, so Android cold-booted" >&2
+            fi
+
+            return 0
+        else
+            echo "launch: booting from the image's snapshot failed, so booting cold" >&2
+        fi
+    fi
+
+    start_device cold || cold_boot_status=$?
+    if [ "$cold_boot_status" -eq 2 ]; then
         echo "launch: Android didn't finish booting within 6 minutes, so the computer is stopped" >&2
-        kill "$emulator" 2>/dev/null || true
         exit 1
     fi
+}
+
+boot_android() {
+    stop_beside
+    boot_device
+    local emulator
+    emulator=$(cat "$control/qemu.pid")
+    kill -0 "$emulator" 2>/dev/null || return 0
     local token=""
     for discovery in "$run/avd/running/pid_$emulator.ini" "$home/avd/running/pid_$emulator.ini"; do
         if [ -s "$discovery" ]; then
