@@ -78,6 +78,30 @@ async def test_a_gate_verdict_is_logged_with_the_runs_scrubbed_values_redacted(m
     assert warning.endswith(f"it reports [redacted:{len(secret)}]")
 
 @pytest.mark.asyncio
+async def test_a_gate_reason_is_recorded_with_the_runs_scrubbed_values_redacted_before_it_is_cut(monkeypatch, tmp_path):
+    """The judge's reason is kept to 500 characters in each verdict, the invalid record and the run's error: a value
+    across that cut is redacted whole first, while the user sim's rewrite note still carries it raw."""
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": False, "reason": "r" * 490 + secret}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    rig = Rig(monkeypatch, tmp_path, agent=_messages_once, answers=[{"outcome": "reply", "message": _SWAP}],
+              user_texts=(_answer("reply", _SWAP), _answer("reply", _SWAP)))
+    await rig.arm()
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    ctx = await rig.run(_gated(rig), ctx)
+
+    (read,) = rig.events(ctx, "user_sim_read")
+    recorded = json.dumps([read["user_sim_gate"]["verdicts"], ctx.metadata["user_sim_invalid"], rig.record(ctx)])
+    assert "r" * 490 + "[redacted:" in recorded and secret[:8] not in recorded
+    assert {v["judge_reason"] for v in read["user_sim_gate"]["verdicts"]} == {"r" * 490 + "[redacted:"}
+    assert any("r" * 490 + secret[:10] in call["parts"][0]["text"] for call in rig.user_calls)
+
+
+@pytest.mark.asyncio
 async def test_an_answer_that_still_fails_never_reaches_the_agent_and_ends_the_run_as_an_error(monkeypatch, tmp_path):
     rig = Rig(monkeypatch, tmp_path, agent=_messages_once, answers=[{"outcome": "reply", "message": _SWAP}],
               user_texts=(_answer("reply", _SWAP), _answer("reply", _SWAP)))

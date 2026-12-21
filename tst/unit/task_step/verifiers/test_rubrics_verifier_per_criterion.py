@@ -289,6 +289,26 @@ async def test_a_judge_reply_quoting_a_value_the_run_scrubs_is_redacted_before_i
     assert _SECRET[:8] not in json.dumps(ctx.to_dict())
 
 
+@pytest.mark.asyncio
+async def test_a_run_holding_a_value_the_run_scrubs_as_a_number_keeps_its_screenshots(monkeypatch):
+    """A digit-only value is redacted in strings and kept as a number. A span's completion is a JSON string that holds
+    the frame, so it is redacted as parsed values: scrubbed as text, the number would leave it unparseable and its
+    frame unread."""
+    value = "12345678"
+    spans = json.loads(_raw_run())
+    for span in spans[1:]:
+        completion = json.loads(span["attributes"]["gen_ai.completion"])
+        span["attributes"]["gen_ai.completion"] = json.dumps({**completion, "count": int(value)})
+    v = _verifier()
+    captured = _capture_judge(monkeypatch, v, _passing_rows)
+    monkeypatch.setattr(v, "_read_trajectory_text", lambda uri: json.dumps(spans))
+    ctx = _ctx()
+    ctx.scrub_registry.add(value, "ACCOUNT_PASSWORD")
+    await v.execute(ctx)
+
+    assert len([b for b in captured["image_blocks"] if b["type"] == "image_url"]) == _BUDGET
+
+
 async def _frame_labels(monkeypatch, v: RubricsVerifierTaskStep) -> list[str]:
     captured = _capture_judge(monkeypatch, v, _passing_rows)
     await v.execute(_ctx())

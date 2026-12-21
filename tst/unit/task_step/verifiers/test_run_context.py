@@ -567,6 +567,34 @@ async def test_prompts_sharing_one_conversation_each_see_only_their_own_turns():
 
 
 @pytest.mark.asyncio
+async def test_prompts_sharing_one_conversation_are_told_apart_when_an_opening_holds_a_value_the_run_scrubs():
+    """The conversation is stored with the run's scrubbed values redacted while a prompt response keeps its opening
+    message raw, so the opening is matched redacted: matched raw, neither prompt would find its turns."""
+    secret = "sk-share-0123456789"
+    lunch, dinner = TURNS[:2], [(f"Now book dinner, code {secret}.", "Booked for seven.")]
+    context = TaskStepContext()
+    context.scrub_registry.add(secret, "API_TOKEN")
+    conversation_id = f"conv-{uuid.uuid4().hex[:8]}"
+    conversation_store.create_conversation(conversation_id, task_instance_id="run-1", source_agent_name="dana_sim",
+                                           target_agent_name="solver")
+    for user, agent in [*lunch, *dinner]:
+        conversation_store.add_a2a_task(conversation_id, parts=context.scrub(_text(user)),
+                                        a2a_task_id=uuid.uuid4().hex, role="user")
+        conversation_store.complete_a2a_task(conversation_id, parts=context.scrub(_text(agent)), role="agent")
+    context.metadata["a2a_conversations"] = {"lunch": conversation_id, "dinner": conversation_id}
+    context.prompt_responses += [
+        PromptResponse(prompt_id="p1", response=lunch[1][1], prompt_text=lunch[0][0], step_id="lunch",
+                       source_agent_per_turn_prompt_parts=[None, _text(lunch[1][0])]),
+        PromptResponse(prompt_id="p2", response=dinner[0][1], prompt_text=dinner[0][0], step_id="dinner")]
+
+    first = await load_run_context(context, context.prompt_responses[0])
+    last = await load_run_context(context, context.prompt_responses[1])
+
+    assert [(t.number, t.message.text, t.reply.text) for t in first.turns] == [(1, *lunch[0]), (2, *lunch[1])]
+    assert [(t.number, t.message.text) for t in last.turns] == [(1, f"Now book dinner, code [redacted:{len(secret)}].")]
+
+
+@pytest.mark.asyncio
 async def test_a_shared_conversation_the_next_prompt_cannot_be_found_in_is_withheld():
     context, prompt_response, _ = recorded_run()
     context.prompt_responses.append(PromptResponse(prompt_id="p2", response="ok", prompt_text="again", step_id="again"))

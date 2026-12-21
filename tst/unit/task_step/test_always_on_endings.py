@@ -210,6 +210,23 @@ async def test_a_done_on_the_last_read_is_recorded_and_changes_nothing(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_a_reply_held_at_end_time_is_kept_with_a_value_the_run_scrubs_redacted_before_it_is_cut(monkeypatch,
+                                                                                                     tmp_path):
+    """The record keeps a held reply's first 300 characters: a value across that cut is redacted whole first."""
+    secret = "sk-held-0123456789abcdef"
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(t2=_message("flight retimed, Dev is fine")),
+              answers=[{"outcome": "reply", "message": "h" * 292 + secret}])
+    await rig.arm()
+    rig.triggers(rig.notify_at("airline", "2026-11-10T13:50:00Z", "Wingloft: flight retimed", channel="Gmail"))
+    ctx = rig.context(user=DAY)
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    ctx = await rig.run(rig.step(end_time="P1D"), ctx)
+
+    [held] = rig.record(ctx)["pending_at_end"]["held_replies"]["items"]
+    assert held["text"] == "h" * 292 + "[redacte…"
+
+
+@pytest.mark.asyncio
 async def test_a_reply_still_held_at_end_time_is_kept_not_dropped(monkeypatch, tmp_path):
     """FD-5332 test 8: Linda's last reply was lost at end_time, and the record said nothing was held."""
     rig = Rig(monkeypatch, tmp_path, agent=_agent(t2=_message("flight retimed, Dev is fine")),

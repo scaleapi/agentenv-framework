@@ -303,6 +303,21 @@ def test_scrub_text_keeps_json_lines_as_lines_and_other_text_as_text():
     assert registry.scrub_text(untouched) is untouched
 
 
+def test_scrub_text_redacts_a_string_holding_json_as_parsed_values_so_it_still_parses():
+    """An OpenTelemetry span's completion is a JSON document inside a string: scrubbed as text, a digit-only value it
+    holds as a number would leave it unparseable."""
+    registry = ScrubRegistry()
+    registry.add("12345678", "ACCOUNT_PASSWORD")
+    completion = json.dumps({"count": 12345678, "note": "pin 12345678", "screenshot": "/9j/AAAA"})
+    span = {"attributes": {"gen_ai.completion": completion}}
+
+    for text, read in ((json.dumps([span]), lambda out: json.loads(out)[0]),
+                       (json.dumps([span], indent=2), lambda out: json.loads(out)[0]),
+                       (json.dumps(span) + "\n" + json.dumps(span), lambda out: json.loads(out.splitlines()[1]))):
+        inner = json.loads(read(registry.scrub_text(text))["attributes"]["gen_ai.completion"])
+        assert inner == {"count": 12345678, "note": "pin [redacted:8]", "screenshot": "/9j/AAAA"}
+
+
 @pytest.mark.parametrize("value", ["metadata", "prompt_responses", "context.metadata", "ontext.prompt_re"])
 def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as_it_is(value):
     pre = TaskStepContext(metadata={"set": {}}, prompt_responses=[])

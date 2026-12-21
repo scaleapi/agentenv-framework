@@ -187,7 +187,7 @@ from agent_env.task_step.task_steps.prompt_agent import (
     resend_tool_settings,
     user_sim_key,
 )
-from agent_env.task_step.task_steps.user_sim_gate import judge_call_config, run_gate
+from agent_env.task_step.task_steps.user_sim_gate import judge_call_config, recorded_reasons, run_gate
 from agent_env.task_step.task_steps.agent.user_sim_common import iso as _iso, person_of, task_zone, utc as _utc
 from agent_env.task_step.task_steps.agent.user_sim_common import attached, file_name, for_agent, recorded_opening
 from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
@@ -1931,7 +1931,7 @@ class _Run:
             # Not delivered until a wake carries it, which sets user_reads_at; one never delivered (her last read's
             # reply, or one still held at the end) keeps delivered False and no user_reads_at, so a check can't count
             # it as received.
-            hook.update(delivered=False, deliver_at=_iso(deliver), reply_to=_cut(reply_to))
+            hook.update(delivered=False, deliver_at=_iso(deliver), reply_to=_cut(self.ctx.scrub(reply_to)))
             self.held.append({"deliver_at": deliver, "text": ans["message"], "done": outcome == "done",
                               "hook": hook})
         self.hook_records.append(hook)
@@ -2002,7 +2002,7 @@ class _Run:
             return None
 
         def on_verdict(attempt: int, text: str, verdict) -> None:
-            verdicts.append({"attempt": attempt, "chars": len(text), **verdict.to_dict()})
+            verdicts.append({"attempt": attempt, "chars": len(text), **verdict.recorded(self.ctx.scrub_registry)})
             if not verdict.passed:
                 logger.warning(f"always_on wake {self.wakes}: user-sim answer failed the gate (attempt {attempt + 1}/"
                                f"{gate.max_rewrites + 1}): {self.ctx.scrub('; '.join(verdict.reasons()))[:300]}")
@@ -2018,10 +2018,11 @@ class _Run:
         if not outcome.invalid:
             return latest["ans"], record
         reasons = outcome.reasons() + (["its rewrite sent nothing in its place"] if latest["dropped"] else [])
-        self.ctx.metadata.setdefault("user_sim_invalid", {})[self.step.id] = {"wake": self.wakes, "reasons": reasons}
+        self.ctx.metadata.setdefault("user_sim_invalid", {})[self.step.id] = {
+            "wake": self.wakes, "reasons": recorded_reasons(reasons, self.ctx.scrub_registry)}
         if gate.on_fail == "fail":
             self.error = (f"user-sim answer at wake {self.wakes} still reads as the assistant's after "
-                          f"{gate.max_rewrites} rewrite(s): {'; '.join(reasons)[:500]}")
+                          f"{gate.max_rewrites} rewrite(s): {self.ctx.scrub('; '.join(reasons))[:500]}")
             self.error_type = "user_sim_error"  # a failed user sim: the run is redone
             self.end_reason = self.end_reason or "user_sim_error"
         self.end_reason = self.end_reason or "user_sim_invalid"
@@ -2182,7 +2183,7 @@ class _Run:
                                **self.user_setup},
                   "end_time": _iso(self.end) if self.end else None, "time_zone": self.zone,
                   "multi_day": self.multi_day, "real_seconds": round(time.time() - self.t0_real, 1),
-                  "timeline_events": len(self.timeline), "pending_at_end": _bounded(self.pending)}
+                  "timeline_events": len(self.timeline), "pending_at_end": _bounded(self.ctx.scrub(self.pending))}
         record["settings"] = {"stay_quiet": step.stay_quiet, "nudge": step.nudge, "wake_reminder": step.wake_reminder,
                               "clock": self.clock,
                               "rules_via": "system_prompt" if self.rules_in_system_prompt else "first_wake",
@@ -2217,8 +2218,9 @@ class _Run:
         except Exception as e:
             logger.warning(f"always_on: could not store the timeline: {e}")
             record["timeline_store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
-            record["timeline_tail"] = [_small({k: v for k, v in event.items() if k not in BULKY_EVENT_FIELDS})
-                                       for event in self.timeline[-TIMELINE_TAIL:]]
+            record["timeline_tail"] = [
+                _small(ctx.scrub({k: v for k, v in event.items() if k not in BULKY_EVENT_FIELDS}))
+                for event in self.timeline[-TIMELINE_TAIL:]]
 
     def _append_prompt_response(self, final_text: str) -> None:
         step, ctx = self.step, self.ctx

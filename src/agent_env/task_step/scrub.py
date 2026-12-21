@@ -49,16 +49,29 @@ class ScrubRegistry:
     def scrub_text(self, text: str) -> str:
         """``text`` with every scrubbed value redacted; a JSON object or array, or lines of them, redacted as parsed
         values and written again, so a value inside a number can't leave it unparseable (the number stays as it is, as
-        in every record)."""
+        in every record). A string in it that is itself a JSON object or array, as an OpenTelemetry span's prompt and
+        completion are, is redacted the same way."""
         scrubbed = self.scrub(text)
         if scrubbed == text:
             return text
         if (rows := _json_lines(text)) is not None:
-            return "\n".join(row if isinstance(row, str) else json.dumps(self.scrub(row), ensure_ascii=False)
+            return "\n".join(row if isinstance(row, str) else json.dumps(self._parsed(row), ensure_ascii=False)
                              for row in rows)
         if (document := _container(text)) is not None:
-            return json.dumps(self.scrub(document), ensure_ascii=False, indent=1)
+            return json.dumps(self._parsed(document), ensure_ascii=False, indent=1)
         return scrubbed
+
+    def _parsed(self, value: Any) -> Any:
+        if isinstance(value, str):
+            scrubbed = self.scrub(value)
+            if scrubbed != value and (inner := _container(value)) is not None:
+                return json.dumps(self._parsed(inner), ensure_ascii=False)
+            return scrubbed
+        if isinstance(value, dict):
+            return {self.scrub(key): self._parsed(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._parsed(item) for item in value]
+        return value
 
     def restore(self, stored: Any, live: Any) -> Any:
         """``stored``, a record of ``live``, with each part that is that part of ``live`` scrubbed taken from ``live``,

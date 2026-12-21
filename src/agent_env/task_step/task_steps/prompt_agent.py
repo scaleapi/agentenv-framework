@@ -58,7 +58,7 @@ from agent_env.task_step.task_steps.notification_delivery import delivered_parts
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
-from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, run_gate
+from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, recorded_reasons, run_gate
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.user_sim_common import iso, person_of, task_zone, utc
 from agent_env.task_step.task_steps.agent.user_sim_common import attached, for_agent, opening_text, recorded_opening
@@ -1635,7 +1635,8 @@ class _UserSide:
             return None if "end" in reply else _text_of(reply["message"])
 
         def on_verdict(attempt: int, text: str, verdict) -> None:
-            self._record("user_sim_gate", {"turn": number, "attempt": attempt, "chars": len(text), **verdict.to_dict()})
+            self._record("user_sim_gate", {"turn": number, "attempt": attempt, "chars": len(text),
+                                           **verdict.recorded(self._context.scrub_registry)})
             if not verdict.passed:
                 logger.warning(f"Turn {number}: user-sim message failed the gate (attempt {attempt + 1}/"
                                f"{gate.max_rewrites + 1}): {self._context.scrub('; '.join(verdict.reasons()))[:300]}")
@@ -1647,12 +1648,13 @@ class _UserSide:
         if not outcome.invalid:
             return latest["answer"]
         self._context.metadata.setdefault("user_sim_invalid", {})[self._step.id] = {
-            "turn": number, "reasons": outcome.reasons()}
+            "turn": number, "reasons": recorded_reasons(outcome.reasons(), self._context.scrub_registry)}
         if self._built_in is not None:
             self._built_in.withhold()
         if gate.on_fail == "fail":
             self.gate_failure = (f"user-sim message at turn {number} still reads as the assistant's after "
-                                 f"{gate.max_rewrites} rewrite(s): {'; '.join(outcome.reasons())[:500]}")
+                                 f"{gate.max_rewrites} rewrite(s): "
+                                 f"{self._context.scrub('; '.join(outcome.reasons()))[:500]}")
         return {"end": "user_sim_invalid"}
 
     def _judge_call(self, reply) -> None:

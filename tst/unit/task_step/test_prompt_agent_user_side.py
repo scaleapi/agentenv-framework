@@ -609,6 +609,29 @@ async def test_a_gate_verdict_is_logged_with_the_runs_scrubbed_values_redacted(m
 
 
 @pytest.mark.asyncio
+async def test_a_gate_reason_is_recorded_with_the_runs_scrubbed_values_redacted_before_it_is_cut(monkeypatch):
+    """The judge's reason is kept to 500 characters in each verdict, the invalid record and the step's error: a value
+    across that cut is redacted whole first, while the user sim's rewrite note still carries it raw."""
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": False, "reason": "r" * 490 + secret}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    peers = Peers(monkeypatch, {AGENT: [text("draft one")], USER: [sim(_SWAP), sim(_SWAP), sim(_SWAP)]})
+    ctx = _context(user_card=_USER_SIM_CARD)
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    with pytest.raises(RuntimeError, match="user_sim_gate") as raised:
+        await _gated(turns=3).execute(ctx)
+
+    recorded = json.dumps([ctx.metadata["user_sim_gate"], ctx.metadata["user_sim_invalid"], str(raised.value),
+                           ctx.prompt_responses[-1].error_message])
+    assert "r" * 490 + "[redacted:" in recorded and secret[:8] not in recorded
+    assert any("r" * 490 + secret[:10] in json.dumps(body) for _, _, body, _ in peers.raw)
+
+
+@pytest.mark.asyncio
 async def test_the_judge_fails_a_message_the_patterns_pass_and_sees_the_conversation(monkeypatch):
     from agent_env.task_step.task_steps import user_sim_gate
 
