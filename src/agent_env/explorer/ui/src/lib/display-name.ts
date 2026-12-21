@@ -68,10 +68,21 @@ export function isInternalUniverse(item: Item): boolean {
   return (
     role === 'latent' ||
     role === 'view' ||
+    role === 'task_visible' ||
+    role === 'task_output' ||
     item.type === 'view' ||
     [item.id, role, item.type].some(value => /launch[-_]payload/i.test(firstText(value))) ||
-    /-latent$|__|-payload-|^(?:view-|taskgen-stage-|taskgen-hitl-|demo-(?:draft|publish|ask)-)/i.test(firstText(item.id))
+    /-(?:latent|visible)$|__|-payload-|^(?:view-|taskgen-stage-|taskgen-hitl-|demo-(?:draft|publish|ask)-)/i.test(
+      firstText(item.id),
+    )
   );
+}
+
+export function isInternalWorkflow(item: Item): boolean {
+  if (item.internal === true || record(item.metadata).internal === true) return true;
+  const name = firstText(item.name, item.id);
+  const plugin = firstText(item.plugin);
+  return /^(?:review-demo|ask-demo)(?:-|$)/i.test(name) || /\bdev\/demo\b/i.test(plugin);
 }
 
 const fixtures = new Set(['read-greeting', 'sleepy', 'slow', 'demo-draft', 'demo-publish', 'demo-ask']);

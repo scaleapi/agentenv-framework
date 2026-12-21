@@ -84,6 +84,16 @@ function getScoreColorClass(score: number): string {
   return 'text-red-500';
 }
 
+function instanceDuration(inst: Record<string, unknown>): number | null {
+  if (typeof inst.duration_seconds === 'number') return inst.duration_seconds;
+  if (typeof inst.created_at_utc === 'string' && typeof inst.completed_at_utc === 'string') {
+    const start = new Date(inst.created_at_utc).getTime();
+    const end = new Date(inst.completed_at_utc).getTime();
+    if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) return (end - start) / 1000;
+  }
+  return null;
+}
+
 function getGroupDurationLabel(group: RunGroup, active: number): string {
   if (active > 0) {
     if (!group.earliest_created_at_utc) return '--';
@@ -94,7 +104,7 @@ function getGroupDurationLabel(group: RunGroup, active: number): string {
   }
   let longest = -1;
   for (const inst of group.instances) {
-    const d = inst.duration_seconds as number | null | undefined;
+    const d = instanceDuration(inst);
     if (typeof d === 'number' && d > longest) longest = d;
   }
   if (longest < 0) return '--';
@@ -369,7 +379,7 @@ function InstanceRow({
             : '--'}
         </td>
         <td className="px-3 py-2 text-xs text-[var(--muted-foreground)]">
-          {formatDuration(inst.duration_seconds as number | null)}
+          {formatDuration(instanceDuration(inst))}
         </td>
         <td className="px-3 py-2">
           {cancellingInstances.has(instId) ? (

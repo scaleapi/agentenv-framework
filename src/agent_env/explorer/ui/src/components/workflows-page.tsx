@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, ArrowLeftRight, Check, Clock } from 'lucide-react';
+import { ArrowRight, ArrowLeftRight, Check, Clock, RefreshCw } from 'lucide-react';
 import { apiFetch, BACKEND_URL, pageBody, pill, SearchBox } from './shared';
-import { humanize } from '../lib/display-name';
+import { humanize, isInternalWorkflow } from '../lib/display-name';
 
 type Stage = {
   slot?: string;
@@ -82,20 +82,24 @@ export async function workflowData<T>(suffix: string, signal: AbortSignal): Prom
 
 export function WorkflowsPage({ embedded, externalSearch }: { embedded?: boolean; externalSearch?: string }) {
   const [search, setSearch] = useState('');
+  const [internal, setInternal] = useState(false);
+  const [reload, setReload] = useState(0);
   const [items, setItems] = useState<Workflow[] | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     const controller = new AbortController();
+    setError('');
     workflowData<{ items: Workflow[] }>('', controller.signal)
       .then(data => setItems(data?.items ?? []))
       .catch(e => {
         if (!controller.signal.aborted) setError(e.message);
       });
     return () => controller.abort();
-  }, []);
+  }, [reload]);
   const query = (externalSearch ?? search).toLowerCase().trim();
-  const visible = items?.filter(w =>
-    [
+  const visible = items?.filter(w => {
+    if (!internal && isInternalWorkflow(w)) return false;
+    return [
       w.name,
       w.title,
       humanize(w.name),
@@ -106,8 +110,8 @@ export function WorkflowsPage({ embedded, externalSearch }: { embedded?: boolean
     ]
       .join(' ')
       .toLowerCase()
-      .includes(query),
-  );
+      .includes(query);
+  });
   return (
     <section className={embedded ? 'space-y-4' : pageBody + ' space-y-4'}>
       {!embedded && (
@@ -116,6 +120,30 @@ export function WorkflowsPage({ embedded, externalSearch }: { embedded?: boolean
           <SearchBox label="Search workflows" value={search} onChange={setSearch} />
         </div>
       )}
+      <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-600">
+        <label className="ml-auto flex cursor-pointer items-center gap-1.5">
+          <input
+            type="checkbox"
+            className="accent-neutral-800"
+            checked={internal}
+            onChange={e => setInternal(e.target.checked)}
+          />
+          Show internal
+        </label>
+        <button
+          type="button"
+          title="Refresh"
+          aria-label="Refresh"
+          disabled={!items && !error}
+          onClick={() => {
+            setItems(null);
+            setReload(n => n + 1);
+          }}
+          className="rounded p-1 hover:bg-neutral-100"
+        >
+          <RefreshCw size={13} className={!items && !error ? 'animate-spin' : ''} />
+        </button>
+      </div>
       {error ? (
         <p role="alert">{error}</p>
       ) : !visible ? (

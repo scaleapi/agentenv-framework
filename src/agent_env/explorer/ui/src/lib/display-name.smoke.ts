@@ -4,6 +4,7 @@ import {
   taskVerifier,
   isInternalTask,
   isInternalUniverse,
+  isInternalWorkflow,
   formatUniverseDragPayload,
   displayUniverseName,
   displayTaskName,
@@ -35,17 +36,30 @@ assert.equal(
 
 for (const item of [
   { metadata: { role: 'latent' } },
+  { metadata: { role: 'task_visible' } },
+  { metadata: { role: 'task_output' } },
   { type: 'view' },
   { metadata: { role: 'view' } },
   { id: 'launch-payload-abc' },
   { id: 'report-payload-170840' },
   { id: 'data-latent' },
+  { id: 'run-case-visible' },
   { id: 'view-1' },
   { id: 'run__123' },
   { id: 'taskgen-stage-a' },
 ])
   assert.ok(isInternalUniverse(item));
 assert.ok(!isInternalUniverse({ id: 'dataset', metadata: { role: 'visible' } }));
+assert.ok(!isInternalUniverse({ id: 'pr-review-dev', metadata: { role: 'seed_universe' } }));
+for (const wf of [
+  { name: 'review-demo' },
+  { name: 'review-demo-open' },
+  { name: 'ask-demo' },
+  { name: 'custom-fixture', plugin: 'fixtures (dev/demo/bundle)' },
+  { name: 'flagged', internal: true },
+])
+  assert.ok(isInternalWorkflow(wf));
+assert.ok(!isInternalWorkflow({ name: 'pr-review-counterfactual-taskgen', plugin: 'agentenv-pr-review' }));
 for (const name of [
   'read-greeting',
   'sleepy',
