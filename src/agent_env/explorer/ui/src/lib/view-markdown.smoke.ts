@@ -4,7 +4,7 @@
  *
  * Runner: npm run test:smoke
  */
-import { markdownBlocks, type Inline } from './view-markdown';
+import { inlines, markdownBlocks, type Inline } from './view-markdown';
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -63,6 +63,14 @@ if (last?.kind === 'paragraph') {
   assert(shown.includes('<img src=x onerror="alert(1)">'), 'raw HTML is text');
   assert(shown.includes('run (javascript:alert(1))'), 'a javascript: link is text');
 }
+const identifiers = 'chart_name, pack_name';
+assert(inlines(identifiers).every(i => !i.style) && text(inlines(identifiers)) === identifiers, 'bare identifiers keep underscores');
+for (const value of [identifiers, 'chart_name,\npack_name']) {
+  const code = inlines('`' + value + '`');
+  assert(code.length === 1 && code[0]?.style === 'code' && code[0].text === value, 'code keeps identifiers intact');
+}
+assert(inlines('_emphasized words_')[0]?.style === 'em', 'standalone underscores mark emphasis');
+
 const json = JSON.stringify(blocks);
 assert(!/"(href|src|url)"/.test(json), 'no block or inline carries an address to follow');
 

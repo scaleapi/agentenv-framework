@@ -10,7 +10,7 @@ export type Block =
   | { kind: 'code'; text: string };
 
 const INLINE =
-  /(!\[[^\]]*\]\([^)]*\)|\[[^\]]*\]\([^)]*\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*|_[^_\s][^_]*_)/;
+  /(`[^`]+`|!\[[^\]]*\]\([^)]*\)|\[[^\]]*\]\([^)]*\)|\*\*[^*]+\*\*|\*[^*\s](?:[^*]*[^*\s])?\*|(?<![A-Za-z0-9_])_[^_\s](?:[^_]*[^_\s])?_(?![A-Za-z0-9_]))/;
 
 export function inlines(text: string): Inline[] {
   const out: Inline[] = [];
@@ -23,7 +23,7 @@ export function inlines(text: string): Inline[] {
       out.push({ text: `${m[1]} (${m[2]})` });
     else if (/^\*\*[^*]+\*\*$/.test(part)) out.push({ text: part.slice(2, -2), style: 'strong' });
     else if (/^`[^`]+`$/.test(part)) out.push({ text: part.slice(1, -1), style: 'code' });
-    else if (/^(\*[^*\s][^*]*\*|_[^_\s][^_]*_)$/.test(part)) out.push({ text: part.slice(1, -1), style: 'em' });
+    else if (/^(\*[^*\s](?:[^*]*[^*\s])?\*|_[^_\s](?:[^_]*[^_\s])?_)$/.test(part)) out.push({ text: part.slice(1, -1), style: 'em' });
     else out.push({ text: part });
   }
   return out;

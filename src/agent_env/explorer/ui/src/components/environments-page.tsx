@@ -246,7 +246,7 @@ export function EnvironmentsPage({
   }, [featured, q]);
   return (
     <div className="p-8">
-      <h1 className="text-2xl font-semibold mb-1">Environments Hub</h1>
+      <h1 className="text-2xl font-semibold mb-1">Environments</h1>
       <p className="text-sm text-[var(--muted-foreground)] mb-4">
         Discover & Curate RL Environments
       </p>

@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 # Prefix hardcoded (not imported from app) to avoid a router->app import cycle.
 router = APIRouter(prefix="/api/v1/reviews", tags=["reviews"])
 
-STATES = (AWAITING, CONTINUE, ABORT, CANCELED, TIMED_OUT)
+STATES = (AWAITING, CONTINUE, ABORT, CANCELED, TIMED_OUT, "done", "all")
 ARTIFACTS_COLLECTION = "artifacts"
 # How many earlier rounds a packet follows back.
 MAX_EARLIER_ROUNDS = 20
@@ -94,7 +94,7 @@ def list_reviews(
     if state is not None and state not in STATES:
         raise HTTPException(status_code=422, detail=f"state must be one of {', '.join(STATES)}, got {state!r}")
     records = get_review_store().list_reviews(
-        state, instance_id, assignee=identity.id if assigned_to_me else None,
+        None if state == "all" else state, instance_id, assignee=identity.id if assigned_to_me else None,
         groups=identity.groups if assigned_to_me else None)
     if group:
         records = [r for r in records if set(group) & set(r.get("assigned_groups") or [])]
@@ -170,6 +170,7 @@ def _packet(record: dict, identity: Identity) -> dict:
         "instructions": record.get("instructions"),
         "verdicts": verdicts_of(record),
         "form_schema": record.get("form_schema"),
+        "editable": record.get("editable") or [],
         "view": record.get("view"),
         "timeout_seconds": record.get("timeout_seconds"),
         "upstream": record.get("upstream") or {},

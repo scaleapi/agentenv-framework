@@ -102,7 +102,9 @@ export async function checkPrimitives(page: Page, base: string) {
   await range.press('ArrowRight');
   assert.equal(await summary.textContent(), '1.5');
   assert.equal(await root.locator('output').textContent(), '1.5');
-  assert.ok((await root.locator('[data-submit]').innerText()).toLowerCase().includes('records approve'));
+  const submitBtn = root.locator('[data-submit="approve"]');
+  assert.equal(await submitBtn.count(), 1);
+  assert.ok((await submitBtn.getAttribute('title') ?? '').toLowerCase().includes('records approve'));
 
   for (const node of [
     { type: 'badge', href: canary },

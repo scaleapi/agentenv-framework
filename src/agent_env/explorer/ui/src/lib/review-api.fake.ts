@@ -73,10 +73,11 @@ export class FakeReviewApi implements ReviewApi {
     this.calls.push({ method: 'listReviews', args: [filters] });
     this.gate();
     const groups = Array.isArray(filters.group) ? filters.group : filters.group ? [filters.group] : [];
+    const state = filters.state ?? 'awaiting';
     const items = [...this.reviews.values()]
       .filter(
         r =>
-          (filters.state === 'all' || r.state === (filters.state ?? 'awaiting')) &&
+          (state === 'all' || (state === 'done' ? r.state !== 'awaiting' : r.state === state)) &&
           (!filters.assigned_to_me || this.asked(r)) &&
           (!groups.length || r.assigned_groups.some(g => groups.includes(g))) &&
           (!filters.instance_id || r.instance_id === filters.instance_id),

@@ -7,13 +7,12 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { objectContentUrl } from '../shared';
 import { DiffView } from '../file-comparison';
-import { FilePreviewPane } from '../file-preview-pane';
+import { FilePreviewPane, Markdown } from '../file-preview-pane';
 import { UniverseFilesView } from '../universe-files-view';
 import { diffLines } from '../../lib/text-diff';
 import { readObjectText } from '../../lib/text-preview';
 import type { UniverseFile } from '../../lib/universe-files';
 import type { TableInput } from '../../lib/view-inputs';
-import { markdownBlocks, type Inline } from '../../lib/view-markdown';
 import { isPlotData, type Cell, type ValidNode } from '../../lib/view-schema';
 
 const EDITOR_CHARS = 1024 * 1024;
@@ -80,80 +79,6 @@ function Children({ node, host }: { node: ValidNode; host: HostApi }) {
         <ViewNode key={child.key ?? `${child.type}:${i}`} node={child} host={host} />
       ))}
     </>
-  );
-}
-
-function Inlines({ runs }: { runs: Inline[] }) {
-  return (
-    <>
-      {runs.map((run, i) =>
-        run.style === 'strong' ? (
-          <strong key={i}>{run.text}</strong>
-        ) : run.style === 'em' ? (
-          <em key={i}>{run.text}</em>
-        ) : run.style === 'code' ? (
-          <code key={i} className="px-1 rounded bg-[var(--secondary)] font-mono text-[0.9em]">
-            {run.text}
-          </code>
-        ) : run.style === 'muted' ? (
-          <span key={i} className="text-[var(--muted-foreground)]">
-            {run.text}
-          </span>
-        ) : (
-          <span key={i}>{run.text}</span>
-        ),
-      )}
-    </>
-  );
-}
-
-function Markdown({ source }: { source: string }) {
-  const blocks = useMemo(() => markdownBlocks(source), [source]);
-  const headingClass = ['', 'text-xl font-semibold', 'text-lg font-semibold', 'text-base font-semibold', 'text-sm font-semibold'];
-  return (
-    <div className="flex flex-col gap-2 text-sm leading-relaxed" data-primitive="markdown">
-      {blocks.map((b, i) => {
-        if (b.kind === 'heading')
-          return (
-            <div key={i} role="heading" aria-level={b.level + 1} className={headingClass[b.level]}>
-              <Inlines runs={b.inlines} />
-            </div>
-          );
-        if (b.kind === 'list') {
-          const items = b.items.map((item, j) => (
-            <li key={j}>
-              <Inlines runs={item} />
-            </li>
-          ));
-          return b.ordered ? (
-            <ol key={i} className="list-decimal pl-5">
-              {items}
-            </ol>
-          ) : (
-            <ul key={i} className="list-disc pl-5">
-              {items}
-            </ul>
-          );
-        }
-        if (b.kind === 'quote')
-          return (
-            <blockquote key={i} className="border-l-2 border-[var(--border)] pl-3 text-[var(--muted-foreground)]">
-              <Inlines runs={b.inlines} />
-            </blockquote>
-          );
-        if (b.kind === 'code')
-          return (
-            <pre key={i} className="p-2 rounded bg-[var(--secondary)] text-xs font-mono whitespace-pre overflow-auto">
-              {b.text}
-            </pre>
-          );
-        return (
-          <p key={i}>
-            <Inlines runs={b.inlines} />
-          </p>
-        );
-      })}
-    </div>
   );
 }
 
@@ -509,7 +434,7 @@ function Button({ node, host }: { node: ValidNode; host: HostApi }) {
     <button
       type="button"
       disabled={held !== null}
-      title={held ?? undefined}
+      title={held ?? (verdict ? 'Records ' + verdict : undefined)}
       data-submit={verdict}
       onClick={event => {
         if (verdict !== undefined) host.submit(verdict, event);
@@ -518,12 +443,7 @@ function Button({ node, host }: { node: ValidNode; host: HostApi }) {
       }}
       className={`inline-flex items-center gap-2 px-3 py-1.5 rounded border text-sm transition-colors hover:bg-[var(--accent)] disabled:opacity-50 disabled:cursor-not-allowed ${tone}`}
     >
-      <span>{label}</span>
-      {verdict !== undefined && (
-        <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)]">
-          records {verdict}
-        </span>
-      )}
+      {label}
     </button>
   );
 }
@@ -622,7 +542,7 @@ export function ViewNode({ node, host }: { node: ValidNode; host: HostApi }): Re
           src={objectContentUrl(file.objectUrl)}
           title={str(node, 'title') ?? file.path}
           sandbox=""
-          className="w-full h-[480px] rounded border border-[var(--border)] bg-white"
+          className="w-full min-h-[540px] h-[72vh] border-0 bg-white"
         />
       ) : (
         <p className="text-xs text-[var(--muted-foreground)]">{file.path} is not stored.</p>

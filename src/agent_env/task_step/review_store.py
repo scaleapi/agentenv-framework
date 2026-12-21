@@ -159,6 +159,7 @@ class ReviewStore:
         verdicts: Optional[list[str]] = None,
         form_schema: Optional[dict[str, Any]] = None,
         view: Optional[str] = None,
+        editable: Optional[list[str]] = None,
         assigned_reviewers: Optional[list[str]] = None,
         assigned_groups: Optional[list[str]] = None,
         run_id: Optional[str] = None,
@@ -188,6 +189,8 @@ class ReviewStore:
             doc["timeout_seconds"] = timeout_seconds
             doc["deadline"] = deadline.isoformat()
         doc["expires_at"] = max(now, deadline or now) + _TTL
+        if editable is not None:
+            doc["editable"] = list(editable)
         optional = {"attempt_epoch": attempt_epoch, "instructions": instructions, "verdicts": verdicts,
                     "form_schema": form_schema, "view": view, "assigned_reviewers": assigned_reviewers,
                     "assigned_groups": assigned_groups, "run_id": run_id}
@@ -382,10 +385,12 @@ class ReviewStore:
         assignee: Optional[str] = None,
         groups: Optional[Iterable[str]] = None,
     ) -> list[dict[str, Any]]:
-        """The reviews in ``state`` (``AWAITING``, ``CONTINUE``, ``ABORT``, ``CANCELED``, ``TIMED_OUT``), or in any
-        state, of ``instance_id`` when given, filtered by ``assignee`` and ``groups`` as ``list_awaiting`` is."""
+        """List reviews in one state, all terminal states (``done``), or any state (None).
+        Filter by instance and the same assignments as ``list_awaiting``."""
         filt = Filter.of(state=state) if state is not None else Filter()
-        if state == CANCELED:
+        if state == "done":
+            filt = Filter().where("state", In([CONTINUE, ABORT, CANCELED, "cancelled", TIMED_OUT]))
+        elif state == CANCELED:
             filt = Filter().where("state", In([CANCELED, "cancelled"]))
         if instance_id is not None:
             filt = filt.where("instance_id", Eq(instance_id))

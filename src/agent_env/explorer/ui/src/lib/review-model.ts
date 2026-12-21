@@ -216,6 +216,11 @@ export function viewPath(packet: Pick<ReviewPacket, 'view' | 'files'>): string |
   return packet.files.some(f => f.path === path) ? path : null;
 }
 
+export function editablePaths(packet: Pick<ReviewPacket, 'editable' | 'files'>): string[] {
+  if (packet.editable?.length) return [...new Set(packet.editable)];
+  return packet.files.some(f => f.path === 'prompt.md') ? ['prompt.md'] : [];
+}
+
 /** The paths a decision edited. */
 export const editedPaths = (decision: Pick<RecordedDecision, 'edits'>): string[] => (decision.edits ?? []).map(e => e.path);
 

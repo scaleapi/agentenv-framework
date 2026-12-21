@@ -1,9 +1,14 @@
-import { useMemo, useState } from 'react';
-import { ScrollArea } from '@radix-ui/themes';
+import { useEffect, useMemo, useState } from 'react';
+import { diffLines } from '../lib/text-diff';
+import { readObjectText } from '../lib/text-preview';
+import { objectContentUrl } from './shared';
 import {
   ChevronRight,
   File,
   FileJson,
+  FileCode,
+  FileDiff,
+  PanelLeft,
   FileText,
   Film,
   Folder,
@@ -12,17 +17,20 @@ import {
   Music,
   Table,
 } from 'lucide-react';
-import { previewKindFor, type PreviewKind } from '../lib/file-kinds';
+import { preferredFile, previewKindFor, type PreviewKind } from '../lib/file-kinds';
 import { initialSelection } from '../lib/recording';
 import {
   buildFileTree,
   type FileTreeNode,
   type UniverseFile,
 } from '../lib/universe-files';
-import { FileComparison } from './file-comparison';
+import { DiffView, FileComparison } from './file-comparison';
 import { FilePreviewPane } from './file-preview-pane';
 
 const ICONS: Partial<Record<PreviewKind, typeof File>> = {
+  html: FileCode,
+  markdown: FileText,
+  diff: FileDiff,
   text: FileText,
   json: FileJson,
   table: Table,
@@ -45,19 +53,30 @@ export function UniverseFilesView({
   previous,
   edited,
   title = 'Files',
+  defaultFile,
+  hideInternalViewFiles = true,
+  initialTreeOpen = true,
 }: {
   files: UniverseFile[];
   previous?: UniverseFile[];
   edited?: UniverseFile[];
   title?: string;
+  defaultFile?: string;
+  hideInternalViewFiles?: boolean;
+  initialTreeOpen?: boolean;
 }) {
-  const tree = useMemo(() => buildFileTree(files), [files]);
-  const [selected, setSelected] = useState<string | null>(() =>
-    initialSelection(tree),
-  );
+  const [treeOpen, setTreeOpen] = useState(initialTreeOpen);
+  const [showInternal, setShowInternal] = useState(!hideInternalViewFiles);
+  const publicFiles = useMemo(() => files.filter(f => !f.path.startsWith('view/')), [files]);
+  const hidden = files.length - publicFiles.length;
+  const visible = showInternal ? files : publicFiles;
+  const tree = useMemo(() => buildFileTree(visible), [visible]);
+  const [selected, setSelected] = useState<string | null>(defaultFile ?? null);
+  const preferred = preferredFile(visible.filter(f => f.objectUrl).map(f => f.path)) ?? initialSelection(tree);
+  const file = visible.find(f => f.path === selected) ?? visible.find(f => f.path === preferred);
+  const toggleTree = () => setTreeOpen(open => !open);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [comparing, setComparing] = useState<string | null>(null);
-  const file = files.find(f => f.path === selected) ?? null;
   const before = new Map((previous ?? []).map(f => [f.path, f]));
   const changeOf = (f: UniverseFile): 'new' | 'changed' | null =>
     !previous
@@ -107,7 +126,7 @@ export function UniverseFilesView({
               type="button"
               onClick={() => toggle(node.path)}
               style={pad}
-              className="w-full flex items-center gap-1.5 pr-2 py-1 text-left text-sm rounded hover:bg-[var(--accent)] transition-colors"
+              className="w-full flex items-center gap-1.5 pr-2 py-1.5 text-left text-xs rounded hover:bg-[var(--accent)] transition-colors"
             >
               <ChevronRight
                 size={12}
@@ -117,7 +136,7 @@ export function UniverseFilesView({
                 size={14}
                 className="flex-shrink-0 text-[var(--muted-foreground)]"
               />
-              <span className="font-mono truncate">{node.name}</span>
+              <span className="truncate">{node.name}</span>
             </button>
             {open && renderNodes(node.children, depth + 1)}
           </div>
@@ -125,16 +144,20 @@ export function UniverseFilesView({
       }
       const Icon =
         ICONS[previewKindFor(node.name, node.file.contentType)] ?? File;
-      const active = node.path === selected;
+      const active = node.path === file?.path;
       const missing = node.file.objectUrl === null;
       return (
         <button
           key={`f:${node.path}`}
           type="button"
-          onClick={() => setSelected(node.path)}
+          aria-current={active ? 'true' : undefined}
+          onClick={() => {
+            setSelected(node.path);
+            setComparing(null);
+          }}
           style={{ paddingLeft: 8 + depth * 14 + 18 }}
           title={missing ? `${node.path} is not stored` : node.path}
-          className={`w-full flex items-center gap-1.5 pr-2 py-1 text-left text-sm rounded transition-colors ${
+          className={`w-full flex items-center gap-1.5 pr-2 py-1.5 text-left text-xs rounded transition-colors ${
             active
               ? 'bg-[var(--secondary)] text-[var(--foreground)] font-medium'
               : 'text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]'
@@ -142,24 +165,24 @@ export function UniverseFilesView({
         >
           <Icon size={14} className="flex-shrink-0" />
           <span
-            className={`font-mono truncate ${missing ? 'line-through opacity-60' : ''}`}
+            className={`truncate ${missing ? 'line-through opacity-60' : ''}`}
           >
             {node.name}
           </span>
           {missing && (
-            <span className="ml-auto shrink-0 text-[10px] uppercase tracking-wider text-amber-700">
+            <span className="ml-auto shrink-0 text-[10px] text-amber-700">
               missing
             </span>
           )}
           {!missing && (changeOf(node.file) || edits.has(node.path)) && (
             <span className="ml-auto shrink-0 flex gap-1.5">
               {changeOf(node.file) && (
-                <span data-change={changeOf(node.file)!} className="text-[10px] uppercase tracking-wider text-sky-700">
+                <span data-change={changeOf(node.file)!} className="text-[10px] text-sky-700">
                   {changeOf(node.file)}
                 </span>
               )}
               {edits.has(node.path) && (
-                <span data-edited="" title="The previous round's reviewer edited this file" className="text-[10px] uppercase tracking-wider text-violet-700">
+                <span data-edited="" title="The previous round's reviewer edited this file" className="text-[10px] text-violet-700">
                   edited
                 </span>
               )}
@@ -170,60 +193,65 @@ export function UniverseFilesView({
     });
 
   return (
-    <div className="mb-6">
-      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">
-        {title} ({files.length})
-      </h3>
-      <div className="flex gap-4 items-start">
-        <div className="w-72 flex-shrink-0 rounded-lg border border-[var(--border)]">
-          <ScrollArea scrollbars="vertical" style={{ maxHeight: '70vh' }}>
-            <div className="p-1.5">{renderNodes(tree, 0)}</div>
-          </ScrollArea>
-        </div>
-        <div className="flex-1 min-w-0">
-          {file && comparisons.length > 0 ? (
-            <div className="flex flex-col gap-2">
-              <div className="flex gap-1" role="tablist">
-                {[{ key: null, label: 'This round' }, ...comparisons].map(({ key, label }) => (
-                  <button
-                    key={String(key)}
-                    type="button"
-                    role="tab"
-                    aria-selected={(compared?.key ?? null) === key}
-                    data-compare={key ?? 'none'}
-                    onClick={() => setComparing(key)}
-                    className={`px-2.5 py-1 rounded text-xs transition-colors ${
-                      (compared?.key ?? null) === key
-                        ? 'bg-[var(--secondary)] text-[var(--foreground)] font-medium'
-                        : 'text-[var(--muted-foreground)] hover:bg-[var(--accent)]'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              {compared ? (
-                <FileComparison
-                  key={`cmp:${compared.key}:${file.path}`}
-                  file={file}
-                  previous={compared.before}
-                  files={files}
-                  against={compared.against}
-                  beforeTitle={compared.beforeTitle}
-                />
-              ) : (
-                <FilePreviewPane key={file.path} file={file} files={files} />
-              )}
-            </div>
-          ) : file ? (
-            <FilePreviewPane key={file.path} file={file} files={files} />
-          ) : (
-            <p className="text-sm text-[var(--muted-foreground)]">
-              Select a file to preview it.
-            </p>
+    <div className="flex flex-1 min-h-0 h-full border-t border-[var(--border-subtle)]">
+      {treeOpen && (
+        <aside aria-label={title} className="w-60 min-w-[240px] shrink-0 flex flex-col border-r border-[var(--border-subtle)] bg-[var(--background-tertiary)]">
+          <div className="flex-1 min-h-0 overflow-auto p-1.5">{renderNodes(tree, 0)}</div>
+          {hidden > 0 && (
+            <button type="button" onClick={() => setShowInternal(show => !show)}
+              className="border-t border-[var(--border-subtle)] px-3 py-2 text-left text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)]">
+              {showInternal ? 'Hide' : 'Show'} view files ({hidden})
+            </button>
           )}
-        </div>
+        </aside>
+      )}
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+        {comparisons.length > 0 && (
+          <div className="flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] p-1 text-xs">
+            {compared && <button type="button" title="Toggle file tree" className="p-1" onClick={toggleTree}><PanelLeft size={15} /></button>}
+            {[{ key: null, label: 'This round' }, ...comparisons].map(({ key, label }) => (
+              <button key={String(key)} type="button" aria-pressed={(compared?.key ?? null) === key}
+                data-compare={key ?? 'none'} onClick={() => setComparing(key)}
+                className="px-2 py-1 rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] aria-pressed:bg-[var(--secondary)] aria-pressed:text-[var(--foreground)]">
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
+        {file && compared ? (
+          <div className="flex-1 min-h-0 overflow-auto p-3">
+            <ComparisonPane key={`${compared.key}:${file.path}`} file={file} files={files} comparison={compared} />
+          </div>
+        ) : file ? (
+          <FilePreviewPane key={`${file.path}:${file.objectUrl}`} file={file} files={files} onToggleTree={toggleTree} />
+        ) : (
+          <button type="button" onClick={toggleTree} className="flex gap-2 items-center p-3 text-xs text-[var(--muted-foreground)]">
+            <PanelLeft size={15} /> Select a file to preview it.
+          </button>
+        )}
       </div>
     </div>
   );
+}
+
+function ComparisonPane({ file, files, comparison }: { file: UniverseFile; files: UniverseFile[]; comparison: Comparison }) {
+  const { before, against, beforeTitle } = comparison;
+  const rich = ['html', 'markdown', 'diff'].includes(previewKindFor(file.path, file.contentType));
+  const [diff, setDiff] = useState<ReturnType<typeof diffLines> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!rich || !before.objectUrl || !file.objectUrl) return;
+    let cancelled = false;
+    Promise.all([before.objectUrl, file.objectUrl].map(url => readObjectText(objectContentUrl(url), 1024 * 1024)))
+      .then(([a, b]) => {
+        if (cancelled) return;
+        if (a!.cutChars || b!.cutChars) setError('These files are too large to compare here.');
+        else setDiff(diffLines(a!.text, b!.text));
+      })
+      .catch(e => { if (!cancelled) setError(String(e)); });
+    return () => { cancelled = true; };
+  }, [rich, before.objectUrl, file.objectUrl]);
+  if (!rich || !before.objectUrl || !file.objectUrl)
+    return <FileComparison file={file} files={files} previous={before} against={against} beforeTitle={beforeTitle} />;
+  return diff ? <DiffView diff={diff} label={`${file.path} since ${against}`} /> : <p className="text-xs">{error ?? 'Comparing…'}</p>;
 }

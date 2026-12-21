@@ -122,6 +122,8 @@ export type JsonSchema = {
   enum?: unknown[];
   default?: unknown;
   maxLength?: number;
+  minimum?: number;
+  maximum?: number;
   format?: string;
   items?: JsonSchema;
   properties?: Record<string, JsonSchema>;
@@ -132,6 +134,7 @@ export type ReviewPacket = ReviewSummary & {
   instructions: string | null;
   verdicts: string[];
   form_schema: JsonSchema | null;
+  editable?: string[];
   /** A view id (`id` or `id:version`), a path among `files`, or null for the built-in review view. */
   view: string | null;
   timeout_seconds?: number | null;
@@ -229,9 +232,9 @@ export type ReplyResult =
   | { status: 'not_found'; detail: string }
   | { status: 'error'; detail: string };
 
-export type ReviewFilters = {
-  /** `awaiting` unless given; `all` asks for every state. */
-  state?: ReviewState | 'all';
+export type ReviewQuery = {
+  /** Defaults to `awaiting`. Use `done` for terminal reviews or `all` for every state. */
+  state?: ReviewState | 'done' | 'all';
   /** Only reviews that name the caller or one of the caller's groups. */
   assigned_to_me?: boolean;
   /** Only reviews that name this group, or any of these. */
@@ -240,6 +243,8 @@ export type ReviewFilters = {
   limit?: number;
   offset?: number;
 };
+
+export type ReviewFilters = ReviewQuery;
 
 export interface ReviewApi {
   getMe(): Promise<Me>;

@@ -1,326 +1,193 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  ArrowLeft,
-  FlaskConical,
-  ChevronDown,
-} from 'lucide-react';
+import Link from 'next/link';
+import { Popover } from '@radix-ui/themes';
 import {
   BACKEND_URL,
   apiFetch,
   MetadataTable,
+  breadcrumb,
+  CopyChip,
+  quietButton,
   formatCellValue,
 } from './shared';
 import { UniverseFilesView } from './universe-files-view';
 import { ViewHost } from './view-host/view-host';
 import { useStoredView } from './view-host/stored-view';
-import { universeFiles, type UniverseFile } from '../lib/universe-files';
-import { isEnvironmentUniverseType } from '../lib/universe-types';
+import { universeFiles } from '../lib/universe-files';
 import { safeHref } from '../lib/safe-url';
+import { displayUniverseName, firstText, record } from '../lib/display-name';
 
-type VersionEntry = {
-  version: number;
-  type?: string;
-  created_at_utc?: string;
-};
-
-export function UniverseDetailPage({
-  universeId,
-  initialVersion,
-  onBack,
-}: {
+type Props = {
   universeId: string;
   initialVersion?: number;
+  onVersionChange: (version: number) => void;
   onBack: () => void;
-}) {
-  const [artifact, setArtifact] = useState<Record<string, unknown> | null>(
-    null,
-  );
-  const [loading, setLoading] = useState(true);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-  const [selectedVersion, setSelectedVersion] = useState<number | undefined>(
-    initialVersion,
-  );
-  const [versions, setVersions] = useState<VersionEntry[]>([]);
-  const [showVersionMenu, setShowVersionMenu] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [reloadKey, setReloadKey] = useState(0);
+};
 
+export function UniverseDetailPage({ universeId, initialVersion, onVersionChange, onBack }: Props) {
+  const [artifact, setArtifact] = useState<Record<string, unknown> | null>(null);
+  const [versions, setVersions] = useState<number[]>([]);
+  const [error, setError] = useState('');
+  const [filesTab, setFilesTab] = useState(false);
+  const base = `${BACKEND_URL}/api/v1/artifacts/${encodeURIComponent(universeId)}`;
   useEffect(() => {
-    apiFetch(`${BACKEND_URL}/api/v1/artifacts/${encodeURIComponent(universeId)}/versions`)
+    const controller = new AbortController();
+    apiFetch(base + '/versions', { signal: controller.signal })
       .then(res => (res.ok ? res.json() : []))
-      .then((list: VersionEntry[]) => {
-        setVersions(Array.isArray(list) ? list : []);
-      })
-      .catch(() => setVersions([]));
-  }, [universeId, reloadKey]);
-
+      .then((list: { version: number }[]) => setVersions(list.map(v => v.version)))
+      .catch(() => {
+        if (!controller.signal.aborted) setVersions([]);
+      });
+    return () => controller.abort();
+  }, [base]);
   useEffect(() => {
-    setLoading(true);
-    const url =
-      selectedVersion != null
-        ? `${BACKEND_URL}/api/v1/artifacts/${encodeURIComponent(universeId)}?version=${selectedVersion}`
-        : `${BACKEND_URL}/api/v1/artifacts/${encodeURIComponent(universeId)}`;
-    apiFetch(url)
+    const controller = new AbortController();
+    setArtifact(null);
+    setError('');
+    setFilesTab(false);
+    apiFetch(base + (initialVersion != null ? `?version=${initialVersion}` : ''), {
+      signal: controller.signal,
+    })
       .then(res => {
-        if (!res.ok) throw new Error(`Failed to fetch (${res.status})`);
+        if (!res.ok) throw new Error(`Could not load Universe (${res.status})`);
         return res.json();
       })
       .then(data => {
-        setArtifact(data);
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setArtifact(data);
+          const loadedFiles = universeFiles(data);
+          const hasHtml = loadedFiles.some(f => /\.html?$/i.test(f.path));
+          setFilesTab(hasHtml);
+        }
       })
       .catch(e => {
-        setFetchError(e instanceof Error ? e.message : 'Failed to load');
-        setLoading(false);
+        if (!controller.signal.aborted) setError(e.message);
       });
-  }, [universeId, selectedVersion, reloadKey]);
+    return () => controller.abort();
+  }, [base, initialVersion]);
 
-  const services = (artifact?.services ?? []) as {
-    artifact_id: string;
-    service_name: string;
-    version?: number;
-  }[];
-  const universeFileList = useMemo(
-    () => (artifact ? universeFiles(artifact) : []),
-    [artifact],
-  );
-  const metadataRefs = (artifact?.metadata_refs ?? null) as Record<
-    string,
-    { id: string; version: number }
-  > | null;
-  const metadataDisplay = metadataRefs
-    ? Object.fromEntries(
-        Object.entries(metadataRefs).map(([k, ref]) => [
-          k,
-          `${ref.id} @ v${ref.version}`,
-        ]),
-      )
-    : ((artifact?.metadata ?? null) as Record<string, string> | null);
-  const artifactType = String(artifact?.type ?? '');
-  const isEnvironmentUniverse = isEnvironmentUniverseType(artifactType);
-  const currentVersion = artifact?.version as number | undefined;
-  const isLatest =
-    versions.length > 0 && currentVersion === versions[0]?.version;
-  const viewRef = typeof artifact?.view === 'string' && artifact.view ? artifact.view : null;
-
+  const files = useMemo(() => (artifact ? universeFiles(artifact) : []), [artifact]);
+  const scope = useMemo(() => ({ files }), [files]);
+  const version = Number(artifact?.version);
+  const viewRef = firstText(artifact?.view);
+  const view = useStoredView(viewRef || null);
+  const metadata = record(artifact?.metadata);
+  const services = Array.isArray(artifact?.services) ? artifact.services.map(record) : [];
   return (
-    <div className="p-8 flex flex-col h-full">
-      <button
-        onClick={onBack}
-        className="flex items-center gap-1.5 text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors mb-6"
-      >
-        <ArrowLeft size={14} />
-        Back
-      </button>
-
-      {loading && (
-        <p className="text-sm text-[var(--muted-foreground)]">Loading...</p>
-      )}
-      {fetchError && <p className="text-sm text-red-500">{fetchError}</p>}
-
-      {artifact && !loading && (
-        <>
-          <div className="mb-6">
-            <div className="flex items-baseline gap-3 flex-wrap">
-              <h1 className="text-2xl font-semibold font-mono">{universeId}</h1>
-
-              {versions.length > 1 ? (
-                <div className="relative">
-                  <button
-                    onClick={() => setShowVersionMenu(v => !v)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border)] text-sm text-[var(--muted-foreground)] hover:bg-[var(--accent)] transition-colors"
-                  >
-                    v{String(currentVersion)}
-                    {!isLatest && (
-                      <span className="ml-1 text-[10px] font-semibold uppercase tracking-wider text-amber-600">
-                        older
-                      </span>
-                    )}
-                    <ChevronDown size={12} />
-                  </button>
-                  {showVersionMenu && (
-                    <div className="absolute left-0 top-full mt-1 z-10 min-w-[180px] rounded-md border border-[var(--border)] bg-[var(--background)] shadow-md py-1">
-                      {versions.map((v, idx) => {
-                        const active = v.version === currentVersion;
-                        return (
-                          <button
-                            key={v.version}
-                            onClick={() => {
-                              setSelectedVersion(v.version);
-                              setShowVersionMenu(false);
-                            }}
-                            className={`block w-full text-left px-3 py-1.5 text-sm transition-colors ${
-                              active
-                                ? 'bg-[var(--secondary)] text-[var(--foreground)] font-medium'
-                                : 'text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]'
-                            }`}
-                          >
-                            v{v.version}
-                            {idx === 0 && (
-                              <span className="ml-2 text-[10px] uppercase tracking-wider text-[var(--muted-foreground)]">
-                                latest
-                              </span>
-                            )}
-                            {v.created_at_utc && (
-                              <span className="block text-[10px] text-[var(--muted-foreground)]">
-                                {formatCellValue(
-                                  'created_at_utc',
-                                  v.created_at_utc,
-                                )}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <span className="text-sm text-[var(--muted-foreground)]">
-                  v{String(currentVersion)}
-                </span>
-              )}
-
-              <span className="px-2 py-0.5 rounded text-xs font-medium bg-[var(--secondary)] text-[var(--foreground)]">
-                {artifactType}
-              </span>
-            </div>
-            {!!artifact.created_at_utc && (
-              <p className="text-sm text-[var(--muted-foreground)] mt-1">
-                Last Modified:{' '}
-                {formatCellValue('created_at_utc', artifact.created_at_utc)}
-              </p>
-            )}
-
-          </div>
-
-          {services.length > 0 ? (
-            <div className="mb-6">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">
-                Services ({services.length})
-              </h3>
-              <div className="flex flex-wrap gap-2">
-                {services.map(s => (
-                  <span
-                    key={s.artifact_id}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm bg-[var(--secondary)]"
-                  >
-                    <span className="font-medium text-[var(--foreground)]">
-                      {s.service_name}
-                    </span>
-                    <span className="text-[var(--muted-foreground)] font-mono text-xs">
-                      {s.artifact_id}
-                      {s.version != null && ` v${s.version}`}
-                    </span>
-                  </span>
+    <div className="flex h-full min-h-0 flex-col">
+      <div className={breadcrumb}>
+        <Link shallow href="/" className="hidden hover:underline sm:inline">
+          Explore
+        </Link>
+        <span className="hidden sm:inline">/</span>
+        <button onClick={onBack} className="hover:underline">
+          Universes
+        </button>
+        <span>/</span>
+        {artifact && (
+          <>
+            <h1
+              className="min-w-0 truncate text-sm font-medium text-neutral-900"
+              title={displayUniverseName(artifact)}
+            >
+              {displayUniverseName(artifact)}
+            </h1>
+            <select
+              value={version}
+              aria-label="Universe version"
+              onChange={e => onVersionChange(Number(e.target.value))}
+              className="rounded border border-neutral-200 bg-white px-1 py-1 text-xs"
+            >
+              {[...new Set([version, ...versions])]
+                .sort((a, b) => b - a)
+                .map(v => (
+                  <option key={v} value={v}>
+                    v{v}
+                  </option>
                 ))}
-              </div>
+            </select>
+            <div className="hidden min-w-0 md:flex">
+              <CopyChip id={universeId} />
             </div>
-          ) : null}
-
-          {viewRef ? (
-            <UniverseViewTabs
-              key={`${universeId}@${String(currentVersion)}`}
-              viewRef={viewRef}
-              universeId={universeId}
-              version={currentVersion}
-              files={universeFileList}
-            />
-          ) : (
-            universeFileList.length > 0 && (
-              <UniverseFilesView
-                key={`${universeId}@${String(currentVersion)}`}
-                files={universeFileList}
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {viewRef && (
+                <div className="flex rounded-md bg-neutral-100 p-0.5 text-xs">
+                  {['View', 'Files'].map(tab => (
+                    <button
+                      key={tab}
+                      aria-pressed={filesTab === (tab === 'Files')}
+                      onClick={() => setFilesTab(tab === 'Files')}
+                      className="rounded px-2 py-1 aria-pressed:bg-white aria-pressed:text-neutral-900 aria-pressed:shadow-sm"
+                    >
+                      {tab}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <CopyChip id={universeId} item={artifact} />
+              <Popover.Root>
+                <Popover.Trigger>
+                  <button className={quietButton}>Details</button>
+                </Popover.Trigger>
+                <Popover.Content align="end" style={{ width: 'min(90vw, 560px)', maxHeight: '75dvh' }}>
+                  <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-neutral-600">
+                    <CopyChip id={universeId} />
+                    {String(artifact.type)}
+                    {Boolean(artifact.created_at_utc) &&
+                      formatCellValue('created_at_utc', artifact.created_at_utc)}
+                  </div>
+                  {services.length > 0 && (
+                    <section className="mb-4 text-sm">
+                      <h2 className="font-medium">Services</h2>
+                      {services.map(s => (
+                        <div key={String(s.artifact_id)}>
+                          {firstText(s.service_name, s.artifact_id)} · {String(s.artifact_id)}{' '}
+                          {s.version != null && `v${s.version}`}
+                        </div>
+                      ))}
+                    </section>
+                  )}
+                  <MetadataTable metadata={{ ...metadata, ...record(artifact.metadata_refs) }} />
+                </Popover.Content>
+              </Popover.Root>
+            </div>
+          </>
+        )}
+      </div>
+      {!artifact ? (
+        <p className="p-4 text-sm">{error || 'Loading…'}</p>
+      ) : (
+        <div key={version} className="flex min-h-0 flex-1 flex-col overflow-auto">
+          {viewRef && !filesTab ? (
+            !view || view.state === 'loading' ? (
+              <p className="p-4 text-sm">Loading view…</p>
+            ) : view.state === 'error' ? (
+              <p role="alert" className="p-4 text-sm">
+                {view.error}. Open Files to browse this Universe.
+              </p>
+            ) : (
+              <ViewHost
+                document={view.document}
+                identity={view.identity}
+                mode="object"
+                scope={scope}
+                context={{ kind: 'universe', id: universeId, version }}
               />
             )
+          ) : artifact.type === 'coding_task_harbor' ? (
+            <div className="p-5">
+              <CodingTaskHarborDetails artifact={artifact} />
+            </div>
+          ) : (
+            <UniverseFilesView files={files} />
           )}
-
-          {artifactType === 'coding_task_harbor' && (
-            <CodingTaskHarborDetails
-              artifact={artifact}
-              universeId={universeId}
-              selectedVersion={selectedVersion}
-            />
-          )}
-
-          {metadataDisplay && <MetadataTable metadata={metadataDisplay} />}
-        </>
-      )}
-
-    </div>
-  );
-}
-
-/** A Universe that names its view: the view, drawn over the Universe's files, and the Files view beside it. */
-function UniverseViewTabs({
-  viewRef,
-  universeId,
-  version,
-  files,
-}: {
-  viewRef: string;
-  universeId: string;
-  version?: number;
-  files: UniverseFile[];
-}) {
-  const view = useStoredView(viewRef);
-  const [tab, setTab] = useState<'view' | 'files'>('view');
-  const scope = useMemo(() => ({ files }), [files]);
-  return (
-    <div className="mb-6 flex flex-col gap-3">
-      <div className="flex gap-1 border-b border-[var(--border)]" role="tablist">
-        {(
-          [
-            ['view', 'View'],
-            ['files', `Files (${files.length})`],
-          ] as const
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            role="tab"
-            aria-selected={tab === key}
-            onClick={() => setTab(key)}
-            className={`px-3 py-1.5 text-sm -mb-px border-b-2 transition-colors ${
-              tab === key
-                ? 'border-[var(--foreground)] text-[var(--foreground)] font-medium'
-                : 'border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-            }`}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-      {tab === 'files' ? (
-        <UniverseFilesView files={files} />
-      ) : !view || view.state === 'loading' ? (
-        <p className="text-sm text-[var(--muted-foreground)]">Loading the view {viewRef}…</p>
-      ) : view.state === 'error' ? (
-        <p className="text-sm text-amber-700">
-          {view.error}. The Files tab still shows every file.
-        </p>
-      ) : (
-        <ViewHost
-          document={view.document}
-          identity={view.identity}
-          mode="object"
-          scope={scope}
-          context={{ kind: 'universe', id: universeId, version }}
-        />
+        </div>
       )}
     </div>
   );
 }
 
-function CodingTaskHarborDetails({
-  artifact,
-  universeId,
-  selectedVersion,
-}: {
-  artifact: Record<string, unknown>;
-  universeId: string;
-  selectedVersion?: number;
-}) {
+function CodingTaskHarborDetails({ artifact }: { artifact: Record<string, unknown> }) {
   const bundle = (artifact.bundle ?? {}) as Record<string, string | undefined>;
   const mirror = (artifact.mirror_metadata ?? {}) as Record<string, unknown>;
   const harbor = (artifact.harbor ?? {}) as Record<string, unknown>;
@@ -363,9 +230,7 @@ function CodingTaskHarborDetails({
             )}
             {baseCommit && (
               <div>
-                <span className="text-[var(--muted-foreground)]">
-                  base_commit:{' '}
-                </span>
+                <span className="text-[var(--muted-foreground)]">base_commit: </span>
                 <span className="text-[var(--foreground)]">{baseCommit}</span>
               </div>
             )}
@@ -384,9 +249,7 @@ function CodingTaskHarborDetails({
             )}
             {harvestId && (
               <div>
-                <span className="text-[var(--muted-foreground)]">
-                  harvest_id:{' '}
-                </span>
+                <span className="text-[var(--muted-foreground)]">harvest_id: </span>
                 <span className="text-[var(--foreground)]">{harvestId}</span>
               </div>
             )}
@@ -399,11 +262,7 @@ function CodingTaskHarborDetails({
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">
             Task
           </h3>
-          {taskName && (
-            <div className="text-sm font-mono text-[var(--foreground)]">
-              {taskName}
-            </div>
-          )}
+          {taskName && <div className="text-sm font-mono text-[var(--foreground)]">{taskName}</div>}
           {taskDescription && (
             <p className="text-sm text-[var(--muted-foreground)] mt-1 whitespace-pre-wrap">
               {taskDescription}
@@ -424,9 +283,7 @@ function CodingTaskHarborDetails({
                 className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg bg-[var(--secondary)]"
               >
                 <div className="flex flex-col min-w-0">
-                  <span className="text-sm text-[var(--foreground)]">
-                    {label}
-                  </span>
+                  <span className="text-sm text-[var(--foreground)]">{label}</span>
                   <a
                     href={safeHref(bundle[key])}
                     target="_blank"
@@ -453,9 +310,7 @@ function CodingTaskHarborDetails({
                 key={k}
                 className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-lg bg-[var(--secondary)]"
               >
-                <span className="font-mono text-sm text-[var(--foreground)] truncate">
-                  {k}
-                </span>
+                <span className="font-mono text-sm text-[var(--foreground)] truncate">{k}</span>
                 <a
                   href={safeHref(v)}
                   target="_blank"

@@ -117,7 +117,7 @@ export function AgentsHubPage({
 
   return (
     <div className="p-8">
-      <h1 className="text-2xl font-semibold mb-1">Agents Hub</h1>
+      <h1 className="text-2xl font-semibold mb-1">Agents</h1>
       <p className="text-sm text-[var(--muted-foreground)] mb-4">
         Browse & Deploy A2A Agents
       </p>

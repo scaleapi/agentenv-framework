@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowLeft } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Popover } from '@radix-ui/themes';
+import { ChevronDown, PanelRight } from 'lucide-react';
 import {
   createHttpReviewApi,
   isSignedOut,
   type DecisionRequest,
   type DecisionView,
+  type JsonSchema,
   type Me,
   type RecordedDecision,
   type ReviewApi,
   type ReviewPacket,
 } from '../lib/review-api';
-import { REVIEW_DEFAULT_VIEW, coerceValue, reviewDefaultView } from '../lib/review-default-view';
+import { REVIEW_DEFAULT_VIEW, coerceValue, reviewFields, verdictTitle, type ReviewField } from '../lib/review-default-view';
 import {
-  ago,
   askedWho,
   collectedUniverses,
   continueLine,
@@ -21,6 +22,7 @@ import {
   earlierAttempts,
   earlierRounds,
   earlierVersions,
+  editablePaths,
   editedPaths,
   heldByPacket,
   newDecisionId,
@@ -34,6 +36,7 @@ import {
   type CollectedUniverse,
   type FormStatus,
 } from '../lib/review-model';
+import { readObjectText } from '../lib/text-preview';
 import type { UniverseFile } from '../lib/universe-files';
 import type { DecisionDraft } from '../lib/view-decision';
 import { objectContentUrl } from './shared';
@@ -41,7 +44,7 @@ import { IdentityBadge, SignedOut } from './review-identity';
 import { UniverseFilesView } from './universe-files-view';
 import { fetchFileView } from './view-host/file-view';
 import { fetchStoredView, useStoredView, type StoredView } from './view-host/stored-view';
-import { ViewHost } from './view-host/view-host';
+import { DecisionSummary, ViewHost } from './view-host/view-host';
 
 const POLL_MS = 5000;
 const defaultApi = createHttpReviewApi();
@@ -69,8 +72,8 @@ export function ReviewPage({
   const [view, setView] = useState<StoredView | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [seenAtOpen, setSeenAtOpen] = useState<string | null | undefined>(undefined);
-  const [tab, setTab] = useState('decision');
-  const [visited, setVisited] = useState<Set<string>>(() => new Set(['decision']));
+  const [railOpen, setRailOpen] = useState(true);
+  const [plugin, setPlugin] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -109,25 +112,11 @@ export function ReviewPage({
   }, [packet?.files]);
 
   const universes = useMemo(() => collectedUniverses(packet?.files ?? []), [packet?.files]);
-  const html = useMemo(() => staticHtml(packet?.files ?? []), [packet?.files]);
-  const tabs = useMemo(
-    () => [
-      { key: 'decision', label: 'Decision' },
-      ...universes.map(u => ({ key: `object:${u.key}`, label: `Object view: ${u.view}` })),
-      ...(scope.files.length ? [{ key: 'files', label: `All files (${scope.files.length})` }] : []),
-      ...(html.length ? [{ key: 'html', label: 'Static HTML' }] : []),
-    ],
-    [universes, html, scope.files.length],
-  );
-
-  // By content: the page polls, and a fresh packet object must not rebuild the view under the person's hands.
-  const builtInKey = packet && !packet.view ? JSON.stringify([packet.label, packet.files, packet.verdicts, packet.form_schema]) : null;
-  const builtIn = useMemo(
-    () => (packet && !packet.view ? reviewDefaultView(packet) : null),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [builtInKey],
-  );
-  const viewRef = packet?.view ?? null;
+  const hasHtml = useMemo(() => staticHtml(packet?.files ?? []).some(f => !f.path.startsWith('view/')), [packet?.files]);
+  const form = useMemo(() => reviewFields(packet?.form_schema ?? null), [packet?.form_schema]);
+  const hasSchema = form.fields.length + form.skipped.length > 0;
+  const useCustom = packet?.view && packet.view !== REVIEW_DEFAULT_VIEW && (!hasHtml || !hasSchema || form.skipped.length > 0);
+  const viewRef = useCustom ? packet.view : null;
   const filesKey = JSON.stringify(scope.files.map(f => [f.path, f.objectUrl]));
   useEffect(() => {
     if (packet === undefined || packet === null || !viewRef) return;
@@ -145,16 +134,16 @@ export function ReviewPage({
 
   if (signedOut)
     return (
-      <div className="p-8 flex flex-col gap-4 max-w-6xl" data-page="review">
+      <div className="p-4 flex flex-col gap-4" data-page="review">
         <BackLink onBack={onBack} />
         <SignedOut what="review" />
       </div>
     );
   if (packet === undefined)
-    return <div className="p-8 text-sm text-[var(--muted-foreground)]">{loadError ? `Could not read the review: ${loadError}` : 'Loading…'}</div>;
+    return <div className="p-4 text-sm text-[var(--muted-foreground)]">{loadError ? `Could not read the review: ${loadError}` : 'Loading…'}</div>;
   if (packet === null)
     return (
-      <div className="p-8 flex flex-col gap-4">
+      <div className="p-4 flex flex-col gap-4">
         <BackLink onBack={onBack} />
         <p className="text-sm" data-review-status="not_found">
           There is no review {stepId} for run {instanceId}, or you may not see it.
@@ -175,13 +164,6 @@ export function ReviewPage({
           ? 'Recording…'
           : null;
 
-  const resolved: StoredView | null = builtIn
-    ? {
-        state: 'ready',
-        document: builtIn.document,
-        identity: { ref: REVIEW_DEFAULT_VIEW, id: REVIEW_DEFAULT_VIEW, source: 'built-in' },
-      }
-    : view;
   const schema = packet.form_schema?.properties ?? {};
 
   const send = async (request: DecisionRequest) => {
@@ -194,15 +176,8 @@ export function ReviewPage({
     void refresh();
   };
 
-  const submit = (draft: DecisionDraft) => {
-    if (resolved?.state !== 'ready') return;
-    const identity = resolved.identity;
-    const decisionView: DecisionView = {
-      ref: identity.ref,
-      ...(identity.id ? { id: identity.id } : {}),
-      ...(identity.version != null ? { version: identity.version } : {}),
-      source: identity.source,
-    };
+  const submit = (draft: DecisionDraft, decisionView: DecisionView) => {
+    if (submitHeld) return;
     void send({
       decision_id: decisionId,
       verdict: draft.verdict,
@@ -215,45 +190,9 @@ export function ReviewPage({
     });
   };
 
-  const deadline = due(packet.deadline, now);
   const round = roundOf(packet);
-  const rounds = earlierRounds(packet);
-  const attempts = earlierAttempts(packet);
-  return (
-    <div className="p-8 flex flex-col gap-5 max-w-6xl" data-page="review">
-      <div className="flex items-center justify-between gap-4 flex-wrap">
-        <BackLink onBack={onBack} />
-        <IdentityBadge me={me} />
-      </div>
-      <header className="flex flex-col gap-2" data-review-header="">
-        <h1 className="text-2xl font-semibold">{packet.label ?? packet.step_id}</h1>
-        <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-[var(--muted-foreground)]">
-          <span>
-            run <span className="font-mono">{packet.run_id ?? packet.instance_id}</span> · step{' '}
-            <span className="font-mono">{packet.step_id}</span>
-            {packet.task_id ? (
-              <>
-                {' '}
-                · task <span className="font-mono">{packet.task_id}</span>
-                {packet.task_version != null ? ` v${packet.task_version}` : ''}
-              </>
-            ) : null}
-          </span>
-          <span>asked: {askedWho(packet)}</span>
-          <span>waiting {ago(packet.awaiting_at, now)}</span>
-          <span className={deadline.overdue ? 'text-red-600 font-medium' : ''}>deadline {deadline.text}</span>
-          <span data-run-state="">
-            run {packet.run?.status?.toLowerCase() ?? 'not recorded'} · {sandboxesHeld(packet)}
-          </span>
-          <span data-round={round}>round {round}</span>
-        </div>
-        {packet.instructions && (
-          <p className="text-sm whitespace-pre-wrap rounded-lg bg-[var(--secondary)] p-3" data-instructions="">
-            {packet.instructions}
-          </p>
-        )}
-      </header>
-
+  const notices = (
+    <>
       {recorded && (
         <RecordedPanel
           decision={recorded}
@@ -265,14 +204,14 @@ export function ReviewPage({
         />
       )}
       {!recorded && held && held.kind === 'held' && (
-        <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm flex flex-col gap-1" data-review-status="held">
+        <div role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs flex flex-col gap-1" data-review-status="held">
           <p className="font-medium text-amber-900">{held.title}</p>
           <p className="text-amber-900/80">{held.detail}</p>
           {theirs && <DecisionLine decision={theirs} me={me} />}
         </div>
       )}
       {status.kind === 'invalid' && (
-        <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-sm" data-review-status="invalid">
+        <div role="alert" className="rounded-md border border-rose-300 bg-rose-50 p-2.5 text-xs" data-review-status="invalid">
           <p className="font-medium text-rose-900">The decision was not recorded: it does not fit the review.</p>
           <ul className="list-disc pl-5 text-rose-900/80">
             {status.problems.map(p => (
@@ -282,166 +221,347 @@ export function ReviewPage({
         </div>
       )}
       {status.kind === 'failed' && (
-        <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-sm" data-review-status="failed">
+        <div role="alert" className="rounded-md border border-rose-300 bg-rose-50 p-2.5 text-xs" data-review-status="failed">
           The decision was not recorded ({status.detail}). Sending it again is safe: it is recorded once.
         </div>
       )}
-      {builtIn && builtIn.skipped.length > 0 && (
-        <p className="text-xs text-amber-700">
-          The review asks for {builtIn.skipped.join(', ')}, which the built-in view has no field for.
-        </p>
-      )}
+    </>
+  );
 
-      <div className="flex flex-col gap-3" data-review-tabs="">
-        <div className="flex gap-1 border-b border-[var(--border)] flex-wrap" role="tablist" aria-label="What the review shows">
-          {tabs.map(t => (
-            <button
-              key={t.key}
-              type="button"
-              role="tab"
-              aria-selected={tab === t.key}
-              data-review-tab={t.key}
-              onClick={() => {
-                setTab(t.key);
-                setVisited(prev => new Set(prev).add(t.key));
-              }}
-              className={`px-3 py-1.5 text-sm -mb-px border-b-2 transition-colors ${
-                tab === t.key
-                  ? 'border-[var(--foreground)] text-[var(--foreground)] font-medium'
-                  : 'border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-        {/* A panel is drawn the first time it is opened and kept after, hidden, so the reviewer's form keeps what they
-            entered while they look at the rest. */}
-        {tabs
-          .filter(t => visited.has(t.key))
-          .map(t => (
-            <div key={t.key} role="tabpanel" data-review-tab-panel={t.key} style={tab === t.key ? undefined : { display: 'none' }}>
-              {t.key === 'decision' ? (
-                !resolved || resolved.state === 'loading' ? (
-                  <p className="text-sm text-[var(--muted-foreground)]">Loading the view {viewRef}…</p>
-                ) : resolved.state === 'error' ? (
-                  <div className="rounded-lg border border-rose-300 bg-rose-50 p-3 text-sm" data-review-status="view-error">
-                    {resolved.error}
-                  </div>
-                ) : (
-                  <ViewHost
-                    key={`${resolved.identity.ref}@${resolved.identity.version ?? ''}`}
-                    document={resolved.document}
-                    identity={resolved.identity}
-                    mode="review"
-                    scope={scope}
-                    verdicts={packet.verdicts}
-                    initialValues={builtIn?.initialValues}
-                    context={{ kind: 'review', instance_id: packet.instance_id, step_id: packet.step_id, label: packet.label, round }}
-                    submitHeld={submitHeld}
-                    onSubmit={submit}
-                  />
-                )
-              ) : t.key === 'files' ? (
-                <UniverseFilesView files={scope.files} previous={scope.previous} edited={scope.edited} title="Files of this round" />
-              ) : t.key === 'html' ? (
-                <StaticHtmlPanel files={html} />
+  const showPlugin = universes.length > 0 && plugin;
+  const workspace = (custom: ReactNode, summary: ReactNode, ready: boolean) => {
+    const customRail = !!summary && (hasHtml || (!hasSchema && scope.files.length > 0));
+    const customStage = !!custom && !customRail && !hasHtml;
+    return (
+      <div className="flex flex-col h-full min-h-0" data-page="review">
+        <header className="h-11 min-h-[44px] shrink-0 border-b border-[var(--border-subtle)] px-4 flex items-center justify-between gap-3" data-review-header="">
+          <div className="flex items-center min-w-0 gap-2 text-sm">
+            <BackLink onBack={onBack} />
+            <span className="text-[var(--muted-foreground)]">/</span>
+            <h1 className="text-sm font-medium truncate">{packet.label ?? packet.step_id}</h1>
+            <span className={badge} data-round={round}>Round {round}</span>
+            {packet.state === 'awaiting' && !packet.sandboxes?.length && (
+              <span className={badge} data-run-state="">Paused · 0 sandboxes</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 text-xs shrink-0">
+            {universes.length > 0 && (
+              <div className="flex p-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--background-tertiary)]">
+                <button type="button" className={segment} aria-pressed={!showPlugin} onClick={() => setPlugin(false)}>Artifact</button>
+                <button type="button" className={segment} aria-pressed={showPlugin} onClick={() => setPlugin(true)}>Plugin view</button>
+              </div>
+            )}
+            <ReviewDetails packet={packet} me={me} now={now} />
+            <button type="button" title="Toggle review decision" aria-expanded={railOpen} onClick={() => setRailOpen(open => !open)}
+              className="p-1.5 rounded hover:bg-[var(--accent)]"><PanelRight size={16} /></button>
+          </div>
+        </header>
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+            <div className={showPlugin ? 'hidden' : 'flex-1 min-w-0 min-h-0 flex flex-col'}>
+              {customStage ? (
+                <div className="flex-1 overflow-auto">{custom}</div>
+              ) : scope.files.length ? (
+                <UniverseFilesView files={scope.files} previous={scope.previous.length || round > 1 ? scope.previous : undefined}
+                  edited={scope.edited} initialTreeOpen={!hasHtml} />
               ) : (
-                <ObjectViewPanel universe={universes.find(u => `object:${u.key}` === t.key)!} />
+                <pre className="overflow-auto p-4 whitespace-pre-wrap text-sm">
+                  {packet.upstream?.response != null ? String(packet.upstream.response)
+                    : Object.keys(packet.upstream ?? {}).length ? JSON.stringify(packet.upstream, null, 2) : 'No files attached.'}
+                </pre>
               )}
             </div>
-          ))}
-      </div>
-
-      {rounds.length > 0 && (
-        <section data-earlier-rounds="">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">Earlier rounds</h2>
-          <div className="flex flex-col gap-2">
-            {rounds.map(r => (
-              <div key={r.instanceId} className="rounded-lg border border-[var(--border)] p-2.5 flex flex-col gap-1" data-earlier-round={r.round}>
-                <span className="text-xs text-[var(--muted-foreground)]">
-                  round {r.round} · run <span className="font-mono">{r.runId ?? r.instanceId}</span> · {r.files} file{r.files === 1 ? '' : 's'}
-                  {r.decision ? '' : ` · ${r.state}, not decided`}
-                </span>
-                {r.decision && <DecisionLine decision={r.decision} me={me} />}
+            {showPlugin && (
+              <div className="flex-1 min-h-0 overflow-auto">
+                {universes.map(u => <ObjectViewPanel key={u.key} universe={u} />)}
               </div>
-            ))}
+            )}
           </div>
-        </section>
-      )}
-      {attempts.length > 0 && (
-        <section data-earlier-decisions="">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">Earlier attempts of this round</h2>
-          <div className="flex flex-col gap-2">
-            {attempts.map((d, i) => (
-              <DecisionLine key={`${d.decision_id ?? ''}-${d.decided_at ?? i}`} decision={d} me={me} />
-            ))}
-          </div>
-        </section>
-      )}
-    </div>
+          <aside aria-label="Review Decision" className={`w-[356px] max-w-full shrink-0 border-l border-[var(--border-subtle)] bg-[var(--background)] flex-col min-h-0 ${railOpen ? 'flex' : 'hidden'}`}>
+            <div className="px-4 py-3 border-b border-[var(--border-subtle)] shrink-0">
+              <h2 className="text-sm font-semibold">Review Decision</h2>
+              {packet.instructions && <p className="mt-1 text-xs leading-5 whitespace-pre-wrap max-h-[18vh] overflow-y-auto text-[var(--muted-foreground)]" data-instructions="">{packet.instructions}</p>}
+            </div>
+            <ReviewRail key={packet.attempt_epoch} packet={packet} files={scope.files} form={form}
+              held={submitHeld} status={status.kind} notices={notices} summary={summary} ready={ready}
+              custom={customRail || (!ready && hasHtml) ? custom : null}
+              submit={draft => submit(draft, { ref: REVIEW_DEFAULT_VIEW, id: REVIEW_DEFAULT_VIEW, source: 'built-in' })} />
+          </aside>
+        </div>
+      </div>
+    );
+  };
+
+  if (!viewRef) return workspace(null, null, true);
+  if (view?.state !== 'ready') {
+    const message = view?.state === 'error'
+      ? <p className="p-3 text-xs text-rose-700" data-review-status="view-error">{view.error}</p>
+      : <p className="p-3 text-xs text-[var(--muted-foreground)]">Loading view…</p>;
+    return workspace(message, null, false);
+  }
+  return (
+    <ViewHost compact key={`${view.identity.ref}@${view.identity.version ?? ''}:${packet.attempt_epoch}`}
+      document={view.document} identity={view.identity} mode="review" scope={scope} verdicts={packet.verdicts}
+      context={{ kind: 'review', instance_id: packet.instance_id, step_id: packet.step_id, label: packet.label, round }}
+      submitHeld={submitHeld} onSubmit={draft => submit(draft, view.identity)} renderReview={workspace} />
   );
 }
 
-/** A collected Universe among the review's files that names its view, drawn with that view in object mode over the
- *  Universe's own files: what the data looks like to the plugin that wrote it, beside the reviewer's form. */
-function ObjectViewPanel({ universe }: { universe: CollectedUniverse }) {
-  const view = useStoredView(universe.view);
-  const scope = useMemo(() => ({ files: universe.files }), [universe.files]);
-  return (
-    <div className="flex flex-col gap-2" data-object-view={universe.key}>
-      <p className="text-xs text-[var(--muted-foreground)]">
-        The Universe <span className="font-mono">{universe.id}</span> v{universe.version}, collected by{' '}
-        <span className="font-mono">{universe.steps.join(', ')}</span>, names the view <span className="font-mono">{universe.view}</span>.
-        It decides nothing here.
-      </p>
-      {!view || view.state === 'loading' ? (
-        <p className="text-sm text-[var(--muted-foreground)]">Loading the view {universe.view}…</p>
-      ) : view.state === 'error' ? (
-        <p className="text-sm text-amber-700">{view.error}. The other tabs still show every file.</p>
-      ) : (
-        <ViewHost
-          document={view.document}
-          identity={view.identity}
-          mode="object"
-          scope={scope}
-          context={{ kind: 'universe', id: universe.id, version: universe.version }}
-        />
-      )}
-    </div>
-  );
-}
-
-/** Each HTML file among the review's files as it is, in a frame with an empty sandbox, served by the object route
- *  under its own policy: it can run nothing and load nothing. */
-function StaticHtmlPanel({ files }: { files: ReviewPacket['files'] }) {
-  return (
-    <div className="flex flex-col gap-4">
-      {files.map(f => (
-        <section key={`${f.step_id}/${f.path}`} className="flex flex-col gap-1" data-static-html={f.path}>
-          <h3 className="text-xs font-mono text-[var(--muted-foreground)]">{f.path}</h3>
-          <iframe
-            src={objectContentUrl(f.object_url!)}
-            title={f.path}
-            sandbox=""
-            className="w-full h-[480px] rounded border border-[var(--border)] bg-white"
-          />
-        </section>
-      ))}
-    </div>
-  );
-}
+const badge = 'shrink-0 rounded-full border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] text-[var(--muted-foreground)]';
+const segment = 'rounded px-2 py-0.5 text-[var(--muted-foreground)] aria-pressed:bg-[var(--background)] aria-pressed:text-[var(--foreground)] aria-pressed:shadow-sm';
 
 function BackLink({ onBack }: { onBack: () => void }) {
+  return <button type="button" onClick={onBack} className="text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Reviews</button>;
+}
+
+function ReviewDetails({ packet, me, now }: { packet: ReviewPacket; me: Me | null; now: number }) {
+  const deadline = due(packet.deadline, now);
+  const rounds = earlierRounds(packet);
+  const attempts = earlierAttempts(packet);
   return (
-    <button
-      type="button"
-      onClick={onBack}
-      className="flex items-center gap-1.5 text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors w-fit"
-    >
-      <ArrowLeft size={14} />
-      Reviews
-    </button>
+    <Popover.Root>
+      <Popover.Trigger>
+        <button type="button" className="flex items-center gap-1 px-2 py-1 rounded hover:bg-[var(--accent)]">Details <ChevronDown size={13} /></button>
+      </Popover.Trigger>
+      <Popover.Content align="end" size="2" style={{ width: 420, maxHeight: '75vh', overflowY: 'auto' }}>
+        <div className="flex flex-col gap-3 text-xs break-words">
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2">
+            <dt>Run</dt><dd className="font-mono">{packet.run_id ?? packet.instance_id}</dd>
+            <dt>Step</dt><dd className="font-mono">{packet.step_id}</dd>
+            <dt>Task</dt><dd className="font-mono">{packet.task_id ?? 'None'}{packet.task_version != null && ` v${packet.task_version}`}</dd>
+            <dt>Asked of</dt><dd>{askedWho(packet)}</dd>
+            <dt>Waiting since</dt><dd>{when(packet.awaiting_at)}</dd>
+            <dt>Deadline</dt><dd className={deadline.overdue ? 'text-rose-700' : ''}>{packet.deadline ? `${when(packet.deadline)} · ${deadline.text}` : 'None'}</dd>
+            <dt>Run status</dt><dd>{packet.run?.status ?? 'Unknown'} · {sandboxesHeld(packet)}</dd>
+            <dt>Signed in as</dt><dd><IdentityBadge me={me} /></dd>
+          </dl>
+          {rounds.length > 0 && (
+            <section data-earlier-rounds="">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">Earlier rounds</h2>
+              <div className="flex flex-col gap-2">
+                {rounds.map(r => (
+                  <div key={r.instanceId} className="rounded-lg border border-[var(--border)] p-2.5 flex flex-col gap-1" data-earlier-round={r.round}>
+                    <span className="text-xs text-[var(--muted-foreground)]">
+                      round {r.round} · run <span className="font-mono">{r.runId ?? r.instanceId}</span> · {r.files} file{r.files === 1 ? '' : 's'}
+                      {r.decision ? '' : ` · ${r.state}, not decided`}
+                    </span>
+                    {r.decision && <DecisionLine decision={r.decision} me={me} />}
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+          {attempts.length > 0 && (
+            <section data-earlier-decisions="">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">Earlier attempts of this round</h2>
+              <div className="flex flex-col gap-2">
+                {attempts.map((d, i) => (
+                  <DecisionLine key={`${d.decision_id ?? ''}-${d.decided_at ?? i}`} decision={d} me={me} />
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </Popover.Content>
+    </Popover.Root>
+  );
+}
+
+function ObjectViewPanel({ universe }: { universe: CollectedUniverse }) {
+  const view = useStoredView(universe.view);
+  return (
+    <div data-object-view={universe.key}>
+      {!view || view.state === 'loading' ? (
+        <p className="p-3 text-xs text-[var(--muted-foreground)]">Loading view…</p>
+      ) : view.state === 'error' ? (
+        <p className="p-3 text-xs text-amber-700">{view.error}</p>
+      ) : (
+        <ViewHost compact document={view.document} identity={view.identity} mode="object" scope={{ files: universe.files }}
+          context={{ kind: 'universe', id: universe.id, version: universe.version }} />
+      )}
+    </div>
+  );
+}
+
+const inputStyle = 'w-full px-2.5 py-2 rounded-md border border-[var(--border)] bg-[var(--background)] text-xs leading-5 focus:outline-none focus:ring-1 focus:ring-[var(--foreground)]';
+
+function ReviewRail({ packet, files, form, held, status, notices, summary, ready, custom, submit }: {
+  packet: ReviewPacket;
+  files: UniverseFile[];
+  form: ReturnType<typeof reviewFields>;
+  held: string | null;
+  status: FormStatus['kind'];
+  notices: ReactNode;
+  summary: ReactNode;
+  ready: boolean;
+  custom: ReactNode;
+  submit: (draft: DecisionDraft) => void;
+}) {
+  const [values, setValues] = useState(form.initialValues);
+  const [edits, setEdits] = useState<Record<string, string>>({});
+  const [comment, setComment] = useState('');
+  const body = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (status === 'recorded' || status === 'invalid' || status === 'failed' || (held && status !== 'submitting'))
+      body.current?.scrollTo(0, 0);
+  }, [held, status]);
+  const builtIn = ready && !summary;
+  const draft = { values, comment, edits };
+  return (
+    <>
+      <div ref={body} className="flex-1 min-h-0 overflow-y-auto px-4 py-3 flex flex-col gap-4">
+        {notices}
+        {custom}
+        {builtIn && (
+          <fieldset disabled={!!held} className="flex flex-col gap-4 min-w-0" data-view-host="" data-view-state="drawn">
+            <span className="sr-only" data-view-identity="">{REVIEW_DEFAULT_VIEW}</span>
+            {form.skipped.length > 0 && (
+              <p className="text-xs text-amber-700">Unsupported fields: {form.skipped.join(', ')}</p>
+            )}
+            {form.fields.map(field => {
+              const schema = packet.form_schema!.properties![field.name]!;
+              return (
+                <Question key={field.name} field={field} schema={schema} value={values[field.name]}
+                  required={!!packet.form_schema?.required?.includes(field.name)}
+                  onChange={v => setValues(prev => ({ ...prev, [field.name]: coerceValue(schema, v) }))} />
+              );
+            })}
+            {editablePaths(packet).map(path => {
+              const url = files.find(f => f.path === path)?.objectUrl;
+              return <InlineEditor key={`${path}:${url}`} path={path} objectUrl={url} edit={edits[path]}
+                onEdit={text => setEdits(prev => {
+                  const next = { ...prev };
+                  if (text === undefined) delete next[path];
+                  else next[path] = text;
+                  return next;
+                })} />;
+            })}
+            <label className="flex flex-col gap-1.5 text-xs font-medium">
+              Comment
+              <textarea rows={3} value={comment} onChange={e => setComment(e.target.value)} className={`${inputStyle} font-normal`}
+                placeholder="Add a note for the run record (optional)" />
+            </label>
+          </fieldset>
+        )}
+      </div>
+      {ready && (
+        <footer className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--background-tertiary)] px-4 py-3 flex flex-col gap-2.5">
+          {summary ?? <DecisionSummary draft={draft} verdicts={packet.verdicts} showVerdicts />}
+          {builtIn && (
+            <div className="flex flex-wrap gap-2">
+              {packet.verdicts.map(verdict => (
+                <button key={verdict} type="button" disabled={!!held} data-submit={verdict} title={held ?? 'Records ' + verdict}
+                  onClick={event => {
+                    if (!event.nativeEvent.isTrusted) return;
+                    submit({ ...draft, verdict });
+                  }}
+                  className={`flex-1 rounded-md border px-3 py-2 font-medium text-xs disabled:cursor-not-allowed disabled:opacity-50 ${
+                    verdict === 'approve' ? 'border-emerald-800 bg-emerald-800 text-white hover:bg-emerald-900'
+                      : verdict === 'reject' ? 'border-rose-200 bg-[var(--background)] text-rose-700 hover:bg-rose-50'
+                      : 'border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)]'
+                  }`}>
+                  {verdictTitle(verdict)}
+                </button>
+              ))}
+            </div>
+          )}
+        </footer>
+      )}
+    </>
+  );
+}
+
+function Question({ field, schema, value, required, onChange }: {
+  field: ReviewField;
+  schema: JsonSchema;
+  value: unknown;
+  required: boolean;
+  onChange: (value: unknown) => void;
+}) {
+  const { name, label } = field;
+  const text = value == null ? '' : String(value);
+  const title = <span className="font-medium">{label}{required && ' *'}</span>;
+  const description = schema.description && <span className="text-[var(--muted-foreground)] leading-4">{schema.description}</span>;
+  if (field.type === 'choice') {
+    const selected = Array.isArray(value) ? value.map(String) : [];
+    return (
+      <fieldset className="text-xs min-w-0">
+        <legend className="mb-1">{title}</legend>
+        {description}
+        <div className="mt-1 flex flex-wrap gap-1.5">
+          {field.options.map(option => (
+            <label key={option} className="cursor-pointer">
+              <input className="peer sr-only" type={field.multiple ? 'checkbox' : 'radio'} name={name} value={option}
+                checked={field.multiple ? selected.includes(option) : value !== undefined && text === option}
+                onChange={event => {
+                  if (!field.multiple) return onChange(option);
+                  const choices = new Set(selected);
+                  if (event.target.checked) choices.add(option);
+                  else choices.delete(option);
+                  onChange(field.options.filter(o => choices.has(o)));
+                }} />
+              <span className="inline-flex justify-center min-w-8 rounded-md border border-[var(--border)] px-3 py-1.5 hover:bg-[var(--accent)] peer-focus-visible:ring-2 peer-checked:bg-[var(--foreground)] peer-checked:text-[var(--background)]">
+                {option}
+              </span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    );
+  }
+  if (field.kind === 'boolean') return (
+    <label className="flex items-center justify-between gap-2 text-xs cursor-pointer">
+      <span className="flex flex-col gap-1">{title}{description}</span>
+      <input type="checkbox" name={name} className="peer sr-only" checked={value === true} onChange={e => onChange(e.target.checked)} />
+      <span className="shrink-0 w-8 rounded-full p-0.5 bg-neutral-300 peer-checked:bg-emerald-800 peer-focus-visible:ring-2">
+        <span className={`block h-4 w-4 rounded-full bg-white transition-transform ${value === true ? 'translate-x-3' : ''}`} />
+      </span>
+    </label>
+  );
+  const numeric = field.kind === 'number';
+  return (
+    <label className="flex flex-col gap-1.5 text-xs">
+      {title}{description}
+      {field.kind === 'multiline'
+        ? <textarea className={inputStyle} rows={3} name={name} value={text} maxLength={schema.maxLength} onChange={e => onChange(e.target.value)} />
+        : <input className={inputStyle} name={name} type={numeric ? 'number' : 'text'} min={schema.minimum} max={schema.maximum}
+            maxLength={schema.maxLength} value={text} onChange={e => onChange(numeric ? (e.target.value === '' ? null : e.target.valueAsNumber) : e.target.value)} />}
+    </label>
+  );
+}
+
+function InlineEditor({ path, objectUrl, edit, onEdit }: {
+  path: string;
+  objectUrl?: string | null;
+  edit?: string;
+  onEdit: (text: string | undefined) => void;
+}) {
+  const [opened, setOpened] = useState(false);
+  const [original, setOriginal] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!opened || !objectUrl) return;
+    let cancelled = false;
+    readObjectText(objectContentUrl(objectUrl), 1024 * 1024)
+      .then(read => {
+        if (cancelled) return;
+        if (read.cutChars) setError('This file is too large to edit here.');
+        else setOriginal(read.text);
+      })
+      .catch(e => { if (!cancelled) setError(String(e)); });
+    return () => { cancelled = true; };
+  }, [opened, objectUrl]);
+  return (
+    <details className="text-xs" onToggle={event => { if (event.currentTarget.open) setOpened(true); }}>
+      <summary className="cursor-pointer font-medium break-words">
+        Edit {path} (optional) {edit !== undefined && <span className={badge}>(edited)</span>}
+      </summary>
+      {!objectUrl || error ? <p className="mt-2 text-amber-700">{error ?? 'File unavailable.'}</p> : (
+        <textarea aria-label={`Edit ${path}`} rows={8} className={`${inputStyle} mt-2 font-mono`} readOnly={original === null}
+          value={edit ?? original ?? ''} placeholder={original === null ? 'Loading…' : undefined}
+          onChange={e => onEdit(e.target.value === original ? undefined : e.target.value)} />
+      )}
+    </details>
   );
 }
 
@@ -462,7 +582,7 @@ function RecordedPanel({
 }) {
   const line = continueLine(continued);
   return (
-    <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm flex flex-col gap-1.5" data-review-status="recorded">
+    <div className="rounded-md border border-emerald-300 bg-emerald-50 p-2.5 text-xs flex flex-col gap-1.5" data-review-status="recorded">
       <p className="font-medium text-emerald-900">
         Recorded: {decision.verdict ?? decision.state}
         {repeated ? ' (this decision was already recorded; nothing new was written)' : ''}
@@ -479,7 +599,7 @@ function RecordedPanel({
             <button
               type="button"
               disabled={retrying}
-              onClick={onRetry}
+              onClick={event => { if (event.nativeEvent.isTrusted) onRetry(); }}
               className="px-2 py-1 rounded border border-amber-400 bg-white text-amber-900 hover:bg-amber-100 disabled:opacity-50"
               data-continue-retry=""
             >

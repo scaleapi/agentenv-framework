@@ -3,7 +3,7 @@
  *
  * Runner: npm run test:smoke
  */
-import { classifyArtifact, previewKindFor, tableFormat } from './file-kinds';
+import { preferredFile, classifyArtifact, previewKindFor, tableFormat } from './file-kinds';
 
 let failures = 0;
 function assert(cond: unknown, msg: string): void {
@@ -19,7 +19,15 @@ const cases: Array<[string, string | null, string]> = [
   ['notes.txt', null, 'text'],
   ['src/main.py', 'application/octet-stream', 'text'],
   ['Dockerfile', null, 'text'],
-  ['page.html', 'text/html', 'text'],
+  ['page.html', null, 'html'],
+  ['page.HTM', null, 'html'],
+  ['page', 'text/html; charset=utf-8', 'html'],
+  ['prompt.md', null, 'markdown'],
+  ['README.markdown', null, 'markdown'],
+  ['prompt', 'text/markdown', 'markdown'],
+  ['changes.patch', null, 'diff'],
+  ['changes.diff', null, 'diff'],
+  ['changes', 'text/x-diff', 'diff'],
   ['config.json', 'application/json', 'json'],
   ['rows.csv', 'text/csv', 'table'],
   ['rows.tsv', null, 'table'],
@@ -55,6 +63,12 @@ for (const [name, type, want] of cases) {
     `${name} (${type ?? 'no type'}) → ${want}${got === want ? '' : `, got ${got}`}`,
   );
 }
+
+const roots = ['README.md', 'prompt.md', 'result.html', 'reviewer_overview.html', 'overview.html', 'index.html'];
+roots.forEach((expected, i) => {
+  assert(preferredFile(['nested/index.html', ...roots.slice(0, i + 1)]) === expected, `prefers ${expected}`);
+});
+assert(preferredFile(['manifest.json', 'nested/index.html']) === null, 'other files defer to the tree selection');
 
 // A table's format comes from its extension, else from its content type.
 const formats: Array<[string, string | null, string | null]> = [

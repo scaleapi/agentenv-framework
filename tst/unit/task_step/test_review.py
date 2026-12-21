@@ -173,9 +173,21 @@ def test_put_awaiting_stamps_future_datetime_expiry_for_ttl():
     assert isinstance(expires_at, datetime)
     assert expires_at > datetime.now(timezone.utc)
 
+
+def test_empty_editable_preserves_the_original_review():
+    assert "editable" not in _step().to_dict()
+    assert _step(editable=[]).to_dict() == _step().to_dict()
+
+
+@pytest.mark.parametrize("path", ["", "  ", 5, "/file", "nested/../file"])
+def test_editable_requires_relative_file_names(path):
+    assert any("editable" in problem for problem in _step(editable=[path]).config_problems())
+
+
 @pytest.mark.asyncio
 async def test_suspension_registers_the_review_packet_and_applies_the_saved_decision(local_stores):
     fields = dict(instructions="Check the output", form_schema={"type": "object"}, view="form",
+                  editable=["prompt.md", "notes/report.md"],
                   assigned_reviewers=["r1"], assigned_groups=["editors"], verdicts=["approve", "revise"])
     step = ReviewTaskStep.from_dict(_step(label="Check", **fields).to_dict())
     ctx = _ctx([SimpleNamespace(step_id="prior", structured_output=None, response="x" * 5000)])

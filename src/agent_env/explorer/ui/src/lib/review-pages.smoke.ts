@@ -8,7 +8,7 @@
  */
 import type { Ask, DecisionRequest, ReviewFile, ReviewPacket } from './review-api';
 import { FakeReviewApi } from './review-api.fake';
-import { REVIEW_DEFAULT_VIEW, coerceValue, reviewDefaultView } from './review-default-view';
+import { REVIEW_DEFAULT_VIEW, coerceValue, fieldFor, reviewDefaultView } from './review-default-view';
 import {
   ago,
   askedWho,
@@ -19,6 +19,7 @@ import {
   earlierAttempts,
   earlierRounds,
   earlierVersions,
+  editablePaths,
   due,
   groupsOf,
   heldByPacket,
@@ -186,6 +187,9 @@ async function main() {
   const refused = statusAfter(await api.submitDecision('run-9', 'sign-off', { ...request, decision_id: newDecisionId() }), ME);
   assert(refused.kind === 'held' && refused.title === 'You are not asked to decide this review', 'and its refusal (403) says the same');
   api.cancel('run-9', 'sign-off');
+  assert((await api.listReviews({ state: 'done' })).items.map(r => r.instance_id).sort().join() === 'run-3,run-7,run-9',
+    'done lists decided and canceled reviews only');
+  assert((await api.listReviews({ state: 'all' })).items.length === 4, 'all includes waiting and finished reviews');
   const canceled = (await api.getReview('run-9', 'sign-off'))!;
   assert(canceled.state === 'canceled', 'the fake uses the server spelling of canceled');
   for (const state of ['canceled', 'cancelled'] as const) {
@@ -227,6 +231,15 @@ async function main() {
   assert(['approve', 'revise', 'reject'].every(v => json.includes(`"submit":"${v}"`)), "it has the step's verdicts");
   assert(initialValues.follow_up === false && skipped.join() === 'not a name!', 'defaults are kept and a field it cannot draw is named');
   assert(coerceValue(mine.form_schema!.properties!.score, '4') === 4, 'a numeric choice records a number');
+  const prompt = file('prompt.md', 'mem://prompt');
+  assert(editablePaths({ files: [prompt], editable: [] }).join() === 'prompt.md', 'a prompt is offered when no paths are specified');
+  assert(editablePaths({ files: [prompt, ...mine.files], editable: ['report.md'] }).join() === 'report.md',
+    'specified edits take precedence over the prompt');
+  assert(editablePaths(mine).length === 0, 'other files are not offered for editing by default');
+  const difficulty = { type: 'integer', minimum: 1, maximum: 5 };
+  const rating = fieldFor('difficulty', difficulty);
+  assert(rating?.type === 'choice' && rating.options.join() === '1,2,3,4,5', 'a bounded integer offers every score');
+  assert(coerceValue(difficulty, '4') === 4, 'numbered choices store integers');
   assert(viewPath(team) === 'review/view.json' && viewPath(mine) === null, 'a view named by its path among the files');
   assert(roundOf(mine) === 1 && roundOf({ earlier_rounds: [{} as never, {} as never] }) === 3, 'the round is one past the earlier rounds');
 

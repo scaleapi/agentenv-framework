@@ -355,9 +355,8 @@ async function hostileTrees(labels: string[]): Promise<void> {
 
 // ------------------------------------------------------------------ 9a: what a review page shows beside its form
 
-/** The view state of the view host in one of the review page's tab panels. */
-async function panelViewState(page: Page, panel: string, want: string[], timeout = 15_000): Promise<string | null> {
-  const selector = `[data-review-tab-panel="${panel}"] [data-view-host]`;
+/** The view state of the view host inside a selector. */
+async function panelViewState(page: Page, selector: string, want: string[], timeout = 15_000): Promise<string | null> {
   await page.waitForFunction(
     ({ s, w }) => w.includes(document.querySelector(s)?.getAttribute('data-view-state') ?? ''),
     { s: selector, w: want },
@@ -376,68 +375,71 @@ async function reviewTabs() {
   await viewState(page, ['drawn']);
   await page.getByLabel('Comment').fill('Still reading.');
   await page.getByLabel('medium').check();
-  const tabs = await page.locator('[data-review-tab]').evaluateAll(els => els.map(el => el.getAttribute('data-review-tab') ?? ''));
-  const objectTab = tabs.find(t => t.startsWith('object:')) ?? '';
 
-  await page.locator(`[data-review-tab="${objectTab}"]`).click().catch(() => {});
-  const state = await panelViewState(page, objectTab, ['drawn', 'refused', 'stopped']);
-  const panel = page.locator(`[data-review-tab-panel="${objectTab}"]`);
-  const identity = await panel.locator('[data-view-identity]').innerText().catch(() => '');
-  const rows = await panel.locator('[data-primitive="table"] tbody tr').count();
-  const decides = await panel.locator('[data-decision-summary], [data-submit]').count();
+  await page.getByRole('button', { name: 'Plugin view' }).click().catch(() => {});
+  const objectPanel = page.locator('[data-object-view]').first();
+  const objectKey = (await objectPanel.getAttribute('data-object-view').catch(() => '')) ?? '';
+  const state = await panelViewState(page, '[data-object-view] [data-view-host]', ['drawn', 'refused', 'stopped']);
+  const identity = await objectPanel.locator('[data-view-identity]').textContent().catch(() => '') ?? '';
+  const rows = await objectPanel.locator('[data-primitive="table"] tbody tr').count();
+  const decides = await objectPanel.locator('[data-decision-summary], [data-submit]').count();
   record(group, 'a review page draws the object view its collected Universe names, in object mode, over that Universe\'s files',
-    objectTab.startsWith('object:run-report-7-collect-crm@') && state === 'drawn' && identity.includes('accounts') && identity.includes('stored view') &&
-    rows === 5 && decides === 0, `${objectTab}: ${state}, ${rows} rows, ${decides} decision controls; ${identity}`);
+    objectKey.startsWith('run-report-7-collect-crm@') && state === 'drawn' && identity.includes('accounts') && identity.includes('stored view') &&
+    rows === 5 && decides === 0, `${objectKey}: ${state}, ${rows} rows, ${decides} decision controls; ${identity}`);
 
-  await page.locator('[data-review-tab="files"]').click().catch(() => {});
-  const filesPanel = page.locator('[data-review-tab-panel="files"]');
-  await filesPanel.getByText('Files of this round', { exact: false }).waitFor({ timeout: 5000 }).catch(() => {});
-  const marks: Record<string, string> = await filesPanel.evaluate(el =>
-    Object.fromEntries([...el.querySelectorAll('[data-change]')].map(m => [m.closest('button')?.getAttribute('title') ?? '', m.getAttribute('data-change') ?? ''])),
+  await page.getByRole('button', { name: 'Artifact' }).click().catch(() => {});
+  // Open the collapsible file tree if hidden.
+  const toggleTree = page.getByRole('button', { name: /files|tree/i }).first();
+  if ((await page.locator('button[title="report.md"]').count()) === 0) {
+    await toggleTree.click().catch(() => {});
+  }
+  const marks: Record<string, string> = await page.evaluate(() =>
+    Object.fromEntries([...document.querySelectorAll('[data-change]')].map(m => [m.closest('button')?.getAttribute('title') ?? '', m.getAttribute('data-change') ?? ''])),
   ).catch(() => ({}));
-  record(group, 'the Files tab lists every file of this round and marks what changed since the earlier round and what is new',
+  record(group, 'the Files tree lists every file of this round and marks what changed since the earlier round and what is new',
     marks['report.md'] === 'changed' && marks['data.csv'] === 'new' && marks['crm/accounts.jsonl'] === 'new', JSON.stringify(marks));
 
   // Round to round: the report against the earlier round's, and against that round's reviewer's edit of it.
-  await filesPanel.locator('button[title="report.md"]').click().catch(() => {});
-  const edited = await filesPanel.locator('button[title="report.md"] [data-edited]').count();
+  await page.locator('button[title="report.md"]').click().catch(() => {});
+  const edited = await page.locator('button[title="report.md"] [data-edited]').count();
   const diffLines = async (compare: string) => {
-    await filesPanel.locator(`[data-compare="${compare}"]`).click({ timeout: 3000 }).catch(() => {});
-    await filesPanel.locator('[data-diff]').waitFor({ timeout: 5000 }).catch(() => {});
+    await page.locator(`[data-compare="${compare}"]`).click({ timeout: 3000 }).catch(() => {});
+    await page.locator('[data-diff]').waitFor({ timeout: 5000 }).catch(() => {});
     await sleep(300);
-    return filesPanel.locator('[data-diff] [data-op]').evaluateAll(els =>
+    return page.locator('[data-diff] [data-op]').evaluateAll(els =>
       els.map(el => ({ op: el.getAttribute('data-op') ?? '', text: el.textContent ?? '' })).filter(l => l.op === 'add' || l.op === 'remove'),
     ).catch(() => [] as { op: string; text: string }[]);
   };
   const sincePrevious = await diffLines('previous');
   const sinceEdit = await diffLines('edit');
   const touches = (lines: { text: string }[], word: string) => lines.some(l => l.text.includes(word));
-  record(group, "the Files tab compares a file with the earlier round's version and with that round's reviewer's edit of it",
+  record(group, "the Files view compares a file with the earlier round's version and with that round's reviewer's edit of it",
     edited === 1 && touches(sincePrevious, 'Tuesday') && touches(sincePrevious, 'Thursday') && touches(sinceEdit, 'three weeks') &&
     !touches(sinceEdit, 'Thursday') && !touches(sinceEdit, 'Tuesday'),
     `edited marker ${edited}; since the previous round ${sincePrevious.length} lines, since the edit ${sinceEdit.length}, the edit's launch day kept ${!touches(sinceEdit, 'Thursday')}`);
 
   const header = await page.locator('[data-review-header]').innerText().catch(() => '');
+  await page.getByRole('button', { name: /Details/i }).click().catch(() => {});
   const earlier = await page.locator('[data-earlier-round="1"]').innerText().catch(() => '');
-  record(group, "the page lists each earlier round's decision: verdict, comment, who, when and route",
-    header.includes('round 2') && earlier.includes('round 1') && earlier.includes('revise by another-reviewer at') && earlier.includes('via page') &&
+  record(group, "the Details drawer lists each earlier round's decision: verdict, comment, who, when and route",
+    header.toLowerCase().includes('round 2') && earlier.includes('round 1') && earlier.includes('revise by another-reviewer at') && earlier.includes('via page') &&
     earlier.includes('Support has not signed off yet.') && earlier.includes('edited report.md'), earlier.replace(/\s+/g, ' ').slice(0, 160));
+  await page.keyboard.press('Escape').catch(() => {});
 
   const served = page.waitForResponse(r => r.url().includes('/api/v1/objects/content') && r.url().includes('hostile_overview.html'), { timeout: 10_000 }).catch(() => null);
-  await page.locator('[data-review-tab="html"]').click().catch(() => {});
+  await page.locator('button[title="hostile_overview.html"]').click().catch(() => {});
   const response = await served;
   await sleep(4000); // a meta refresh, lazy loads and the like
-  const frames = await page.locator('[data-review-tab-panel="html"] [data-static-html] iframe').evaluateAll(els => els.map(el => el.getAttribute('sandbox')));
+  const frames = await page.locator('iframe').evaluateAll(els => els.map(el => el.getAttribute('sandbox')));
   const policy = response ? await response.headerValue('content-security-policy') : null;
-  record(group, 'the Static HTML tab draws each HTML file in a frame with an empty sandbox, served with no network allowed, and it reaches nothing',
-    frames.length === 2 && frames.every(s => s === '') && policy?.startsWith("sandbox; default-src 'none'") && canaries.anythingSince(m) === 0 && offsite.length === 0,
+  record(group, 'inline HTML renders in a frame with an empty sandbox, served with no network allowed, and reaches nothing',
+    frames.length >= 1 && frames.every(s => s === '') && policy?.startsWith("sandbox; default-src 'none'") && canaries.anythingSince(m) === 0 && offsite.length === 0,
     `${frames.length} frames ${JSON.stringify(frames)}; ${policy}; canaries ${JSON.stringify(canaries.tagsSince(m))}`);
 
-  await page.locator('[data-review-tab="decision"]').click().catch(() => {});
   const kept = await page.getByLabel('Comment').inputValue().catch(() => '');
   const risk = await page.getByLabel('medium').isChecked().catch(() => false);
   const decided = (await decisionsOf('run-report-7', 'review')).length;
-  record(group, 'the form keeps what the reviewer entered while they look at the other tabs, and looking records nothing',
+  record(group, 'the form keeps what the reviewer entered while they inspect evidence, and inspecting records nothing',
     kept === 'Still reading.' && risk && decided === 0, `comment ${JSON.stringify(kept)}, risk medium ${risk}, ${decided} decisions`);
   record(group, 'each scripted view on the page runs in a view runtime worker of its own, and nothing else starts one',
     workers.length === 2 && workers.every(u => u === `${BASE}/view-runtime.js`), workers.join(', '));

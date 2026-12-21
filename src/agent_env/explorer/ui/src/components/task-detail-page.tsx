@@ -15,9 +15,15 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { Button } from '@radix-ui/themes';
+import Link from 'next/link';
+import { displayTaskName, firstText, humanize, record, taskPrompt, taskSource, taskVerifier } from '../lib/display-name';
+import { createHttpReviewApi, reviewPath, type ReviewSummary } from '../lib/review-api';
 import {
   BACKEND_URL,
+  CopyChip,
+  pageToPath,
+  UniverseLink,
+  pill,
   apiFetch,
   formatCellValue,
   SECTION_HEADER_CLASS,
@@ -196,20 +202,6 @@ function compareInstance(
   const tb = String(b.created_at_utc ?? '');
   if (ta !== tb) return ta.localeCompare(tb);
   return String(a.instance_id ?? '').localeCompare(String(b.instance_id ?? ''));
-}
-
-interface RunGroupSummary {
-  run_group_id: string;
-  task_id: string;
-  total: number;
-  completed: number;
-  failed: number;
-  running: number;
-  instances: Array<{
-    instance_id?: string | null;
-    workflow_id?: string | null;
-    status: string;
-  }>;
 }
 
 interface InstanceRowProps {
@@ -563,7 +555,6 @@ function InstanceRow({
 }
 
 interface GroupHeaderRowProps {
-  taskId: string;
   group: RunGroup;
   expanded: boolean;
   childOpen: boolean;
@@ -572,7 +563,6 @@ interface GroupHeaderRowProps {
 }
 
 function GroupHeaderRow({
-  taskId,
   group,
   expanded,
   childOpen,
@@ -738,6 +728,138 @@ function GroupHeaderRow({
   );
 }
 
+function TaskOverview({ task }: { task: Record<string, unknown> }) {
+  const metadata = record(task.metadata);
+  const lineage = record(metadata.lineage);
+  const review = record(metadata.review_provenance ?? lineage.review);
+  const source = taskSource(task);
+  const prompt = taskPrompt(task);
+  const verifier = taskVerifier(task);
+  const explicitRun = firstText(
+    lineage.launch_id,
+    lineage.run_id,
+    lineage.workflow_run_id,
+    review.run_id,
+  );
+  const instance = firstText(review.instance_id, lineage.instance_id, lineage.run);
+  const [decision, setDecision] = useState<ReviewSummary | null>(null);
+  useEffect(() => {
+    if (!instance || !metadata.review_provenance || explicitRun) return;
+    let active = true;
+    createHttpReviewApi()
+      .listReviews({ state: 'all', instance_id: instance, limit: 1 })
+      .then(list => {
+        if (active) setDecision(list.items[0] ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [instance, metadata.review_provenance, explicitRun]);
+  const run = firstText(explicitRun, decision?.run_id, lineage.run);
+  const verdict = firstText(review.verdict, review.decision, lineage.verdict);
+  const reviewer = firstText(review.reviewer, review.decided_by, lineage.reviewer);
+  const provenance = Boolean(metadata.lineage || metadata.review_provenance);
+  const reviewLabel = ['Human review', humanize(verdict), reviewer].filter(Boolean).join(' · ');
+  if (!prompt && !source && !verifier && !provenance) return null;
+  return (
+    <section
+      aria-label="Task overview"
+      className="mb-5 space-y-3 rounded-lg border border-neutral-200 p-4 text-sm"
+    >
+      {prompt && (
+        <div>
+          <h2 className="mb-1 text-xs font-medium text-neutral-500">Prompt</h2>
+          <p className="max-h-40 overflow-auto whitespace-pre-wrap break-words">{prompt}</p>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        {source && !provenance && (
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0 text-neutral-500">Source Universe</span>
+            <UniverseLink source={source} />
+          </div>
+        )}
+        {verifier && (
+          <span>
+            <span className="text-neutral-500">Verifier</span> {verifier}
+          </span>
+        )}
+      </div>
+      {provenance && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-neutral-100 pt-3 text-xs">
+          <span className="text-neutral-500">Provenance</span>
+          {source && (
+            <>
+              Source Universe <UniverseLink source={source} /> →
+            </>
+          )}
+          {run && (
+            <>
+              <Link
+                shallow
+                className="underline underline-offset-2"
+                href={pageToPath('run-detail', run)}
+                title={run}
+              >
+                Workflow run
+              </Link>{' '}
+              →
+            </>
+          )}
+          {(verdict || reviewer) && (
+            <>
+              {decision ? (
+                <Link
+                  shallow
+                  className="hover:underline"
+                  href={reviewPath(decision.instance_id, decision.step_id)}
+                >
+                  {reviewLabel}
+                </Link>
+              ) : (
+                reviewLabel
+              )}{' '}
+              →
+            </>
+          )}
+          {!run &&
+            !verdict &&
+            !reviewer &&
+            firstText(lineage.pr_title, lineage.seed_ref, lineage.proposal_id)}
+          <span className={pill}>Task v{String(task.version)}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+async function directRuns(taskId: string, version: string, page: number, pageSize: number) {
+  const offset = page * pageSize;
+  const params = new URLSearchParams({ limit: '100', sort: 'created_at_utc', order: 'desc' });
+  if (offset) params.set('offset', String(offset));
+  if (version !== 'all') params.set('task_version', version);
+  const res = await apiFetch(
+    `${BACKEND_URL}/api/v1/tasks/${encodeURIComponent(taskId)}/instances?${params}`,
+  );
+  if (!res.ok) throw new Error(`Failed to fetch runs (${res.status})`);
+  const data: { items: Record<string, unknown>[]; total: number; has_more?: boolean } = await res.json();
+  const items: RunGroup[] = data.items.slice(0, pageSize).map(instance => {
+    const status = String(instance.status ?? 'unknown').toLowerCase();
+    return {
+      run_group_id: String(instance.instance_id),
+      task_version: instance.task_version == null ? null : Number(instance.task_version),
+      earliest_created_at_utc: firstText(instance.created_at_utc),
+      counts: { [status]: 1 },
+      instances: [{ ...instance, status, run_group_id: 'Direct runs' }],
+    };
+  });
+  return {
+    items,
+    has_more: data.has_more || data.items.length > pageSize || offset + items.length < data.total,
+  };
+}
+
 export function TaskDetailPage({
   taskId,
   onBack,
@@ -867,7 +989,12 @@ export function TaskDetailPage({
             throw new Error(`Failed to fetch run groups (${res.status})`);
           return res.json();
         })
-        .then((data: { items: RunGroup[]; has_more?: boolean }) => {
+        .then(async (data: { items: RunGroup[]; has_more?: boolean; total?: number }) =>
+          data.items.length || data.total
+            ? data
+            : directRuns(taskId, versionFilter, instancesPage, runGroupsPageSize),
+        )
+        .then(data => {
           if (gen !== fetchGeneration.current) return;
           setRunGroups(data.items);
           setInstancesHasMore(Boolean(data.has_more));
@@ -887,7 +1014,7 @@ export function TaskDetailPage({
   );
 
   useEffect(() => {
-    fetchRunGroups();
+    void fetchRunGroups(true);
   }, [fetchRunGroups]);
 
   useEffect(() => {
@@ -1166,47 +1293,6 @@ export function TaskDetailPage({
     void fetchRunGroups(true);
   }, [fetchRunGroups]);
 
-  // Pass@K summary fetched separately so it survives pagination.
-  const latestRunGroupId = runGroups[0]?.run_group_id ?? null;
-  const [runGroupSummary, setRunGroupSummary] =
-    useState<RunGroupSummary | null>(null);
-  useEffect(() => {
-    if (!latestRunGroupId) {
-      setRunGroupSummary(null);
-      return;
-    }
-    let cancelled = false;
-    const url = `${BACKEND_URL}/api/v1/tasks/${encodeURIComponent(
-      taskId,
-    )}/run-groups/${encodeURIComponent(latestRunGroupId)}`;
-
-    const fetchOnce = async () => {
-      try {
-        const resp = await apiFetch(url);
-        if (!resp.ok) return false;
-        const body = (await resp.json()) as RunGroupSummary;
-        if (!cancelled) setRunGroupSummary(body);
-        return body.running > 0;
-      } catch {
-        return false;
-      }
-    };
-
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const loop = async () => {
-      const stillRunning = await fetchOnce();
-      if (cancelled) return;
-      if (stillRunning) {
-        timer = setTimeout(loop, POLL_INTERVAL_RUNNING_MS);
-      }
-    };
-    loop();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [latestRunGroupId, taskId, flatInstances.length]);
-
   useEffect(() => {
     if (!shouldPoll) return;
     let cancelled = false;
@@ -1225,10 +1311,10 @@ export function TaskDetailPage({
   }, [shouldPoll, fetchRunGroups]);
 
   return (
-    <div className="p-8 pb-16 flex flex-col h-full overflow-y-auto">
+    <div className="p-5 pb-16">
       <button
         onClick={onBack}
-        className="flex items-center gap-1.5 text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors mb-6"
+        className="flex items-center gap-1.5 text-sm text-[var(--muted-foreground)] hover:text-[var(--foreground)] transition-colors mb-3"
       >
         <ArrowLeft size={14} />
         Back
@@ -1241,24 +1327,12 @@ export function TaskDetailPage({
 
       {task && !loading && (
         <>
-          <div className="mb-6">
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-semibold font-mono">{taskId}</h1>
-              <span className="text-sm text-[var(--muted-foreground)]">
-                v{String(task.version)}
-              </span>
-              <span className="px-2 py-0.5 rounded text-xs font-medium bg-[var(--secondary)] text-[var(--foreground)]">
-                task
-              </span>
-            </div>
-            {!!task.created_at_utc && (
-              <p className="text-sm text-[var(--muted-foreground)] mt-1">
-                Created:{' '}
-                {formatCellValue('created_at_utc', task.created_at_utc)}
-              </p>
-            )}
+          <div className="mb-4 flex flex-wrap items-center gap-3">
+            <h1 className="text-lg font-semibold">{displayTaskName(task)}</h1>
+            <span className={pill}>v{String(task.version)}</span>
+            <CopyChip id={taskId}/>
           </div>
-
+          <TaskOverview task={task}/>
 
           <div className="mb-6">
             <div className="flex items-center gap-2 mb-2">
@@ -1431,7 +1505,6 @@ export function TaskDetailPage({
                       const headerRow = (
                         <GroupHeaderRow
                           key={`group-${group.run_group_id}`}
-                          taskId={taskId}
                           group={group}
                           expanded={expanded}
                           childOpen={childOpen}
@@ -1587,60 +1660,6 @@ export function TaskDetailPage({
           </button>
         </div>
       )}
-    </div>
-  );
-}
-
-/** Compact live progress banner for the latest run group, above the instances table so a long pass@k
- *  is visible at a glance. Color encodes terminal state; a pulsing dot signals auto-update. */
-function RunGroupProgressBanner({ summary }: { summary: RunGroupSummary }) {
-  const { run_group_id, total, completed, failed, running } = summary;
-  const done = running === 0 && total > 0;
-  const allPassed = done && failed === 0;
-
-  const palette = allPassed
-    ? 'border-emerald-500/30 bg-emerald-500/5 text-emerald-600'
-    : failed > 0 && done
-    ? 'border-red-500/30 bg-red-500/5 text-red-600'
-    : running > 0
-    ? 'border-blue-400/30 bg-blue-400/5 text-blue-500'
-    : 'border-[var(--border)] bg-[var(--secondary)] text-[var(--muted-foreground)]';
-
-  const shortId = run_group_id.slice(0, 12);
-  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
-
-  return (
-    <div className={`mb-3 rounded-lg border ${palette}`}>
-      <div className="flex items-center gap-3 px-3 py-2 text-xs">
-        {running > 0 && (
-          <span
-            className="inline-block w-2 h-2 rounded-full bg-current animate-pulse flex-shrink-0"
-            aria-hidden
-          />
-        )}
-        <span className="font-semibold">Latest run group</span>
-        <span className="font-mono opacity-75">
-          {shortId}
-          {'\u2026'}
-        </span>
-        <span className="opacity-75">
-          {completed}/{total} completed
-          {failed > 0 && ` \u2022 ${failed} failed`}
-          {running > 0
-            ? ` \u2022 ${running} running`
-            : done
-            ? ' \u2022 done'
-            : ''}
-        </span>
-        <span className="ml-auto opacity-60 font-mono">{pct}%</span>
-      </div>
-      {/* Progress bar */}
-      <div className="h-1 w-full overflow-hidden bg-current/10">
-        <div
-          className="h-full bg-current transition-[width] duration-500"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
     </div>
   );
 }

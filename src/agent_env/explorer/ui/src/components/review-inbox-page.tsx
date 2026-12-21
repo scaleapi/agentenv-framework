@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Inbox, RefreshCw } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import {
   askText,
   createHttpReviewApi,
@@ -11,21 +11,22 @@ import {
   type ReviewSummary,
 } from '../lib/review-api';
 import { ago, askedWho, decidable, due, groupsOf, who } from '../lib/review-model';
-import { IdentityBadge, SignedOut } from './review-identity';
+import { displayReviewName, humanize } from '../lib/display-name';
+import { SignedOut } from './review-identity';
+import { pageBody } from './shared';
 
-const POLL_MS = 5000;
-const LIMIT = 500;
 const defaultApi = createHttpReviewApi();
+const tabs = { assigned: 'Assigned to me', decidable: 'All I can decide', done: 'Done' };
+type Tab = keyof typeof tabs;
 
-type Tab = 'assigned' | 'decidable';
-const TABS: [Tab, string][] = [
-  ['assigned', 'Assigned to me'],
-  ['decidable', 'All I can decide'],
-];
+function listDone(api: ReviewApi, group?: string) {
+  return api.listReviews({ state: 'done', group, limit: 100 }).catch(error => {
+    if (error instanceof Error && error.message.includes('HTTP 422'))
+      return api.listReviews({ state: 'continue', group, limit: 100 });
+    throw error;
+  });
+}
 
-/** The reviews waiting for a decision, in two tabs: those assigned to the caller (naming them or one of their groups)
- *  and every one the caller may decide, those that name nobody included; then the questions runs are asking people.
- *  Polled. */
 export function ReviewInboxPage({
   api = defaultApi,
   onOpen,
@@ -36,210 +37,228 @@ export function ReviewInboxPage({
   const [tab, setTab] = useState<Tab>('assigned');
   const [group, setGroup] = useState('');
   const [me, setMe] = useState<Me | null>(null);
-  const [reviews, setReviews] = useState<{ items: ReviewSummary[]; total: number; hasMore: boolean } | null>(null);
+  const [reviews, setReviews] = useState<ReviewSummary[] | null>(null);
+  const [more, setMore] = useState(false);
   const [groups, setGroups] = useState<string[]>([]);
-  const [asks, setAsks] = useState<Ask[] | null>(null);
+  const [asks, setAsks] = useState<Ask[]>([]);
   const [answered, setAnswered] = useState<{ ask: string; reply: string }[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState('');
   const [signedOut, setSignedOut] = useState(false);
-  const [updated, setUpdated] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
-
-  const refresh = useCallback(async () => {
-    try {
-      const groupFilter = group || undefined;
-      const [caller, listed, everyone, waiting] = await Promise.all([
-        api.getMe(),
-        api.listReviews(tab === 'assigned' ? { assigned_to_me: true, group: groupFilter, limit: LIMIT } : { group: groupFilter, limit: LIMIT }),
-        api.listReviews({ limit: LIMIT }),
-        api.listAsks(),
-      ]);
-      const items = tab === 'assigned' ? listed.items : decidable(listed.items);
-      setMe(caller);
-      setReviews({ items, total: tab === 'assigned' ? listed.total : items.length, hasMore: listed.has_more });
-      setGroups(groupsOf(everyone.items, caller));
-      setAsks(waiting);
-      setError(null);
-      setSignedOut(false);
-      setUpdated(Date.now());
-    } catch (e) {
-      if (isSignedOut(e)) setSignedOut(true);
-      else setError(e instanceof Error ? e.message : String(e));
-    }
-    setNow(Date.now());
-  }, [api, tab, group]);
+  const [reload, setReload] = useState(0);
+  const done = tab === 'done';
 
   useEffect(() => {
+    let active = true;
+    api
+      .getMe()
+      .then(caller => {
+        if (active) setMe(caller);
+      })
+      .catch(e => {
+        if (!active) return;
+        if (isSignedOut(e)) setSignedOut(true);
+        else setError(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [api]);
+
+  useEffect(() => {
+    if (!me || signedOut) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const [listed, questions] = await Promise.all([
+          done
+            ? listDone(api, group || undefined)
+            : api.listReviews({ assigned_to_me: tab === 'assigned', group: group || undefined, limit: 500 }),
+          done ? [] : api.listAsks(),
+        ]);
+        if (!active) return;
+        setReviews(tab === 'decidable' ? decidable(listed.items) : listed.items);
+        setMore(listed.has_more);
+        if (!group) setGroups(groupsOf(listed.items, me));
+        setAsks(questions);
+        setError('');
+        setNow(Date.now());
+      } catch (e) {
+        if (!active) return;
+        if (isSignedOut(e)) setSignedOut(true);
+        else setError(String(e));
+      }
+      if (active) timer = setTimeout(refresh, 5000);
+    };
     void refresh();
-    const timer = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(timer);
-  }, [refresh]);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [api, me, done, group, tab, reload, signedOut]);
 
-  return (
-    <div className="p-8 flex flex-col gap-6 max-w-6xl" data-page="review-inbox">
-      <div className="flex items-center justify-between gap-4 flex-wrap">
-        <h1 className="text-2xl font-semibold flex items-center gap-2">
-          <Inbox size={20} /> Reviews
-        </h1>
-        <div className="flex items-center gap-4">
-          <IdentityBadge me={signedOut ? null : me} />
-          <button
-            type="button"
-            onClick={() => void refresh()}
-            className="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-          >
-            <RefreshCw size={12} />
-            {updated ? `refreshed ${ago(new Date(updated).toISOString(), now)}` : 'loading'}
-          </button>
-        </div>
-      </div>
-
-      {signedOut ? (
+  if (signedOut)
+    return (
+      <div className={pageBody}>
         <SignedOut what="reviews or questions" />
-      ) : (
-        <>
-          <div className="flex items-end justify-between gap-4 flex-wrap border-b border-[var(--border)]">
-            <div className="flex gap-1" role="tablist" aria-label="Which reviews">
-              {TABS.map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === key}
-                  data-inbox-tab={key}
-                  onClick={() => setTab(key)}
-                  className={`px-3 py-1.5 text-sm -mb-px border-b-2 transition-colors ${
-                    tab === key
-                      ? 'border-[var(--foreground)] text-[var(--foreground)] font-medium'
-                      : 'border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <label className="inline-flex items-center gap-2 text-sm pb-1.5">
-              Group
-              <select
-                value={group}
-                onChange={e => setGroup(e.target.value)}
-                data-group-filter=""
-                className="rounded border border-[var(--border)] bg-[var(--background)] px-2 py-1 text-sm"
-              >
-                <option value="">any</option>
-                {groups.map(g => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          {error && <p className="text-sm text-red-600">Could not read the reviews: {error}</p>}
-
-          <section>
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2" data-review-count={reviews?.items.length ?? ''}>
-              Waiting for a decision{reviews ? ` (${reviews.items.length})` : ''}
-              {reviews?.hasMore ? ` · showing the newest ${reviews.items.length} of ${reviews.total}` : ''}
-            </h2>
-            {reviews === null ? (
-              <p className="text-sm text-[var(--muted-foreground)]">Loading…</p>
-            ) : reviews.items.length === 0 ? (
-              <p className="text-sm text-[var(--muted-foreground)]">
-                {tab === 'assigned'
-                  ? 'Nothing waiting names you or your groups. "All I can decide" also lists reviews that name nobody.'
-                  : 'Nothing is waiting that you may decide.'}
-              </p>
-            ) : (
-              <div className="rounded-lg border border-[var(--border)] overflow-auto">
-                <table className="min-w-full text-sm" data-review-list={tab}>
-                  <thead className="bg-[var(--secondary)] text-xs text-[var(--muted-foreground)]">
-                    <tr>
-                      {['Review', 'Task and run', 'Asked', 'Waiting since', 'Deadline'].map(h => (
-                        <th key={h} className="px-3 py-2 text-left font-semibold whitespace-nowrap">
-                          {h}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {reviews.items.map(r => {
-                      const deadline = due(r.deadline, now);
-                      return (
-                        <tr
-                          key={`${r.instance_id}/${r.step_id}`}
-                          data-review={`${r.instance_id}/${r.step_id}`}
-                          className="border-t border-[var(--border)] hover:bg-[var(--accent)] cursor-pointer"
-                          onClick={() => onOpen(r)}
+      </div>
+    );
+  return (
+    <div className={pageBody} data-page="review-inbox">
+      <div className="mb-4 flex flex-wrap items-center gap-3 border-b border-neutral-200 pb-3">
+        <div className="flex gap-1" role="tablist" aria-label="Which reviews">
+          {(Object.keys(tabs) as Tab[]).map(key => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              data-inbox-tab={key}
+              onClick={() => {
+                if (key !== tab) {
+                  setReviews(null);
+                  setTab(key);
+                  setGroup('');
+                  setAsks([]);
+                }
+              }}
+              className="rounded-md px-3 py-1.5 text-neutral-600 hover:bg-neutral-50 aria-selected:bg-neutral-100 aria-selected:font-medium aria-selected:text-neutral-900"
+            >
+              {tabs[key]}
+            </button>
+          ))}
+        </div>
+        <label className="ml-auto flex items-center gap-2 text-xs text-neutral-600">
+          Group
+          <select
+            value={group}
+            onChange={e => {
+              setGroup(e.target.value);
+              setReviews(null);
+            }}
+            data-group-filter=""
+            className="rounded border border-neutral-200 bg-white px-2 py-1"
+          >
+            <option value="">Any</option>
+            {groups.map(g => (
+              <option key={g} value={g}>
+                {g}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          aria-label="Refresh reviews"
+          onClick={() => setReload(n => n + 1)}
+          className="rounded p-1 text-neutral-600 hover:bg-neutral-100"
+        >
+          <RefreshCw size={14} />
+        </button>
+      </div>
+      {error && (
+        <p role="alert" className="text-red-600">
+          Could not read reviews. {error}
+        </p>
+      )}
+      <section data-review-count={reviews?.length ?? ''}>
+        {!reviews ? (
+          !error && 'Loading…'
+        ) : !reviews.length ? (
+          <p className="py-8 text-center text-neutral-500">
+            {done
+              ? 'No completed reviews.'
+              : tab === 'assigned'
+                ? 'No reviews assigned to you or your groups.'
+                : 'No reviews awaiting your decision.'}
+          </p>
+        ) : (
+          <div className="overflow-auto rounded-lg border border-neutral-200">
+            <table className="w-full text-left text-sm" data-review-list={tab}>
+              <thead className="bg-neutral-50 text-xs text-neutral-600">
+                <tr>
+                  {(done
+                    ? ['Review', 'Task', 'Decision', 'Reviewer', 'Decided']
+                    : ['Review', 'Task', 'Asked', 'Waiting since', 'Deadline']
+                  ).map(h => (
+                    <th key={h} className="whitespace-nowrap px-3 py-2 font-medium">
+                      {h}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {reviews.map(r => {
+                  const deadline = due(r.deadline, now);
+                  return (
+                    <tr
+                      key={reviewHref(r)}
+                      data-review={`${r.instance_id}/${r.step_id}`}
+                      className="cursor-pointer border-t border-neutral-200 text-xs hover:bg-neutral-50"
+                      onClick={e => {
+                        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) onOpen(r);
+                      }}
+                    >
+                      <td className="px-3 py-3 text-sm font-medium">
+                        <a
+                          href={reviewHref(r)}
+                          onClick={e => {
+                            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) e.preventDefault();
+                          }}
+                          className="hover:underline"
                         >
-                          <td className="px-3 py-2">
-                            <a
-                              href={reviewHref(r)}
-                              onClick={e => {
-                                if (e.metaKey || e.ctrlKey || e.button !== 0) return;
-                                e.preventDefault();
-                              }}
-                              className="font-medium hover:underline"
-                            >
-                              {r.label ?? r.step_id}
-                            </a>
-                            <div className="text-xs text-[var(--muted-foreground)] font-mono">{r.step_id}</div>
-                          </td>
-                          <td className="px-3 py-2 font-mono text-xs">
-                            {r.task_id ?? '—'}
-                            {r.task_version != null ? ` v${r.task_version}` : ''}
-                            <div className="text-[var(--muted-foreground)]">{r.run_id ?? r.instance_id}</div>
-                          </td>
-                          <td className="px-3 py-2 text-xs">{askedWho(r)}</td>
-                          <td className="px-3 py-2 text-xs whitespace-nowrap">{ago(r.awaiting_at, now)}</td>
-                          <td className={`px-3 py-2 text-xs whitespace-nowrap ${deadline.overdue ? 'text-red-600 font-medium' : ''}`}>
-                            {deadline.text}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                          {displayReviewName(r)}
+                        </a>
+                      </td>
+                      <td className="px-3 py-2" title={r.task_id ?? undefined}>
+                        {humanize(r.task_id) || '—'}
+                        {r.task_version != null && ` v${r.task_version}`}
+                      </td>
+                      <td className="px-3 py-2">{done ? humanize(r.verdict || r.state) : askedWho(r)}</td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        {done ? who(r.decided_by, me) : ago(r.awaiting_at, now)}
+                      </td>
+                      <td
+                        className={`whitespace-nowrap px-3 py-2 ${!done && deadline.overdue ? 'text-red-600' : ''}`}
+                      >
+                        {done ? ago(r.decided_at, now) : deadline.text}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {more && (
+              <p className="p-3 text-xs text-neutral-500">
+                Showing the latest {reviews.length} matching reviews.
+              </p>
             )}
-          </section>
-
-          <section>
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-2">
-              Questions from runs{asks ? ` (${asks.length})` : ''}
-            </h2>
-            {answered.length > 0 && (
-              <ul className="mb-3 flex flex-col gap-1 text-xs text-emerald-800" data-ask-answered="">
-                {answered.map(a => (
-                  <li key={a.ask}>
-                    You answered “{a.ask}”: “{a.reply}”.
-                  </li>
-                ))}
-              </ul>
-            )}
-            {asks === null ? null : asks.length === 0 ? (
-              <p className="text-sm text-[var(--muted-foreground)]">No run is asking anything.</p>
-            ) : (
-              <div className="flex flex-col gap-3">
-                {asks.map(ask => (
-                  <AskCard
-                    key={ask.ask_id}
-                    ask={ask}
-                    api={api}
-                    me={me}
-                    now={now}
-                    onAnswered={reply => {
-                      setAnswered(prev => [...prev.slice(-4), { ask: askText(ask), reply }]);
-                      void refresh();
-                    }}
-                    onSignedOut={() => setSignedOut(true)}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
-        </>
+          </div>
+        )}
+      </section>
+      {!done && (asks.length > 0 || answered.length > 0) && (
+        <section className="mt-6 space-y-3">
+          <h2 className="font-medium">Questions from runs</h2>
+          {answered.map(a => (
+            <p key={a.ask} className="text-xs text-emerald-800" data-ask-answered="">
+              You answered “{a.ask}” with “{a.reply}”.
+            </p>
+          ))}
+          {asks.map(ask => (
+            <AskCard
+              key={ask.ask_id}
+              ask={ask}
+              api={api}
+              me={me}
+              now={now}
+              onAnswered={reply => {
+                setAnswered(prev => [...prev.slice(-4), { ask: askText(ask), reply }]);
+                setReload(n => n + 1);
+              }}
+              onSignedOut={() => setSignedOut(true)}
+            />
+          ))}
+        </section>
       )}
     </div>
   );
@@ -261,7 +280,9 @@ function AskCard({
   onSignedOut: () => void;
 }) {
   const [reply, setReply] = useState('');
-  const [state, setState] = useState<{ kind: 'idle' | 'sending' | 'late' | 'failed'; detail?: string }>({ kind: 'idle' });
+  const [state, setState] = useState<{ kind: 'idle' | 'sending' | 'late' | 'failed'; detail?: string }>({
+    kind: 'idle',
+  });
   return (
     <div className="rounded-lg border border-[var(--border)] p-3 flex flex-col gap-2" data-ask={ask.ask_id}>
       <div className="text-xs text-[var(--muted-foreground)]">

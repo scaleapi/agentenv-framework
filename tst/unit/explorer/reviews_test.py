@@ -181,7 +181,15 @@ def test_the_list_filters_by_state_and_instance(explorer):
     assert ids(state="awaiting") == {waiting}
     assert ids(state="continue") == {decided}
     assert ids(instance_id=decided) == {decided}
-    assert explorer.get("/api/v1/reviews", params={"state": "done"}, headers=ANN).status_code == 422
+    rejected, _ = _waiting()
+    assert _decide(explorer, rejected, verdict="reject").status_code == 200
+    canceled, _ = _waiting()
+    ReviewStore().cancel_awaiting(canceled, "r")
+    expired, _ = _waiting()
+    ReviewStore().mark_timed_out(expired, "r")
+    assert ids(state="done") == {decided, rejected, canceled, expired}
+    assert ids(state="all") == {waiting, decided, rejected, canceled, expired}
+    assert explorer.get("/api/v1/reviews", params={"state": "unknown"}, headers=ANN).status_code == 422
 
 
 def test_the_list_filters_by_assigned_to_me_and_group(explorer):
@@ -219,11 +227,13 @@ def test_the_packet_has_what_a_reviewers_page_needs(explorer):
     instance_id = f"draft-{uuid.uuid4().hex[:8]}"
     collected = {"collect": _collected(instance_id, "collect", {"report.md": b"# Report", "data.csv": b"a,b\n1,2\n"})}
     instance_id, run_id = _waiting(instance_id=instance_id, collected=collected, sandboxes=(box,),
-                                   verdicts=["approve", "reject"], form_schema=FORM, assigned_groups=["ops"])
+                                   editable=["report.md"], verdicts=["approve", "reject"], form_schema=FORM,
+                                   assigned_groups=["ops"])
     record = _record(instance_id)
 
     packet = explorer.get(_path(instance_id), headers=ANN).json()
 
+    assert packet["editable"] == ["report.md"]
     assert (packet["label"], packet["instructions"], packet["verdicts"], packet["form_schema"], packet["view"]) == (
         "Check the draft", "Read the report", ["approve", "reject"], FORM, "views/draft")
     assert (packet["assigned_reviewers"], packet["assigned_groups"]) == ([], ["ops"])

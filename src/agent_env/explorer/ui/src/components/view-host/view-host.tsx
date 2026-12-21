@@ -5,11 +5,10 @@
  * script; validates every tree before drawing it with the explorer's own components; holds the form values and the
  * edits itself, so typing never waits on the script; and serves the view's three actions. `load` pages a declared
  * input. `open` shows a file in scope in the host's own panel, on a click a person made. `submit` hands the page a
- * decision, on a click a person made in a review; the host labels each submit button with the verdict it records and
- * draws, under the view, everything a click would record. A view can't navigate the page or reach anything else.
+ * decision, on a click a person made in a review; the host keeps the verdict and the disclosure of what a click records. A view can't navigate the page or reach anything else.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { ChevronRight, X } from 'lucide-react';
 import { objectContentUrl } from '../shared';
 import { FilePreviewPane } from '../file-preview-pane';
 import { ViewNode, type HostApi } from './primitives';
@@ -63,6 +62,8 @@ export function ViewHost({
   initialValues,
   submitHeld = null,
   onSubmit,
+  compact = false,
+  renderReview,
 }: {
   document: ViewDocument;
   identity: ViewIdentity;
@@ -76,6 +77,9 @@ export function ViewHost({
   /** Why a decision can't be recorded now (decided elsewhere, submitting), or null. */
   submitHeld?: string | null;
   onSubmit?: (draft: DecisionDraft) => void;
+  compact?: boolean;
+  /** Place a custom review and its host-owned disclosure in the page without mounting a second runtime. */
+  renderReview?: (view: ReactNode, summary: ReactNode, ready: boolean) => ReactNode;
 }) {
   const [phase, setPhase] = useState<Phase>('loading');
   const [tree, setTree] = useState<ValidNode | null>(null);
@@ -264,24 +268,21 @@ export function ViewHost({
   };
 
   const draft = composeDecision('', values, fromScript, edits);
-  const summary = mode === 'review' ? decisionSummary(draft, submitVerdicts(tree)) : [];
+  const choices = mode === 'review' ? submitVerdicts(tree) : [];
+  const summary = choices.length ? <DecisionSummary draft={draft} verdicts={choices} /> : null;
   const openedFile = opened ? scopeMap.get(opened) : undefined;
 
-  return (
+  const view = (
     <div
       className="flex flex-col gap-3 min-w-0"
       data-view-host=""
       data-view-state={phase}
       data-view-draws={draws}
     >
-      <div className="flex items-baseline justify-between gap-3 flex-wrap text-xs text-[var(--muted-foreground)] border-b border-[var(--border)] pb-1.5">
-        <span className="font-semibold text-sm text-[var(--foreground)]">{document.title}</span>
-        <span data-view-identity="">
-          drawn by <span className="font-mono">{identity.id ?? identity.ref}</span>
-          {identity.version != null ? ` v${identity.version}` : ''} · {SOURCE_LABEL[identity.source]}
-          {document.script !== undefined ? ' · scripted' : ''}
-        </span>
-      </div>
+      {!compact && <h3 className="text-sm font-medium">{document.title}</h3>}
+      <span className="sr-only" data-view-identity="">
+        {identity.id ?? identity.ref}{identity.version != null ? ` v${identity.version}` : ''} · {SOURCE_LABEL[identity.source]}
+      </span>
 
       {phase === 'loading' && <p className="text-sm text-[var(--muted-foreground)]">Drawing the view…</p>}
       {phase === 'refused' && (
@@ -312,22 +313,7 @@ export function ViewHost({
         </div>
       )}
 
-      {mode === 'review' && (
-        <div className="rounded-lg border border-[var(--border)] bg-[var(--secondary)] p-3" data-decision-summary="">
-          <p className="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] mb-1.5">
-            What a click on a verdict records
-          </p>
-          {submitHeld && <p className="text-xs text-amber-800 mb-1.5">{submitHeld}</p>}
-          <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 text-xs">
-            {summary.map(line => (
-              <div key={line.label} className="contents" data-summary-line={line.label}>
-                <dt className="font-mono text-[var(--muted-foreground)]">{line.label}</dt>
-                <dd className="font-mono break-all">{line.value}</dd>
-              </div>
-            ))}
-          </dl>
-        </div>
-      )}
+      {!renderReview && summary}
 
       {notes.length > 0 && (
         <details className="text-xs text-[var(--muted-foreground)]" data-view-notes="">
@@ -340,6 +326,33 @@ export function ViewHost({
         </details>
       )}
     </div>
+  );
+  return renderReview ? renderReview(view, summary, phase === 'drawn') : view;
+}
+
+export function DecisionSummary({ draft, verdicts, showVerdicts = false }: {
+  draft: Omit<DecisionDraft, 'verdict'>;
+  verdicts: string[];
+  showVerdicts?: boolean;
+}) {
+  const fields = Object.keys(draft.values).length;
+  const edits = Object.keys(draft.edits).length;
+  return (
+    <details data-decision-summary="" className="group min-w-0 text-xs text-[var(--muted-foreground)]">
+      <summary className="cursor-pointer flex items-center gap-1 hover:text-[var(--foreground)]">
+        <ChevronRight size={13} className="shrink-0 group-open:rotate-90" />
+        <span className="truncate">Recording: {showVerdicts && `${verdicts.join(' / ')} · `}{fields} field{fields === 1 ? '' : 's'}
+        {edits > 0 && ` · ${edits} edit${edits === 1 ? '' : 's'}`}</span>
+      </summary>
+      <dl className="mt-2 max-h-[28vh] overflow-auto grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-3 gap-y-1 break-words font-mono">
+        {decisionSummary(draft, verdicts).map(line => (
+          <div key={line.label} className="contents" data-summary-line={line.label}>
+            <dt>{line.label}</dt>
+            <dd className="whitespace-pre-wrap text-[var(--foreground)]">{line.value}</dd>
+          </div>
+        ))}
+      </dl>
+    </details>
   );
 }
 

@@ -68,7 +68,8 @@ def _bound_structured(value: Any) -> Any:
 class ReviewTaskStep(TaskStep):
     """A review. Its optional fields say what it asks and of whom: ``instructions`` for the reviewer, the ``verdicts``
     a decision chooses from (``approve``, ``revise`` and ``reject`` unless set; ``reject`` aborts, every other
-    continues), a ``form_schema`` (JSON Schema) the decision's form values must pass, the ``view`` that draws it, and
+    continues), a ``form_schema`` (JSON Schema) the decision's form values must pass, the ``view`` that draws it,
+    ``editable`` paths offered for inline edits, and
     ``assigned_reviewers`` and ``assigned_groups``, the identities and groups that may decide it, when either is set;
     with neither, anyone who may see the run may. A review with none of them is stored and runs as it always has."""
 
@@ -89,6 +90,7 @@ class ReviewTaskStep(TaskStep):
         verdicts: Optional[list[str]] = None,
         form_schema: Optional[dict[str, Any]] = None,
         view: Optional[str] = None,
+        editable: Optional[list[str]] = None,
         assigned_reviewers: Optional[list[str]] = None,
         assigned_groups: Optional[list[str]] = None,
     ):
@@ -100,6 +102,7 @@ class ReviewTaskStep(TaskStep):
         self.verdicts = list(DEFAULT_VERDICTS) if verdicts is None else list(verdicts)
         self.form_schema = form_schema
         self.view = view
+        self.editable = list(editable or [])
         self.assigned_reviewers = list(assigned_reviewers or [])
         self.assigned_groups = list(assigned_groups or [])
 
@@ -107,7 +110,7 @@ class ReviewTaskStep(TaskStep):
         """The optional fields that are set, as stored: a review with none of them is stored as it was before them."""
         asks = {"instructions": self.instructions,
                 "verdicts": self.verdicts if self.verdicts != list(DEFAULT_VERDICTS) else None,
-                "form_schema": self.form_schema, "view": self.view,
+                "form_schema": self.form_schema, "view": self.view, "editable": self.editable or None,
                 "assigned_reviewers": self.assigned_reviewers or None, "assigned_groups": self.assigned_groups or None}
         return {key: value for key, value in asks.items() if value is not None}
 
@@ -130,6 +133,7 @@ class ReviewTaskStep(TaskStep):
             verdicts=data.get("verdicts"),
             form_schema=data.get("form_schema"),
             view=data.get("view"),
+            editable=data.get("editable"),
             assigned_reviewers=data.get("assigned_reviewers"),
             assigned_groups=data.get("assigned_groups"),
         )
@@ -144,6 +148,9 @@ class ReviewTaskStep(TaskStep):
                 jsonschema.validators.validator_for(self.form_schema).check_schema(self.form_schema)
             except jsonschema.SchemaError as e:
                 problems.append(f"review '{self.id}': form_schema is not a valid JSON Schema: {e.message}")
+        for path in self.editable:
+            if not isinstance(path, str) or not path.strip() or path.startswith("/") or ".." in path:
+                problems.append(f"review '{self.id}': editable must contain relative file paths, got {path!r}")
         for name in ("assigned_reviewers", "assigned_groups"):
             if not all(isinstance(v, str) and v for v in getattr(self, name)):
                 problems.append(f"review '{self.id}': {name} must be non-empty ids, got {getattr(self, name)!r}")

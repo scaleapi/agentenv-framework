@@ -13,8 +13,10 @@ export function formatBytes(bytes: number): string {
 
 export function ArtifactImagePreview({
   contentUrl,
+  fullHeight,
 }: {
   contentUrl: string | null;
+  fullHeight?: boolean;
 }) {
   if (!contentUrl) {
     return (
@@ -28,7 +30,7 @@ export function ArtifactImagePreview({
     <img
       src={contentUrl}
       alt=""
-      className="max-w-full max-h-[600px] rounded border border-[var(--border)] bg-white object-contain"
+      className={fullHeight ? 'w-full h-full border-0 bg-white object-contain' : 'max-w-full max-h-[600px] rounded border border-[var(--border)] bg-white object-contain'}
     />
   );
 }
@@ -42,7 +44,7 @@ export function ArtifactResolving() {
   );
 }
 
-export function ArtifactPdfPreview({ contentUrl }: { contentUrl: string | null }) {
+export function ArtifactPdfPreview({ contentUrl, fullHeight }: { contentUrl: string | null; fullHeight?: boolean }) {
   if (!contentUrl) {
     return (
       <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
@@ -63,7 +65,7 @@ export function ArtifactPdfPreview({ contentUrl }: { contentUrl: string | null }
       src={contentUrl}
       title="PDF preview"
       sandbox="allow-popups"
-      className="w-full h-[600px] rounded border border-[var(--border)] bg-white"
+      className={fullHeight ? 'w-full h-full border-0 bg-white object-contain' : 'w-full h-[600px] rounded border border-[var(--border)] bg-white'}
     />
   );
 }
@@ -144,7 +146,7 @@ function measureSandboxFrame(frame: HTMLIFrameElement): number {
   return Math.min(content, SANDBOX_FRAME_MAX_HEIGHT);
 }
 
-export function ArtifactDocxPreview({ objectUrl }: { objectUrl: string }) {
+export function ArtifactDocxPreview({ objectUrl, fullHeight }: { objectUrl: string; fullHeight?: boolean }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(
     'loading',
@@ -189,7 +191,7 @@ export function ArtifactDocxPreview({ objectUrl }: { objectUrl: string }) {
   }, [objectUrl]);
 
   return (
-    <div>
+    <div className={fullHeight ? 'h-full' : undefined}>
       {status === 'loading' && (
         <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
           <Loader2 size={12} className="animate-spin" />
@@ -212,7 +214,7 @@ export function ArtifactDocxPreview({ objectUrl }: { objectUrl: string }) {
         // revealing it later makes the browser re-navigate it to about:blank, which
         // throws away everything renderAsync wrote into contentDocument — the preview
         // then renders blank. A div survives being unhidden; an iframe does not.
-        style={{ height: status === 'ready' ? frameHeight : 0 }}
+        style={{ height: status === 'ready' ? (fullHeight ? '100%' : frameHeight) : 0 }}
         className={`${SANDBOX_FRAME_CLASS} ${
           status === 'ready' ? 'border' : 'border-0'
         }`}
@@ -221,7 +223,7 @@ export function ArtifactDocxPreview({ objectUrl }: { objectUrl: string }) {
   );
 }
 
-export function ArtifactXlsxPreview({ objectUrl }: { objectUrl: string }) {
+export function ArtifactXlsxPreview({ objectUrl, fullHeight }: { objectUrl: string; fullHeight?: boolean }) {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(
     'loading',
   );
@@ -294,7 +296,7 @@ export function ArtifactXlsxPreview({ objectUrl }: { objectUrl: string }) {
     );
   }
   return (
-    <div className="flex flex-col gap-2">
+    <div className={`flex flex-col gap-2 ${fullHeight ? 'h-full' : ''}`}>
       {sheets.length > 1 && (
         <div className="flex flex-wrap gap-1">
           {sheets.map((s, i) => (
@@ -320,7 +322,7 @@ export function ArtifactXlsxPreview({ objectUrl }: { objectUrl: string }) {
       <iframe
         title="Spreadsheet preview"
         sandbox=""
-        style={{ height: SANDBOX_FRAME_MAX_HEIGHT }}
+        style={fullHeight ? { flex: 1, minHeight: 0 } : { height: SANDBOX_FRAME_MAX_HEIGHT }}
         className={`${SANDBOX_FRAME_CLASS} overflow-auto`}
         // Unlike the docx/pptx frames this one is fully opaque (sandbox="", not
         // allow-same-origin) because srcdoc needs no parent access to render. That
@@ -344,7 +346,7 @@ export function ArtifactXlsxPreview({ objectUrl }: { objectUrl: string }) {
   );
 }
 
-export function ArtifactPptxPreview({ objectUrl }: { objectUrl: string }) {
+export function ArtifactPptxPreview({ objectUrl, fullHeight }: { objectUrl: string; fullHeight?: boolean }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(
     'loading',
@@ -391,7 +393,7 @@ export function ArtifactPptxPreview({ objectUrl }: { objectUrl: string }) {
   }, [objectUrl]);
 
   return (
-    <div>
+    <div className={fullHeight ? 'h-full' : undefined}>
       {status === 'loading' && (
         <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
           <Loader2 size={12} className="animate-spin" />
@@ -414,7 +416,7 @@ export function ArtifactPptxPreview({ objectUrl }: { objectUrl: string }) {
         // revealing it later makes the browser re-navigate it to about:blank, which
         // throws away everything preview() wrote into contentDocument — the preview
         // then renders blank. A div survives being unhidden; an iframe does not.
-        style={{ height: status === 'ready' ? frameHeight : 0 }}
+        style={{ height: status === 'ready' ? (fullHeight ? '100%' : frameHeight) : 0 }}
         className={`${SANDBOX_FRAME_CLASS} ${
           status === 'ready' ? 'border' : 'border-0'
         }`}
@@ -427,7 +429,9 @@ export function ArtifactTextPreview({
   loading,
   text,
   error,
+  fullHeight,
 }: {
+  fullHeight?: boolean;
   loading: boolean;
   text: string | null;
   error: string | null;
@@ -450,6 +454,7 @@ export function ArtifactTextPreview({
     );
   }
   if (text === null) return null;
+  if (fullHeight) return <pre className="p-4 text-xs leading-5 font-mono whitespace-pre">{text}</pre>;
   return (
     <ScrollArea
       scrollbars="both"

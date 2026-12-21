@@ -453,11 +453,11 @@ function OverviewPane({
 
       <div>
         <h2 className="mb-3 text-sm font-semibold text-[var(--foreground)]">
-          This Hub
+          This Explorer
         </h2>
         <DetailGrid
           rows={[
-            ['Source', 'Served live by this hub'],
+            ['Source', 'Served live by this Explorer'],
             ['Generated', formatTimestamp(metadata?.generated_at)],
             ['OpenAPI', metadata?.openapi_version ?? ''],
             ...liveSpecVersionRows(metadata?.versions),

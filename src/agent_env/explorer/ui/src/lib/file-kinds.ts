@@ -1,5 +1,5 @@
 /** Which previewer a file gets, from its name and, failing that, its stored content type. `classifyArtifact` is the
- *  run viewer's choice; `previewKindFor` is the Files view's, which adds JSON, tables, audio and video. */
+ *  run viewer's choice; `previewKindFor` is the Files view's, which also renders rich files. */
 
 export type ArtifactKind =
   'image' | 'text' | 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'other';
@@ -82,7 +82,7 @@ export function classifyArtifact(filename: string): ArtifactKind {
   return 'other';
 }
 
-export type PreviewKind = ArtifactKind | 'json' | 'table' | 'audio' | 'video';
+export type PreviewKind = ArtifactKind | 'json' | 'table' | 'audio' | 'video' | 'html' | 'markdown' | 'diff';
 
 export type TableFormat = 'csv' | 'tsv' | 'jsonl';
 
@@ -135,13 +135,19 @@ export function previewKindFor(
   contentType: string | null | undefined,
 ): PreviewKind {
   const ext = extensionOf(filename);
+  if (ext === 'html' || ext === 'htm') return 'html';
+  if (ext === 'md' || ext === 'markdown') return 'markdown';
+  if (ext === 'diff' || ext === 'patch') return 'diff';
   if (_TABLE_EXTS.has(ext)) return 'table';
   if (_AUDIO_EXTS.has(ext)) return 'audio';
   if (_VIDEO_EXTS.has(ext)) return 'video';
   if (ext === 'json') return 'json';
   const kind = classifyArtifact(filename);
-  if (kind !== 'other') return kind;
   const type = mediaType(contentType);
+  if (type === 'text/html') return 'html';
+  if (type === 'text/markdown') return 'markdown';
+  if (type === 'text/x-diff') return 'diff';
+  if (kind !== 'other') return kind;
   if (_TABLE_TYPES.has(type)) return 'table';
   if (type.startsWith('video/')) return 'video';
   if (type.startsWith('audio/')) return 'audio';
@@ -150,4 +156,13 @@ export function previewKindFor(
   if (type === 'application/pdf') return 'pdf';
   if (type.startsWith('text/')) return 'text';
   return 'other';
+}
+
+export function preferredFile(paths: string[]): string | null {
+  for (const pattern of [/^index\.html$/i, /^overview\.html$/i, /^reviewer_overview\.html$/i,
+    /^[^/]+\.html?$/i, /^prompt\.md$/i, /^readme\.md$/i]) {
+    const match = paths.find(path => pattern.test(path));
+    if (match) return match;
+  }
+  return null;
 }
