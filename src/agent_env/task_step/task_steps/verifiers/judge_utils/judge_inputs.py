@@ -97,7 +97,7 @@ class Uploads:
 
 class StagingRecorder:
     """A judge's sandbox, every file written into it with the run's scrubbed values redacted, as every record holds
-    them, and kept in its run's manifests (``manifests``, each entry the same in each): a file written as text stored by
+    them (a JSON file's as parsed values, so it stays JSON), and kept in its run's manifests (``manifests``, each entry the same in each): a file written as text stored by
     its sha256 too (``Uploads.put``), and one copied from a stored object named by that object's URL, unless the object
     is text holding a scrubbed value, which is written as its scrubbed text."""
 
@@ -108,7 +108,7 @@ class StagingRecorder:
         return getattr(self._sandbox, name)
 
     async def write_file_from_text(self, text: str, path: str, **kwargs: Any) -> Any:
-        text = self._uploads.secrets.scrub(text)
+        text = self._uploads.secrets.scrub_text(text)
         written = await self._sandbox.write_file_from_text(text, path, **kwargs)
         self._record({"path": path, **self._uploads.put(text.encode(), "text/plain; charset=utf-8")})
         return written

@@ -127,8 +127,8 @@ def build_context_update_ops(
       for prefix-extending writes (so concurrent appenders don't double-add);
       non-prefix mutations (reorder, pop, replacement) emit wholesale `$set`.
     - Redaction (`_REDACTED_KEYS`) applied at every emission point. The metadata is diffed as the record holds it,
-      the run's scrubbed values (`post.scrub`) redacted from its keys and values on both sides, so two keys that
-      scrub alike are one path; new prompt responses are written scrubbed.
+      its redacted keys stripped and then the run's scrubbed values (`post.scrub`) redacted from its keys and values
+      on both sides, so two keys that scrub alike are one path; new prompt responses are written scrubbed.
 
     Dict keys containing ``.`` or starting with ``$`` fall back to a
     wholesale ``$set`` of the nearest enclosing subtree (see ``_diff_dict``).
@@ -161,7 +161,7 @@ def build_context_update_ops(
         path = f"context.{name}"
         pre_v, post_v = getattr(pre_ctx, name), getattr(post, name)
         if path in _SCRUBBED:
-            pre_v, post_v = post.scrub(pre_v), post.scrub(post_v)
+            pre_v, post_v = post.scrub(strip_redacted_keys(pre_v)), post.scrub(strip_redacted_keys(post_v))
         _diff_dict(path, pre_v, post_v, ops)
 
     return ops

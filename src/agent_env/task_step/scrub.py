@@ -46,6 +46,20 @@ class ScrubRegistry:
         while there is none."""
         return self._secrets.scrub(value)
 
+    def scrub_text(self, text: str) -> str:
+        """``text`` with every scrubbed value redacted; a JSON object or array, or lines of them, redacted as parsed
+        values and written again, so a value inside a number can't leave it unparseable (the number stays as it is, as
+        in every record)."""
+        scrubbed = self.scrub(text)
+        if scrubbed == text:
+            return text
+        if (rows := _json_lines(text)) is not None:
+            return "\n".join(row if isinstance(row, str) else json.dumps(self.scrub(row), ensure_ascii=False)
+                             for row in rows)
+        if (document := _container(text)) is not None:
+            return json.dumps(self.scrub(document), ensure_ascii=False, indent=1)
+        return scrubbed
+
     def restore(self, stored: Any, live: Any) -> Any:
         """``stored``, a record of ``live``, with each part that is that part of ``live`` scrubbed taken from ``live``,
         unless it holds a marker two scrubbed strings of one length write, which could stand for either. Below a part
@@ -92,6 +106,26 @@ class ScrubRegistry:
 
     def __deepcopy__(self, memo: dict) -> ScrubRegistry:
         return self
+
+
+def _container(text: str) -> dict | list | None:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, (dict, list)) else None
+
+
+def _json_lines(text: str) -> list[Any] | None:
+    """``text``'s lines, each JSON object or array parsed and each blank one as it is, when every other line is one;
+    None otherwise, as for a document spread over lines."""
+    rows: list[Any] = []
+    for line in text.split("\n"):
+        row = line if not line.strip() else _container(line)
+        if row is None:
+            return None
+        rows.append(row)
+    return rows if any(not isinstance(row, str) for row in rows) else None
 
 
 def _forms(value: str) -> set[str]:

@@ -281,6 +281,28 @@ def test_two_keys_that_scrub_alike_are_one_path_so_the_completion_write_stays_va
         {f"context.metadata.by_token.{REDACTED}": 2, f"context.metadata.mixed.{REDACTED}.k": 2}, set())
 
 
+@pytest.mark.parametrize("seeded", [True, False])
+def test_a_value_that_spells_a_redacted_key_leaves_that_key_out_of_a_diff(seeded):
+    pre = None if seeded else TaskStepContext(metadata={"user_overrides": {}})
+    post = TaskStepContext(metadata={"user_overrides": {"litellm_api_key": "sk-other-0123456789", "kept": 1}})
+    post.scrub_registry.add("litellm_api_key", "API_TOKEN")
+
+    ops = build_context_update_ops(pre, post)
+
+    assert "sk-other" not in json.dumps(ops.to_journal_dict())
+    assert ops.sets == {"context.metadata.user_overrides.kept": 1}
+
+
+def test_scrub_text_keeps_json_lines_as_lines_and_other_text_as_text():
+    registry = ScrubRegistry()
+    registry.add(SECRET, "API_TOKEN")
+    untouched = '{"a": 1}\n'
+
+    assert registry.scrub_text(f'{{"a":"{SECRET}"}}\n\n[1,"{SECRET}"]\n') == f'{{"a": "{REDACTED}"}}\n\n[1, "{REDACTED}"]\n'
+    assert registry.scrub_text(f'"{SECRET}" and {{"a":1}}') == f'"{REDACTED}" and {{"a":1}}'
+    assert registry.scrub_text(untouched) is untouched
+
+
 @pytest.mark.parametrize("value", ["metadata", "prompt_responses", "context.metadata", "ontext.prompt_re"])
 def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as_it_is(value):
     pre = TaskStepContext(metadata={"set": {}}, prompt_responses=[])

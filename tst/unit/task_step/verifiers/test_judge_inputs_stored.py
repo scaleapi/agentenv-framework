@@ -208,6 +208,27 @@ async def test_a_value_the_run_scrubs_is_redacted_from_what_a_judge_reads_and_wh
 
 
 @pytest.mark.asyncio
+async def test_a_staged_json_file_holding_a_value_that_is_also_a_number_stays_json(store):
+    context = TaskStepContext()
+    context.scrub_registry.add("12345678", "ACCOUNT_PASSWORD")
+    judge = judge_usage.JudgeUsage(context, "verify")
+    sandbox = _Sandbox()
+    recorder = judge.recording(sandbox)
+
+    await recorder.write_file_from_text(json.dumps({"count": 12345678, "pin": "12345678"}, indent=2), "/tmp/run/a.json")
+    await recorder.write_file_from_text('{"count":12345678}\n{"pin":"12345678"}\n', "/tmp/run/events.jsonl")
+    await recorder.write_file_from_text("pin 12345678", "/tmp/run/note.txt")
+    await recorder.write_file_from_text("12345678", "/tmp/run/bare.txt")
+    await recorder.terminate()
+    await judge.settle()
+
+    files = sandbox.files
+    assert json.loads(files["/tmp/run/a.json"]) == {"count": 12345678, "pin": "[redacted:8]"}
+    assert files["/tmp/run/events.jsonl"] == '{"count": 12345678}\n{"pin": "[redacted:8]"}\n'
+    assert (files["/tmp/run/note.txt"], files["/tmp/run/bare.txt"]) == ("pin [redacted:8]", "[redacted:8]")
+
+
+@pytest.mark.asyncio
 async def test_a_judge_is_staged_an_objects_scrubbed_text_when_its_copy_cant_be_stored(monkeypatch):
     store = _using(monkeypatch, _Store(fail=b"[redacted:"))
     store.objects["trajectories/1.json"] = b'{"said": "sk-judge-0123456789"}'
