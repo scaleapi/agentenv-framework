@@ -28,6 +28,8 @@ from agent_env.env.envs.computer.utils.pinned import fetched
 RECIPE = Path(__file__).resolve().parents[4] / "computers" / "emulator" / "android"
 #: The script that boots the device once in the launcher and readies it for every deploy (``prepared``).
 PREPARE = RECIPE.parent / "prepare-android"
+#: How long reading one of Google's SDK manifests may take (``check_stable``).
+MANIFEST_TIMEOUT_S = 60
 
 
 def exported_base(image: str, into: Path) -> Path:
@@ -309,7 +311,7 @@ def check_stable(pins: EmulatorSdk, say: Callable[[str], None]) -> None:
         pin = getattr(pins, name)
         url = manifest_url(pin.url)
         if url not in manifests:
-            with urllib.request.urlopen(url, timeout=60) as response:
+            with urllib.request.urlopen(url, timeout=MANIFEST_TIMEOUT_S) as response:
                 manifests[url] = response.read()
         file_name = pin.url.rpartition("/")[2]
         listed = channel(manifests[url], file_name)
