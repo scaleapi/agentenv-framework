@@ -265,13 +265,24 @@ def test_a_key_that_holds_a_scrubbed_value_is_redacted_from_each_path_a_diff_wri
         {f"context.metadata.gone.{REDACTED}"})
 
 
-@pytest.mark.parametrize("value,grades", [
-    ("metadata", {"context.metadata.grades.[redacted:8]": 1}),
-    ("prompt_responses", {"context.metadata.grades.[redacted:16]": 1}),
-    ("context.metadata", {"context.metadata.grades": {"[redacted:16]": 1}}),
-    ("ontext.prompt_re", {"context.metadata.grades": {"[redacted:16]": 1}}),
-])
-def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as_it_is(value, grades):
+def test_two_keys_that_scrub_alike_are_one_path_so_the_completion_write_stays_valid():
+    other = "B" * len(SECRET)
+    pre = TaskStepContext(metadata={"by_token": {SECRET: 1}, "mixed": {}})
+    pre.scrub_registry.add(SECRET, "API_TOKEN")
+    pre.scrub_registry.add(other, "OTHER_TOKEN")
+    post = copy.deepcopy(pre)
+    post.metadata["by_token"] = {other: 2}
+    post.metadata["mixed"] = {SECRET: 1, other: {"k": 2}}
+
+    spec = build_context_update_ops(pre, post).to_update_spec()
+
+    spec.validate()
+    assert (spec.set, spec.unset) == (
+        {f"context.metadata.by_token.{REDACTED}": 2, f"context.metadata.mixed.{REDACTED}.k": 2}, set())
+
+
+@pytest.mark.parametrize("value", ["metadata", "prompt_responses", "context.metadata", "ontext.prompt_re"])
+def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as_it_is(value):
     pre = TaskStepContext(metadata={"set": {}}, prompt_responses=[])
     post = copy.deepcopy(pre)
     post.scrub_registry.add(value, "API_TOKEN")
@@ -281,7 +292,8 @@ def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as
 
     ops = build_context_update_ops(pre, post)
 
-    assert ops.sets == {"context.metadata.set.k": f"[redacted:{len(value)}]", **grades}
+    assert ops.sets == {
+        "context.metadata.set.k": f"[redacted:{len(value)}]", f"context.metadata.grades.[redacted:{len(value)}]": 1}
     assert [*ops.add_to_sets] == ["context.prompt_responses"]
 
 

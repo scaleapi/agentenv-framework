@@ -126,8 +126,9 @@ def build_context_update_ops(
       parent don't overwrite each other. Lists inside dicts use `$addToSet`
       for prefix-extending writes (so concurrent appenders don't double-add);
       non-prefix mutations (reorder, pop, replacement) emit wholesale `$set`.
-    - Redaction (`_REDACTED_KEYS`) applied at every emission point, and the run's scrubbed values
-      (`post.scrub`) redacted from what it writes to the metadata and the prompt responses.
+    - Redaction (`_REDACTED_KEYS`) applied at every emission point. The metadata is diffed as the record holds it,
+      the run's scrubbed values (`post.scrub`) redacted from its keys and values on both sides, so two keys that
+      scrub alike are one path; new prompt responses are written scrubbed.
 
     Dict keys containing ``.`` or starting with ``$`` fall back to a
     wholesale ``$set`` of the nearest enclosing subtree (see ``_diff_dict``).
@@ -152,25 +153,18 @@ def build_context_update_ops(
         candidates = post_items[len(pre_items):] if _is_prefix(pre_items, post_items) else post_items
         new_items = [x for x in candidates if x not in pre_items]
         if new_items:
-            ops.add_to_sets[f"context.{name}"] = [_stored(x) for x in new_items]
+            path = f"context.{name}"
+            items = [_stored(x) for x in new_items]
+            ops.add_to_sets[path] = post.scrub(items) if path in _SCRUBBED else items
 
     for name in _FIELDS.dicts:
-        _diff_dict(f"context.{name}", getattr(pre_ctx, name), getattr(post, name), ops)
+        path = f"context.{name}"
+        pre_v, post_v = getattr(pre_ctx, name), getattr(post, name)
+        if path in _SCRUBBED:
+            pre_v, post_v = post.scrub(pre_v), post.scrub(post_v)
+        _diff_dict(path, pre_v, post_v, ops)
 
-    ops.sets = dict(_scrubbed(post, path, value) for path, value in ops.sets.items())
-    ops.add_to_sets = dict(_scrubbed(post, path, items) for path, items in ops.add_to_sets.items())
-    ops.unsets = {_scrubbed(post, path, None)[0] for path in ops.unsets}
     return ops
-
-
-def _scrubbed(context: TaskStepContext, path: str, value: Any) -> tuple[str, Any]:
-    """A write's path and value with ``context``'s scrubbed values redacted, and each key of the path below its field,
-    since a mapping key that holds one is a segment of it; a key holding ``.`` never is, as its parent is set whole."""
-    field = next((f for f in _SCRUBBED if path == f or path.startswith(f"{f}.")), None)
-    if field is None:
-        return path, value
-    keys = path[len(field) + 1:].split(".") if path != field else []
-    return ".".join([field, *map(context.scrub, keys)]), context.scrub(value)
 
 
 def _stored(item: Any) -> Any:
