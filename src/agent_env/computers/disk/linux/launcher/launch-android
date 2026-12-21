@@ -50,6 +50,10 @@ run=$android/run
 adb_socket=$run/adb.sock
 serial="emulator-5554"
 snapshot=clean  # android_emulator.SNAPSHOT
+# How long Android may take to boot from the snapshot, which loads in seconds, before a cold boot is tried instead: short,
+# so a cold boot still starts well inside the 300 s a deploy waits for it (boot.READY_FLOORS_S); and cold.
+snapshot_wait_s=60
+cold_wait_s=360
 mcp_port=""
 for port in ${VM_PORTS:-}; do
     mcp_port=$((port + 10000))
@@ -157,7 +161,7 @@ boot_device() {
     local status=0
     local cold_boot_status=0
     if [ -d "$ro/composed/avd/snapshots/$snapshot" ]; then
-        start_device snapshot 60 || status=$?
+        start_device snapshot "$snapshot_wait_s" || status=$?
 
         if [ "$status" -eq 0 ]; then
 
@@ -171,9 +175,9 @@ boot_device() {
         fi
     fi
 
-    start_device cold 360 || cold_boot_status=$?
+    start_device cold "$cold_wait_s" || cold_boot_status=$?
     if [ "$cold_boot_status" -eq 2 ]; then
-        echo "launch: Android didn't finish booting within 6 minutes, so the computer is stopped" >&2
+        echo "launch: Android didn't finish booting within $cold_wait_s s, so the computer is stopped" >&2
         exit 1
     fi
 }
