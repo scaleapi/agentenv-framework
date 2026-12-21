@@ -16,6 +16,7 @@ import pytest
 
 from agent_env.config.model import ModelConfig, resolve_model
 from agent_env.openenv.reward import reward_of
+from agent_env.store import get_config
 from agent_env.task import Task
 from agent_env.task.task import substitute_seed_in_steps
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext, VerifierNotPassingError
@@ -43,7 +44,7 @@ from tst.unit.task_step.test_deploy_user_sim_agent import HANNAH, _Deploy
 from tst.unit.task_step.test_deploy_user_sim_agent import _step as _deploy_step
 from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _context as _chat_context
 from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _step as _chat_step
-from tst.unit.task_step.test_prompt_agent_built_in_user_sim import said
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _OFFERS_ATIF, _offering, _trajectory_reads, said
 from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, text
 from tst.util.config import install_model_config
 
@@ -680,6 +681,33 @@ async def test_on_a_chat_run_the_judge_reads_each_stored_read_and_the_prompt_it_
     assert (entry["run_kind"], entry["user_sim"], entry["instructions"]["matches"]) == ("prompt_agent", "hannah", True)
     assert _verdicts(entry)["style"] == "fail" and entry["user_sim_error"]["value"] == "no"
     assert entry["graded_turns"] == [1, 2] and ctx.prompt_responses[-1].error_type is None
+
+
+@pytest.mark.usefixtures("local_stores")
+@pytest.mark.asyncio
+async def test_a_chat_run_s_user_sim_trajectories_never_reach_the_judge(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one"), text("draft two"), text("glad to help")],
+                        USER: [said("reply", "make it shorter", "D1"), said("done", "perfect, thanks!")]})
+    _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    await _chat_step().execute(ctx)
+    with_copies = FakeModel()
+    await _step(with_copies, monkeypatch).execute(ctx)
+
+    store = get_config().get_object_store()
+    for n, summary in enumerate(ctx.metadata["user_sim_reads"]["talk"]):
+        full = usj.load_stored(summary["object_url"])
+        for read in (summary, full):
+            read["user_sim_trajectory_urls"] = [f"file:///native-{n}.json"]
+            del read["user_sim_trajectories"]
+        summary["object_url"] = store.put(f"stripped/read-{n}.json", json.dumps(full).encode(),
+                                          content_type="application/json")
+    without = FakeModel()
+    await _step(without, monkeypatch).execute(ctx)
+
+    assert [c["prompt"] for c in without.calls] == [c["prompt"] for c in with_copies.calls]
+    assert [(c["system"], c["cached_prefix"]) for c in without.calls] == [
+        (c["system"], c["cached_prefix"]) for c in with_copies.calls]
 
 
 @pytest.mark.usefixtures("local_stores")
