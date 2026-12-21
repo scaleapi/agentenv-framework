@@ -4,7 +4,9 @@ percent-encoded, when it has 8 characters or more. The run's live context holds 
 
 from __future__ import annotations
 
+import json
 from typing import Any, TypeVar
+from urllib.parse import quote
 
 from agentenv_protocol.a2a_agent import Secrets
 
@@ -20,13 +22,19 @@ class ScrubRegistry:
     def __init__(self) -> None:
         self._secrets = Secrets()
         self._held = False
+        self._forms: dict[str, set[str]] = {}
+        self._shared: set[str] = set()
 
     def add(self, value: str, *names: str | int) -> None:
         """Scrub ``value`` from now on when one of ``names``, the variable it was read from or the key it was given
         under, looks secret."""
         if any(isinstance(name, str) and is_secret_key(name) for name in names):
             self._secrets.add(value, source="a template", warn=False)
-            self._held = self._held or self._secrets.scrub(value) != value
+            if self._secrets.scrub(value) != value:
+                self._held = True
+                for form in _forms(value):
+                    self._forms.setdefault(f"[redacted:{len(form)}]", set()).add(form)
+                self._shared = {marker for marker, forms in self._forms.items() if len(forms) > 1}
 
     @property
     def held(self) -> bool:
@@ -43,13 +51,14 @@ class ScrubRegistry:
         return self.scrub(body.decode()).encode() if self._held else body
 
     def restore(self, stored: Any, live: Any) -> Any:
-        """``stored``, a record of ``live``, with each part that is that part of ``live`` scrubbed taken from ``live``.
-        Below a part the record changed, a mapping's key is matched to the one key of ``live`` that scrubs to it, none
-        when two do, and a list's item to an item of ``live`` that scrubs to it; what matches nothing stays as the
+        """``stored``, a record of ``live``, with each part that is that part of ``live`` scrubbed taken from ``live``,
+        unless it holds a marker two scrubbed strings of one length write, which could stand for either. Below a part
+        the record changed, a mapping's key is matched to the one key of ``live`` that scrubs to it, none when two do,
+        and a list's item to an item of ``live`` that scrubs to it, by the same rule; what matches nothing stays as the
         record has it."""
         if not self._held:
             return stored
-        if self.scrub(live) == stored:
+        if self.scrub(live) == stored and not self._shares(stored):
             return live
         if isinstance(stored, dict) and isinstance(live, dict):
             keys: dict[Any, list[Any]] = {}
@@ -57,7 +66,7 @@ class ScrubRegistry:
                 keys.setdefault(self.scrub(key), []).append(key)
             out: dict[Any, Any] = {}
             for key, value in stored.items():
-                match = keys.get(key, [])
+                match = [] if self._shares(key) else keys.get(key, [])
                 if len(match) == 1:
                     out[match[0]] = self.restore(value, live[match[0]])
                 else:
@@ -67,10 +76,29 @@ class ScrubRegistry:
             pool = [(self.scrub(item), item) for item in live]
             items = []
             for item in stored:
-                at = next((i for i, (scrubbed, _) in enumerate(pool) if scrubbed == item), None)
+                at = None if self._shares(item) else next(
+                    (i for i, (scrubbed, _) in enumerate(pool) if scrubbed == item), None)
                 items.append(item if at is None else pool.pop(at)[1])
             return items
         return stored
 
+    def _shares(self, part: Any) -> bool:
+        """Whether ``part`` holds a marker that two scrubbed strings of one length write."""
+        if not self._shared:
+            return False
+        if isinstance(part, str):
+            return any(marker in part for marker in self._shared)
+        if isinstance(part, dict):
+            return any(self._shares(key) or self._shares(value) for key, value in part.items())
+        if isinstance(part, list):
+            return any(self._shares(item) for item in part)
+        return False
+
     def __deepcopy__(self, memo: dict) -> ScrubRegistry:
         return self
+
+
+def _forms(value: str) -> set[str]:
+    """The strings ``Secrets`` scrubs for ``value``: raw, JSON-escaped with and without ASCII escapes, and
+    percent-encoded."""
+    return {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], quote(value, safe="")}

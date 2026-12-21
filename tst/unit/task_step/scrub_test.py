@@ -97,6 +97,25 @@ class _Reader(TaskStep):
         return cls(**cls._base_from_dict(data), failures=data.get("failures", 0))
 
 
+class _Overwriter(TaskStep):
+    """A step that keeps what it reads of ``early``'s metadata entry on each run, and on its first run writes the host's
+    ``SCRUB_OTHER`` over it and fails."""
+
+    type = "test_overwriter"
+
+    def __init__(self, id: str, version: int | None = None, depends_on: list | None = None,
+                 fail_task_on_error: bool = True, retry_config: RetryConfig | None = None):
+        super().__init__(id, version, depends_on, fail_task_on_error, retry_config)
+        self.seen = []
+
+    async def execute(self, context: TaskStepContext) -> TaskStepContext:
+        self.seen.append(context.metadata["said"]["early"])
+        if len(self.seen) == 1:
+            context.metadata["said"]["early"] = f"early saw {os.environ['SCRUB_OTHER']}"
+            raise RuntimeError("not yet")
+        return context
+
+
 @pytest.fixture
 def store(tmp_path):
     doc = LocalSqliteDocumentStore(str(tmp_path / "instances.db"))
@@ -373,16 +392,46 @@ def test_restore_takes_each_part_a_record_holds_unchanged_from_the_live_context(
 
 
 def test_restore_leaves_a_key_two_live_keys_scrub_to_as_the_record_has_it_where_the_record_changed_their_mapping():
-    other = "sk-other-0123456789"
     registry = ScrubRegistry()
     registry.add(SECRET, "API_TOKEN")
-    registry.add(other, "API_TOKEN")
-    live = {SECRET: 1, other: 2, "n": 3}
+    live = {SECRET: 1, REDACTED: 2, "n": 3}
 
     assert registry.restore(registry.scrub(live), live) is live
     assert registry.restore({REDACTED: 2, "n": 4}, live) == {REDACTED: 2, "n": 4}
     stored = {"said": REDACTED}
     assert ScrubRegistry().restore(stored, {"said": SECRET}) is stored
+
+
+@pytest.mark.asyncio
+async def test_a_retried_span_reads_a_marker_where_the_failed_run_wrote_another_value_of_the_same_length(store, tmp_path,
+                                                                                                       monkeypatch):
+    other = "sk-other-0123456789"
+    monkeypatch.setenv("SCRUB_TOKEN", SECRET)
+    monkeypatch.setenv("SCRUB_OTHER", other)
+    templated = _Templated("t", env={"API_TOKEN": "${env:SCRUB_TOKEN}", "OTHER_TOKEN": "${env:SCRUB_OTHER}"})
+    overwriter = _Overwriter("over", retry_config=RetryConfig(retry_from_step_id="over", max_retries=1))
+
+    await Task(id="t", version=1, steps=[templated, _Leaky("early"), overwriter]).run(context=TaskStepContext())
+
+    assert overwriter.seen == [f"early saw {SECRET}", f"early saw {REDACTED}"]
+
+
+def test_restore_leaves_a_marker_two_scrubbed_strings_of_one_length_write_as_the_record_has_it():
+    other, longer = "sk-other-0123456789", "sk-longer-0123456789"
+    registry = ScrubRegistry()
+    for value in (SECRET, other, longer):
+        registry.add(value, "API_TOKEN")
+    live = {"x": f"now {other}", "y": f"saw {longer}", "l": [other, "b"], "k": {other: 3}, other: 1, longer: 2}
+    stored = registry.scrub({**live, "x": f"now {SECRET}", "l": [SECRET, "b"], "k": {SECRET: 3}, SECRET: 1})
+
+    assert registry.restore(stored, live) == {"x": f"now {REDACTED}", "y": f"saw {longer}", "l": [REDACTED, "b"],
+                                              "k": {REDACTED: 3}, REDACTED: 1, longer: 2}
+    accented = ScrubRegistry()
+    accented.add("sk-\u00e9-0123456789", "API_TOKEN")
+    escaped, encoded = json.dumps("sk-\u00e9-0123456789")[1:-1], quote("sk-\u00e9-0123456789", safe="")
+    assert len(escaped) == len(encoded)
+    stored = accented.scrub({"x": encoded})
+    assert accented.restore(stored, {"x": escaped}) == stored
 
 
 def test_the_deployed_envs_agents_and_sandboxes_are_recorded_as_they_are():

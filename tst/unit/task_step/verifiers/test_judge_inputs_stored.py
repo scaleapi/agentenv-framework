@@ -195,7 +195,8 @@ async def test_a_value_the_run_scrubs_is_redacted_from_what_a_judge_reads_and_wh
     await judge.settle()
 
     copy = judge.staged[1]
-    assert sandbox.files == {"/tmp/run/turn_01.json": "saw [redacted:19]", "/tmp/run/turn_02.json": copy["object_url"],
+    assert sandbox.files == {"/tmp/run/turn_01.json": "saw [redacted:19]",
+                             "/tmp/run/turn_02.json": '{"said": "[redacted:19]"}',
                              "/tmp/run/turn_03.json": "mem://trajectories/2.json",
                              "/tmp/run/frame.png": "mem://frames/1.png"}
     assert _opened(store, copy) == {"said": "[redacted:19]"}
@@ -204,6 +205,23 @@ async def test_a_value_the_run_scrubs_is_redacted_from_what_a_judge_reads_and_wh
     assert store.objects[judge.staged[0]["object_url"].removeprefix("mem://")] == b"saw [redacted:19]"
     holding = [key for key, data in store.objects.items() if b"sk-judge" in data]
     assert holding == ["trajectories/1.json", "frames/1.png"]
+
+
+@pytest.mark.asyncio
+async def test_a_judge_is_staged_an_objects_scrubbed_text_when_its_copy_cant_be_stored(monkeypatch):
+    store = _using(monkeypatch, _Store(fail=b"[redacted:"))
+    store.objects["trajectories/1.json"] = b'{"said": "sk-judge-0123456789"}'
+    context = TaskStepContext()
+    context.scrub_registry.add("sk-judge-0123456789", "API_TOKEN")
+    judge = judge_usage.JudgeUsage(context, "verify")
+    sandbox = _Sandbox()
+
+    await judge.recording(sandbox).write_file_from_object("mem://trajectories/1.json", "/tmp/run/turn_01.json")
+    await judge.settle()
+
+    assert sandbox.files == {"/tmp/run/turn_01.json": '{"said": "[redacted:19]"}'}
+    [entry] = judge.staged
+    assert "object_url" not in entry and entry["input_error"] == "ConnectionError: store unreachable"
 
 
 @pytest.mark.asyncio

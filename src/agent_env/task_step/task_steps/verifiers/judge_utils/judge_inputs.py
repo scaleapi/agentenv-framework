@@ -56,12 +56,6 @@ class Uploads:
             self._tasks[digest] = task
         return {"object_url": url, "bytes": len(data), "sha256": digest}
 
-    async def stored(self, data: bytes, content_type: str) -> dict[str, Any]:
-        """``put``, once it is stored, for a body a judge's sandbox fetches next; raises when it couldn't be."""
-        ref = self.put(data, content_type)
-        await asyncio.shield(self._tasks[ref["sha256"]])
-        return ref
-
     async def put_json(self, body: Any) -> dict[str, Any]:
         """``body`` as JSON (``put``), encoded and hashed off the event loop, since a call's input may be tens of MB."""
         data, digest = await asyncio.to_thread(_encoded, self.secrets.scrub(body))
@@ -104,8 +98,8 @@ class Uploads:
 class StagingRecorder:
     """A judge's sandbox, every file written into it with the run's scrubbed values redacted, as every record holds
     them, and kept in its run's manifests (``manifests``, each entry the same in each): a file written as text stored by
-    its sha256 too (``Uploads.put``), one copied from a stored object named by that object's URL, or by its scrubbed
-    copy's when the object is text holding a scrubbed value."""
+    its sha256 too (``Uploads.put``), and one copied from a stored object named by that object's URL, unless the object
+    is text holding a scrubbed value, which is written as its scrubbed text."""
 
     def __init__(self, sandbox: Any, manifests: tuple[list[dict[str, Any]], ...], uploads: Uploads) -> None:
         self._sandbox, self._manifests, self._uploads = sandbox, manifests, uploads
@@ -120,23 +114,21 @@ class StagingRecorder:
         return written
 
     async def write_file_from_object(self, object_url: str, path: str, **kwargs: Any) -> Any:
-        entry: dict[str, Any] = {"object_url": object_url}
-        if self._uploads.secrets.held and (scrubbed := await self._scrubbed_copy(object_url)) is not None:
-            entry = scrubbed
-        written = await self._sandbox.write_file_from_object(entry["object_url"], path, **kwargs)
-        self._record({"path": path, **entry})
+        if self._uploads.secrets.held and (text := await self._held_text(object_url)) is not None:
+            return await self.write_file_from_text(text, path, **kwargs)
+        written = await self._sandbox.write_file_from_object(object_url, path, **kwargs)
+        self._record({"path": path, "object_url": object_url})
         return written
 
-    async def _scrubbed_copy(self, object_url: str) -> Optional[dict[str, Any]]:
-        """The stored object's scrubbed copy, stored by its sha256; None when the object isn't UTF-8 text, as a frame
-        isn't, or holds no scrubbed value."""
+    async def _held_text(self, object_url: str) -> Optional[str]:
+        """The stored object's text when it holds a scrubbed value; None when it isn't UTF-8 text, as a frame isn't, or
+        holds none."""
         data = await asyncio.to_thread(lambda: get_config().get_object_store_at(object_url).get(object_url))
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             return None
-        scrubbed = self._uploads.secrets.scrub(text)
-        return None if scrubbed == text else await self._uploads.stored(scrubbed.encode(), "text/plain; charset=utf-8")
+        return None if self._uploads.secrets.scrub(text) == text else text
 
     def _record(self, entry: dict[str, Any]) -> None:
         for manifest in self._manifests:
