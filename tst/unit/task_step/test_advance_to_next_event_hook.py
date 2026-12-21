@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -272,13 +271,20 @@ async def test_triggers_still_firing_at_the_settle_timeout_end_the_run_saying_so
 
 
 def _servers(gateway, monkeypatch) -> SimpleNamespace:
-    """The gateway's backing servers reporting the activity set on the result (``running`` labels, ``release_at``),
-    which also keeps the virtual time of each read."""
-    servers = SimpleNamespace(running=[], release_at=None, read_at=[])
+    """The gateway's backing servers reporting the activity set on the result (``running`` labels, and the wakes its
+    ``items`` server declares for later), which also keeps the virtual time of each read and of each wake sent
+    (``woken``); ``on_wake`` is what the server does when woken."""
+    servers = SimpleNamespace(running=[], declared=[], read_at=[], woken=[], on_wake=lambda: None)
+
+    async def send_wake(url, entry, headers=None):
+        servers.woken.append(gateway._clock.read()["virtual_time"])
+        servers.on_wake()
+
+    monkeypatch.setattr(gw_mod, "send_wake", send_wake)
 
     async def read(*_):
         servers.read_at.append(gateway._clock.read()["virtual_time"])
-        return Activity(running=list(servers.running), release_at=servers.release_at)
+        return Activity(running=list(servers.running), declared=[("items", "http://items", "http://items/wake", list(servers.declared))] if servers.declared else [])
 
     monkeypatch.setattr(gateway._server_activity, "read", read)
     return servers
@@ -297,26 +303,27 @@ async def test_work_under_way_holds_the_clock_until_it_ends(hook, gateway, monke
     assert gateway._clock.read()["virtual_time"] == "2026-03-02T08:10:00Z"
 
 
+def _wake(at: str) -> dict:
+    return {"key": at, "at": at}
+
+
 @pytest.mark.asyncio
-async def test_a_release_the_clock_reaches_between_reads_keeps_the_conversation_open(hook, gateway, monkeypatch):
+async def test_what_a_server_sends_when_woken_between_reads_still_wakes_the_agent(
+        hook, gateway, monkeypatch):
     servers = _servers(gateway, monkeypatch)
-    servers.release_at = datetime(2026, 3, 2, 8, 10, tzinfo=timezone.utc)
+    servers.declared = [_wake("2026-03-02T08:10:00Z")]
+    servers.on_wake = lambda: gateway._notifications.notify("Build", "unit tests passed")
     read = gateway._server_activity.read
 
-    async def read_then_reach_the_release(*args):
+    async def read_then_reach_the_call(*args):
         activity = await read(*args)
         if len(servers.read_at) == 2:  # the first read is the settle before the loop
             gateway._clock.advance("2026-03-02T08:11:00Z")
         return activity
 
-    monkeypatch.setattr(gateway._server_activity, "read", read_then_reach_the_release)
-    woken = asyncio.create_task(hook.post_turn(_turn(hook, _context()), {}))
-    await asyncio.sleep(0.1)
-    assert not woken.done()
-    gateway._notifications.schedule("see what the release did", at="2026-03-02T08:20:00Z")
-    servers.release_at = None
-    assert await woken == {"message": []}
-    assert gateway._clock.read()["virtual_time"] == "2026-03-02T08:20:00Z"
+    monkeypatch.setattr(gateway._server_activity, "read", read_then_reach_the_call)
+    assert await hook.post_turn(_turn(hook, _context()), {}) == {"message": []}
+    assert len(servers.woken) == 1
 
 
 @pytest.mark.asyncio
@@ -367,6 +374,25 @@ async def test_what_work_sends_as_it_ends_between_two_of_the_hook_s_reads_still_
 
 
 @pytest.mark.asyncio
+async def test_a_trigger_set_off_as_work_ends_finishes_before_the_conversation_can_end(hook, gateway, monkeypatch):
+    async def slow_check(check, ctx=None, role=None):
+        await asyncio.sleep(0.3)
+        return True
+
+    monkeypatch.setattr(gateway._trigger_engine, "_run_check", slow_check)
+    _register(gateway, {"id": "built", "when": {"type": "state", "check": {"tool": "items_list", "predicate": {"exists": True}}},
+                        "actions": [{"type": "notify", "channel": "Build", "text": "unit tests passed"}]})
+    servers = _servers(gateway, monkeypatch)
+    servers.running = ["build: unit tests"]
+    ended = asyncio.create_task(hook.post_turn(_turn(hook, _context()), {}))
+    await asyncio.sleep(0.1)
+    assert not ended.done()
+    gateway._trigger_engine.on_tool_call("default", "build_finish", {}, CallToolResult(content=[], isError=False))
+    servers.running = []
+    assert await ended == {"message": []}
+
+
+@pytest.mark.asyncio
 async def test_with_nothing_scheduled_the_conversation_ends_at_the_work_timeout_naming_the_work(hook, gateway, monkeypatch):
     _servers(gateway, monkeypatch).running = ["build: unit tests"]
     context = _context()
@@ -376,16 +402,12 @@ async def test_with_nothing_scheduled_the_conversation_ends_at_the_work_timeout_
 
 
 @pytest.mark.asyncio
-async def test_a_held_release_on_the_way_is_a_stop_of_its_own(hook, gateway, monkeypatch):
+async def test_a_server_is_woken_at_the_time_it_declares_on_the_way(hook, gateway, monkeypatch):
     gateway._notifications.schedule("see if the build passed", at="2026-03-02T08:10:00Z")
     servers = _servers(gateway, monkeypatch)
-    servers.release_at = datetime(2026, 3, 2, 8, 5, tzinfo=timezone.utc)
-    woken = asyncio.create_task(hook.post_turn(_turn(hook, _context()), {}))
-    while "2026-03-02T08:05:00Z" not in servers.read_at:
-        await asyncio.sleep(0.01)
-    assert not woken.done()  # reached, the release is at work until its server drops it
-    servers.release_at = None
-    assert await woken == {"message": []}
+    servers.declared = [_wake("2026-03-02T08:05:00Z")]
+    assert await hook.post_turn(_turn(hook, _context()), {}) == {"message": []}
+    assert servers.woken == ["2026-03-02T08:05:00Z"]
     assert gateway._clock.read()["virtual_time"] == "2026-03-02T08:10:00Z"
 
 

@@ -341,3 +341,45 @@ async def test_work_a_server_has_under_way_ends_before_the_clock_jumps(hook, gat
 
 async def _no_trigger():
     return None
+
+
+def _first_turn(hook) -> Turn:
+    return Turn(context=_context(), step_id="week", hook=PostTurnHook("next-env-event", None, {}, hook.post_turn),
+                answer=_Answer(None, _no_trigger), number=1, last=False, agent_reply="ok",
+                agent_parts=[{"kind": "text", "text": "ok"}])
+
+
+@pytest.mark.asyncio
+async def test_work_that_outlasts_the_settle_wait_is_jumped_past(hook, gateway, monkeypatch):
+    _register(gateway, {"id": "w-1", "when": {"type": "time", "at": "2026-03-03T09:00:00Z"},
+                        "actions": _add("rug listed")})
+
+    async def read(*_):
+        return Activity(running=["build: unit tests"])
+
+    monkeypatch.setattr(gateway._server_activity, "read", read)
+    assert await hook.post_turn(_first_turn(hook), {"settle_timeout_seconds": 0.05}) == _nudge("2026-03-03T09:00:00Z")
+
+
+@pytest.mark.asyncio
+async def test_work_that_begins_after_the_settle_gets_a_wait_of_its_own(hook, gateway, monkeypatch):
+    _register(gateway, {"id": "w-1", "when": {"type": "time", "at": "2026-03-03T09:00:00Z"},
+                        "actions": _add("rug listed")})
+    running: list[str] = []
+    advance = hook._advance
+
+    async def advance_as_work_begins(env, target, past_work=False):
+        if not past_work and not running and gateway._clock.read()["virtual_time"] == MONDAY:
+            running.append("build: unit tests")
+        return await advance(env, target, past_work)
+
+    async def read(*_):
+        return Activity(running=list(running))
+
+    monkeypatch.setattr(gateway._server_activity, "read", read)
+    monkeypatch.setattr(hook, "_advance", advance_as_work_begins)
+    decided = asyncio.create_task(hook.post_turn(_first_turn(hook), {}))
+    await asyncio.sleep(0.1)
+    assert not decided.done() and gateway._clock.read()["virtual_time"] == MONDAY
+    running.clear()
+    assert await decided == _nudge("2026-03-03T09:00:00Z")

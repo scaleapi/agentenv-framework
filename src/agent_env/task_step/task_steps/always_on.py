@@ -156,6 +156,7 @@ from agent_env.env.gateway.constants import (
     EXT_STATE_URI,
     EXT_TRIGGERS_URI,
     EXT_USER_CHAT_URI,
+    clock_refused_for_work,
     due_deferred_calls,
 )
 from agent_env.config.model import ModelRole, run_model
@@ -1035,6 +1036,30 @@ class _Run:
         envs = await self._armed()
         return (await _call(envs[0], EXT_CLOCK_URI, "state")).get("virtual_seconds_per_real_second") if envs else None
 
+    async def _advance_env(self, env, target: datetime) -> None:
+        """Move one env's clock to ``target``. A clock refuses to jump past work a backing server has under way (a
+        build), so real time passes until it ends, for at most ``settle_timeout_seconds``; then the clock jumps
+        anyway and the log says what it passed."""
+        give_up, past_work = time.monotonic() + self.step.settle_timeout_seconds, False
+        while True:
+            try:
+                await _call(env, EXT_CLOCK_URI, "advance",
+                            {"virtual_time": _iso(target), **({"past_work": True} if past_work else {})}, attempts=2)
+                return
+            except Exception as e:
+                work = clock_refused_for_work(e)
+                if not work or past_work:
+                    state = await _call(env, EXT_CLOCK_URI, "state")
+                    if not (state.get("armed") and _utc(state["virtual_time"]) >= target):
+                        raise
+                    return
+                if time.monotonic() >= give_up:
+                    past_work = True
+                    self.log("jumped_past_work", env_id=env.env_id, to=_iso(target), still_at_work=work)
+                else:
+                    self.ctx.heartbeat()
+                    await asyncio.sleep(POLL_SECONDS)
+
     async def advance(self, target: datetime, reason: str) -> None:
         before = await self.now()
         if target <= before:
@@ -1044,12 +1069,7 @@ class _Run:
             raise RuntimeError(f"always_on: can't move the task's clock to {_iso(target)} ({reason}): no env's clock "
                                "is armed")
         for env in armed:
-            try:
-                await _call(env, EXT_CLOCK_URI, "advance", {"virtual_time": _iso(target)}, attempts=2)
-            except Exception:
-                state = await _call(env, EXT_CLOCK_URI, "state")
-                if not (state.get("armed") and _utc(state["virtual_time"]) >= target):
-                    raise
+            await self._advance_env(env, target)
         stuck = await self.settle()
         self.clock_jumps += 1
         self.jumps_in_gap += 1
@@ -2362,6 +2382,8 @@ async def _call(env, uri: str, method: str, params: Optional[dict] = None, *, at
         except EnvCapabilityUnsupported:
             raise
         except Exception as e:
+            if clock_refused_for_work(e):  # an answer, not a failure: the caller waits for the work
+                raise
             last = e
             if attempt + 1 < attempts:
                 logger.warning(f"always_on: {method} on {getattr(env, 'env_id', env)} failed ({type(e).__name__}: "

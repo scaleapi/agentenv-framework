@@ -26,10 +26,11 @@ recorded as `triggers_still_firing`, if triggers are still running when `settle_
 than treat unfinished work as nothing left to happen. Envs whose clock was never armed are left out.
 
 The clock doesn't jump past work that takes real time. While a backing server reports work under way through
-`urn:agentenv:activity/v1` (a build that is running), the hook lets real time pass instead: a clock that runs reaches
-what is due by itself, and a frozen one waits for the work to end. Work a server holds for a later time is a stop on
-the way, like any other world event. So a clock that runs at real speed can stand behind servers that do real work,
-and the agent still doesn't wait out the idle time: it schedules a check, ends its turn, and is woken at that time.
+`urn:agentenv:activity/v1` (a build that is running), the gateway's clock refuses an advance, and the hook lets real
+time pass instead: a clock that runs reaches what is due by itself, and a frozen one waits for the work to end. A
+server that has something to do at a later time declares a wake for it, which is a stop on the way like any other
+world event. So a clock that runs at real speed can stand behind servers that do real work, and the agent still
+doesn't wait out the idle time: it schedules a check, ends its turn, and is woken at that time.
 
 Reference the hook from a `prompt_agent` step, after `sync_env_clock` (frozen: `virtual_seconds_per_real_second: 0`)
 and `configure_scheduled_checks` (`"roles": ["default"]`). Delivered lines, the person's included, are labelled in
@@ -53,7 +54,7 @@ Its params, all optional:
 - `settle_timeout_seconds`: how long to wait for triggers to settle before ending the run, 300 by default.
 - `max_jumps_per_turn`: silent world events it may pass between two wakes, 500 by default.
 - `work_timeout_seconds`: how long, in real time, it lets work under way keep the clock from jumping, and the
-  conversation from ending, in one turn before it goes on anyway, 600 by default.
+  conversation from ending, in one turn before it has the clock jump anyway (`past_work`), 600 by default.
 
 `max_conversation_turns` caps the wakes. The env needs a gateway with clock/v1 `advance` and notifications/v1. A hook
 runs in the control-plane process with the trust of an `env_outcome_verifier` script.

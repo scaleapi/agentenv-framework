@@ -120,8 +120,9 @@ def test_the_card_offers_advance():
     clock_ext = next(e for e in GATEWAY_EXTENSIONS if e["uri"] == EXT_CLOCK_URI)
     assert clock_ext["params"]["methods"]["advance"] == {
         "method": "PUT", "endpoint": "/clock/advance",
-        "request": {"type": "object", "properties": {"virtual_time": {"type": "string"}, "wait_followers_s": {
-            "type": "number", "minimum": 0, "maximum": 30.0}}, "required": ["virtual_time"]}}
+        "request": {"type": "object", "properties": {"virtual_time": {"type": "string"}, "past_work": {"type": "boolean"},
+                                                  "wait_followers_s": {"type": "number", "minimum": 0, "maximum": 30.0}},
+                    "required": ["virtual_time"]}}
 
 
 def test_set_rate_keeps_the_time_t0_and_generation_and_runs_on_at_the_new_rate():

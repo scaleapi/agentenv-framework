@@ -8,7 +8,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 
-from agent_env.env.gateway.constants import due_deferred_calls, trigger_in_flight
+from agent_env.env.gateway.constants import clock_refused_for_work, due_deferred_calls, trigger_in_flight
 from agent_env.task_step.task_steps.notification_delivery import label_time
 
 CLOCK = "urn:agentenv:clock/v1"
@@ -53,19 +53,14 @@ async def post_turn(turn, params):
                          **({"person_at": [_iso(m["at"]) for m in due_person]} if due_person else {})})
             # prompt_agent puts what came due on notifications/v1 ahead of this; [] sends only that
             return {"message": _person_message(due_person, zone) if due_person else []}
-        if work and time.monotonic() < hold_until:
-            # a jump would pass work that takes real time (a build), and ending now would lose what it sends when it
-            # ends, so real time passes instead: a running clock reaches what is due by itself, a frozen one waits
-            turn.heartbeat()
-            await asyncio.sleep(POLL_SECONDS)
-            continue
         if jumps == max_jumps:  # checked above: what the last jump made due still wakes the agent
             return _end(turn, "max_jumps_per_turn", at=_iso(now))
+        holding = time.monotonic() < hold_until
         nxt, passed = await _next(envs, role, person, now, sent)
-        if nxt is None and time.monotonic() < hold_until and (passed or await _at_work(envs)):
-            # the clock reached something between the reads above and this one (a trigger's mark, a held release now
-            # being applied): what it sends is found on the next pass, so the conversation does not end on a reading
-            # that is already old
+        if nxt is None and holding and (passed or work or await _firing(envs)):
+            # work under way may still send something, a trigger may still be firing, and the clock may have reached
+            # something between the reads above and this one (a trigger's mark, a deferred call now being made):
+            # what any of them sends is found on a later pass, so the conversation does not end on an old reading
             turn.heartbeat()
             await asyncio.sleep(POLL_SECONDS)
             continue
@@ -73,11 +68,16 @@ async def post_turn(turn, params):
             return _end(turn, "nothing_can_wake_the_agent", at=_iso(now), **({"still_at_work": work} if work else {}))
         if end is not None and nxt > end:
             return _end(turn, "end_time", next_at=_iso(nxt))
-        if work:
-            logger.warning(f"{work} still under way {work_timeout}s on; moving the clock anyway")
+        refused = [w for env in envs for w in await _advance(env, nxt, past_work=not holding)]
+        if refused:
+            # the clock doesn't jump past work that takes real time (a build), so real time passes instead: a running
+            # clock reaches what is due by itself, a frozen one waits
+            turn.heartbeat()
+            await asyncio.sleep(POLL_SECONDS)
+            continue
+        if work and not holding:
+            logger.warning(f"{work} still under way {work_timeout}s on; moved the clock anyway")
             turn.record({"jumped_past_work": work, "at": _iso(now)})
-        for env in envs:
-            await _advance(env, nxt)
         jumps += 1
         if (stuck := await _settle(turn, envs, settle_timeout)):
             # ending here would read unfinished work as nothing left to happen, and lose what it sends
@@ -177,13 +177,29 @@ def _person_message(person, zone):
     return "\n".join(f"[{label_time(_iso(m['at']), zone)}] {m['text']}" for m in person)
 
 
-async def _advance(env, target):
+async def _advance(env, target, past_work=False):
+    """Advance ``env``'s clock to ``target``. Returns the work its clock refused to jump past, nothing once it is
+    there; ``past_work`` has it jump anyway."""
     try:
-        await env.invoke(CLOCK, "advance", {"virtual_time": _iso(target)})
-    except Exception:
+        await env.invoke(CLOCK, "advance", {"virtual_time": _iso(target), **({"past_work": True} if past_work else {})})
+    except Exception as e:
+        if (refused := clock_refused_for_work(e)):
+            return refused
         clock = await env.invoke(CLOCK, "state")
         if not (clock.get("armed") and _utc(clock["virtual_time"]) >= target):
             raise
+    return []
+
+
+async def _firing(envs):
+    """Whether a trigger on any env still fires, or a deferred call its clock has reached is still to make."""
+    for env in envs:
+        if env.supports(TRIGGERS, "state"):
+            clock, state = await env.invoke(CLOCK, "state"), await env.invoke(TRIGGERS, "state")
+            now = _utc(clock["virtual_time"])
+            if any(trigger_in_flight(row, now) for row in state["triggers"]) or due_deferred_calls(state):
+                return True
+    return False
 
 
 async def _settle(turn, envs, timeout):
