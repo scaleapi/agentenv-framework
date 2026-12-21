@@ -58,7 +58,7 @@ from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.env.registry import get_env_registry
 from agent_env.env.topology import is_default
-from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _gateway_topology
+from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _fronted
 from agent_env.providers.env_providers.env_provider import _env_provider_class
 from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
 from agent_env.providers.env_state.env_state_provider import LOCAL_POSTGRES_STATE_TYPE
@@ -594,9 +594,9 @@ def _stored(step: DeployEnvTaskStep) -> _Deployment | None:
 
 def _stored_images(env: Env) -> tuple[list[_Image], bool]:
     """The images a store env runs through a gateway, and whether it has websites."""
-    topology = _gateway_topology(env)
-    images = [*topology.mcp_server_images, *(topology.website_images or [])]
-    return [_Image(f"env {env.id!r}'s image {image.id!r}", image) for image in images], bool(topology.website_configs)
+    fronted = _fronted(env)
+    images = [*fronted.mcp_server_images, *(fronted.website_images or [])]
+    return [_Image(f"env {env.id!r}'s image {image.id!r}", image) for image in images], bool(fronted.website_configs)
 
 
 def _state_type(step: DeployEnvTaskStep, user_overrides: Mapping[str, Any]) -> str | None:

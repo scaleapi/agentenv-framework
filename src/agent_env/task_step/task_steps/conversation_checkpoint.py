@@ -51,6 +51,7 @@ from agent_env.entity.refs import EntityKind
 from agent_env.env import legacy_protocol
 from agent_env.env.env import Env, gateway_url_of
 from agent_env.env.gateway.constants import CHANGES_PAGE_MAX, EXT_CLOCK_URI
+from agent_env.env.topology import OffDatabase
 from agent_env.store import get_config
 from agent_env.store.ids import derive_id
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext, strip_redacted_keys
@@ -626,8 +627,9 @@ def changelog_tracked(env, servers: list, loaded: set[str]) -> set[str]:
     MCP server), whose changelog triggers a load installed (``loaded``). A computer, an app on one, the website
     browser, or a service the env never loaded keeps changes no changelog row shows, so a checkpoint exports it
     every time."""
-    db_clients = {(server.environment_name, server.mcp) for server in legacy_protocol.definition_servers(env)}
-    db_clients -= getattr(env, "off_database", set)()
+    off = env.off_database() if hasattr(env, "off_database") else OffDatabase()
+    db_clients = {(server.environment_name, server.mcp) for server in legacy_protocol.definition_servers(env)
+                  if server.environment_name not in (off.servers if server.mcp else off.sites)}
     return {server.environment_name for server in servers
             if server.record is None and (server.environment_name, server.mcp) in db_clients
             and server.environment_name in loaded}

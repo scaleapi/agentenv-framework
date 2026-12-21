@@ -20,7 +20,7 @@ from agent_env.env.env import Env
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.gateway import GatewayMode
-from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _gateway_topology
+from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _fronted
 from agent_env.providers.env_state import DatabaseStateProvider
 from agent_env.providers.sandbox_providers.local_docker import provider as local_docker
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox, LocalSandboxProvider
@@ -132,14 +132,14 @@ async def _deploy_on_a_vm(env: Env, sandbox: LocalSandbox, website_browser: MCPS
     gp = EnvironmentGatewayProvider()
     gp._state_provider = MagicMock(spec=DatabaseStateProvider, prepare=AsyncMock())
     gp._state_instance = MagicMock()
-    topology = _gateway_topology(env)
+    fronted = _fronted(env)
     with patch("agent_env.env.env.Env.get", return_value=MagicMock(docker_image_artifact=IMAGE)), \
          patch("agent_env.config.get_config", return_value=MagicMock(default_gateway_env_id="gw-id")), \
          patch.object(gp, "_compose_up", side_effect=_Stop):
         with pytest.raises(_Stop):
             await gp._deploy_via_vm(
                 sandbox_provider=MagicMock(create_vm=AsyncMock(return_value=sandbox)),
-                mcp_servers=topology.mcp_servers, mcp_server_images=topology.mcp_server_images, gateway_port=18765,
+                mcp_servers=fronted.mcp_servers, mcp_server_images=fronted.mcp_server_images, gateway_port=18765,
                 website_configs=None, website_images=None, gateway_mode=GatewayMode.PERFORMANCE, ttl_seconds=60,
                 disk_size_gb=10, website_browser=website_browser)
 

@@ -11,6 +11,7 @@ import re
 import secrets
 import shlex
 import time
+import warnings
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -114,8 +115,6 @@ logger = logging.getLogger(__name__)
 
 _TRAJECTORY_READ_ATTEMPTS = 3
 
-_ENV_NETWORK = ENV_NETWORK
-_SITES_NETWORK = SITES_NETWORK
 # A gateway deploy's website browser when its caller names none: the run's, for one with websites.
 _THE_RUNS = object()
 
@@ -147,21 +146,24 @@ class MCPServerConfig:
     image: str
     environment_name: str
     extra_env_vars: dict[str, str] | None = None
-    networks: tuple[str, ...] = (_ENV_NETWORK,)
+    networks: tuple[str, ...] = (ENV_NETWORK,)
     settings: dict = field(default_factory=dict)
     secret_settings: tuple[str, ...] = ()
     # The website browser a deploy with websites runs among its servers, which the env's topology places with the sites.
-    # ``networks`` is the older way to say so, (_SITES_NETWORK,), kept for callers that still pass it.
+    # ``networks=(SITES_NETWORK,)`` is the deprecated way to say so; ``networks`` no longer places a server.
     website_browser: bool = False
 
     def __post_init__(self) -> None:
         self.networks = tuple(self.networks)
-        if self.networks not in ((_ENV_NETWORK,), (_SITES_NETWORK,)):
-            raise ValueError(f"MCP server {self.environment_name!r}: networks is {(_ENV_NETWORK,)}, or "
-                             f"{(_SITES_NETWORK,)} for the website browser, not {self.networks!r}; the env's "
+        if self.networks not in ((ENV_NETWORK,), (SITES_NETWORK,)):
+            raise ValueError(f"MCP server {self.environment_name!r}: networks is {(ENV_NETWORK,)}, or "
+                             f"{(SITES_NETWORK,)} for the website browser, not {self.networks!r}; the env's "
                              "topology places a server in any other network")
-        self.website_browser = self.website_browser or self.networks == (_SITES_NETWORK,)
-        self.networks = (_SITES_NETWORK,) if self.website_browser else (_ENV_NETWORK,)
+        if self.networks == (SITES_NETWORK,) and not self.website_browser:
+            warnings.warn("MCPServerConfig(networks=('website-network',)) is deprecated: pass website_browser=True",
+                          DeprecationWarning, stacklevel=3)
+            self.website_browser = True
+        self.networks = (SITES_NETWORK,) if self.website_browser else (ENV_NETWORK,)
 
 
 @dataclass
@@ -386,7 +388,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         names = self._all_environments(mcp_servers, website_configs, topology)
         lines = state_provider.render_compose_containers(names, instance=state_instance, host_port=host_port, host_ips=host_ips)
         placement = self._placement(mcp_servers, website_configs, sidecars, topology=topology, store_in_stack=bool(lines))
-        if placement.db_networks != (_ENV_NETWORK,) and lines:
+        if placement.db_networks != (ENV_NETWORK,) and lines:
             if not state_provider.renders_on_networks:
                 raise ValueError(f"State store {type(state_provider).__name__} can't place its containers on the networks "
                                  f"the env's topology puts {env_topology.DB} on ({', '.join(placement.db_networks)}); keep "
@@ -764,14 +766,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         from agent_env.env.env import Env
         from agent_env.providers.env_state import LOCAL_POSTGRES_STATE_TYPE, acquire_state_for_deploy
 
-        topology = _gateway_topology(env)
-        if problems := (_compose_name_problems(topology.mcp_servers, topology.website_configs)
-                        or _segment_problems(topology)):
+        fronted = _fronted(env)
+        if problems := (_compose_name_problems(fronted.mcp_servers, fronted.website_configs)
+                        or _segment_problems(fronted)):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
-        segments = not env_topology.is_default(topology.segments)
+        segments = not env_topology.is_default(fronted.segments)
         if segments:
             def refusal(link: SandboxProvider) -> str | None:
-                problem = self.sandbox_problem(link, websites=bool(topology.website_configs), segments=True)
+                problem = self.sandbox_problem(link, websites=bool(fronted.website_configs), segments=True)
                 return f"which {problem}" if problem else None
             sandbox_provider = skip_refusing(sandbox_provider, refusal, what=f"{env.id!r} behind a gateway")
         state_instance = await acquire_state_for_deploy(
@@ -780,13 +782,13 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if state_instance is None or state_instance.state_type == LOCAL_POSTGRES_STATE_TYPE:
             Env.get(service_db_env_id(get_config()))  # the local store runs from it: check it before any sandbox
         deployed = await self._launch(
-            sandbox_provider, env.id, state_instance=state_instance, mcp_servers=topology.mcp_servers,
-            mcp_server_images=topology.mcp_server_images, website_configs=topology.website_configs,
-            website_images=topology.website_images, mcp_server_name=topology.mcp_server_name, gateway_mode=gateway_mode,
+            sandbox_provider, env.id, state_instance=state_instance, mcp_servers=fronted.mcp_servers,
+            mcp_server_images=fronted.mcp_server_images, website_configs=fronted.website_configs,
+            website_images=fronted.website_images, mcp_server_name=fronted.mcp_server_name, gateway_mode=gateway_mode,
             ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
-            children=children, website_browser=topology.website_browser,
+            children=children, website_browser=fronted.website_browser,
             control_token=new_control_token(), require_role_tokens=require_role_tokens,
-            topology=topology.segments,
+            topology=fronted.segments,
         )
         return DeployedGatewayEnv(
             env_id=env.id,
@@ -794,7 +796,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             env_provider_type=self.type,
             gateway_url=deployed.gateway_url,
             sandbox_id=self._sandbox.sandbox_id, sandbox_type=self._sandbox.type,
-            sandbox_ids=self._sandbox_ids(always_name_gateway=topology.names_gateway_on_vm),
+            sandbox_ids=self._sandbox_ids(always_name_gateway=fronted.names_gateway_on_vm),
             db_web_gateway_url=deployed.db_web_gateway_url,
             db_mcp_gateway_url=deployed.db_mcp_gateway_url,
             environment_card_url=f"{deployed.gateway_url}{WELL_KNOWN_PATH}",
@@ -1780,7 +1782,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
 
 @dataclass(frozen=True)
-class _GatewayTopology:
+class _Fronted:
     """What a gateway fronts for one env, and the one way its record differs by env type."""
 
     mcp_servers: list[MCPServerConfig]
@@ -1790,8 +1792,8 @@ class _GatewayTopology:
     mcp_server_name: str | None  # a MultiEnv's name; None draws one
     names_gateway_on_vm: bool  # a MultiEnv's record names its gateway sandbox even on a VM
     website_browser: "MCPServerEnv | None | object"  # the browser it runs among its MCP servers, or _THE_RUNS
-    segments: dict | None = None
-    browser_on_own_sandbox: bool = False
+    segments: dict | None = None  # a MultiEnv's topology
+    browser_apart: bool = False  # its website browser is a computer, on a sandbox of its own
 
 
 def website_config(env: WebsiteEnv, *, listed_by_name: bool = False) -> WebsiteConfig:
@@ -1835,7 +1837,7 @@ def mcp_server_config(env: "MCPServerEnv", *, website_browser: bool = False) -> 
                            website_browser=website_browser)
 
 
-def _gateway_topology(env: Env) -> _GatewayTopology:
+def _fronted(env: Env) -> _Fronted:
     """What a gateway fronts for env: a MultiEnv's MCP servers and websites (whatever their own env_provider_type) under its
     name and the website browser it names or the run's, its websites listed by name when that's a browser computer, a
     WebsiteEnv's website and the run's browser, or else the env's one MCP server."""
@@ -1853,7 +1855,7 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
         servers, websites, name, browser = [], [env], None, _THE_RUNS
     else:
         servers, websites, name, browser = [env], [], None, None
-    return _GatewayTopology(
+    return _Fronted(
         mcp_servers=[mcp_server_config(s) for s in servers],
         mcp_server_images=[s.docker_image_artifact for s in servers],
         website_configs=[website_config(w, listed_by_name=by_name) for w in websites] or None,
@@ -1863,24 +1865,18 @@ def _gateway_topology(env: Env) -> _GatewayTopology:
         names_gateway_on_vm=is_multi,
         website_browser=browser,
         segments=env.topology if is_multi else None,
-        browser_on_own_sandbox=by_name,
+        browser_apart=by_name,
     )
 
 
-def _segment_problems(topology: _GatewayTopology) -> list[str]:
-    if env_topology.is_default(topology.segments):
-        return []
-    browser = topology.website_browser
-    problems = env_topology.problems(
-        topology.segments, servers=[s.environment_name for s in topology.mcp_servers],
-        sites=[w.environment_name for w in topology.website_configs or []],
-        browser=browser.environment_name if browser is not None and browser is not _THE_RUNS else None)
-    if not problems and topology.browser_on_own_sandbox:
-        problems = [f"topology.segments.{segment}: {env_topology.BROWSER} names the website browser, which runs on a "
-                    f"sandbox of its own here and joins no segment"
-                    for segment, entries in topology.segments["segments"].items()
-                    if any(entry.lstrip("-") == env_topology.BROWSER for entry in entries)]
-    return problems
+def _segment_problems(fronted: _Fronted) -> list[str]:
+    """The env's topology checked against what this deploy fronts, the run's website browser now known."""
+    browser = fronted.website_browser
+    return env_topology.problems(fronted.segments, env_topology.Nodes(
+        servers=tuple(s.environment_name for s in fronted.mcp_servers),
+        sites=tuple(w.environment_name for w in fronted.website_configs or ()),
+        browser=browser.environment_name if browser is not None and browser is not _THE_RUNS else None,
+        browser_apart=fronted.browser_apart))
 
 
 # Compose's service-name characters, with a letter or digit first so no name reads as a command-line option.

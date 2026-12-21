@@ -28,7 +28,7 @@ def _compose(topology: dict | None, *, sites: bool = False, browser: bool = Fals
     provider = EnvironmentGatewayProvider()
     servers = [MCPServerConfig(image=f"mcp-{name}", environment_name=name) for name in ("slack", "github", "shell")]
     if browser:
-        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=("website-network",)))
+        servers.append(MCPServerConfig(image="browser", environment_name="playwright-mcp", website_browser=True))
     websites = [WebsiteConfig(backend_image="shop-be", frontend_image="shop-fe", environment_name="shop")] if sites else None
     return yaml.safe_load(provider.create_docker_compose(
         mcp_servers=servers, website_configs=websites,
@@ -86,8 +86,8 @@ def test_a_gateway_fronts_a_multi_env_with_the_topology_it_declares():
                             environment_name=name)
 
     env = MultiEnv(id="dev-world", version=1, mcp_server_envs=[server("shell"), server("github")], topology=ISOLATED)
-    assert env_gateway_provider._gateway_topology(env).segments == ISOLATED
-    assert env_gateway_provider._gateway_topology(server("shell")).segments is None
+    assert env_gateway_provider._fronted(env).segments == ISOLATED
+    assert env_gateway_provider._fronted(server("shell")).segments is None
 
 
 def test_a_deploy_in_containers_refuses_segments_before_it_acquires_state(monkeypatch):
@@ -176,13 +176,12 @@ def test_a_deploy_refuses_a_segment_that_names_no_container_of_its_stack_before_
 
 
 def test_a_deploy_refuses_a_segment_for_a_browser_that_runs_on_a_sandbox_of_its_own():
-    stack = env_gateway_provider._gateway_topology(
-        MultiEnv(id="dev-world", version=1, mcp_server_envs=[_server("shell")]))
-    stack = dataclasses.replace(stack, segments={"segments": {"sites": ["@browser", "@sites"], "dev": ["shell"]}})
-    assert env_gateway_provider._segment_problems(stack) == []
-    assert env_gateway_provider._segment_problems(dataclasses.replace(stack, browser_on_own_sandbox=True)) == [
-        "topology.segments.sites: @browser names the website browser, which runs on a sandbox of its own here and "
-        "joins no segment"]
+    fronted = env_gateway_provider._fronted(MultiEnv(id="dev-world", version=1, mcp_server_envs=[_server("shell")]))
+    fronted = dataclasses.replace(fronted, segments={"segments": {"sites": ["@browser", "@sites"], "dev": ["shell"]}})
+    assert env_gateway_provider._segment_problems(fronted) == []
+    assert env_gateway_provider._segment_problems(dataclasses.replace(fronted, browser_apart=True)) == [
+        "topology.segments.sites: @browser names the website browser, which runs on a sandbox of its own and joins no "
+        "segment"]
 
 
 def test_a_store_whose_healthcheck_cant_take_the_networks_is_named_too():
@@ -201,7 +200,9 @@ def test_a_store_whose_healthcheck_cant_take_the_networks_is_named_too():
 
 def test_a_server_config_still_takes_the_networks_it_took_before_segments():
     assert MCPServerConfig("mcp-shell", "shell", None, ("env-network",), {"a": 1}, ("token",)).settings == {"a": 1}
-    assert MCPServerConfig(image="browser", environment_name="playwright-mcp", networks=["website-network"]).website_browser
+    with pytest.warns(DeprecationWarning, match="pass website_browser=True"):
+        assert MCPServerConfig(image="browser", environment_name="playwright-mcp",
+                               networks=["website-network"]).website_browser
     browser = MCPServerConfig(image="browser", environment_name="playwright-mcp", website_browser=True)
     assert browser.networks == ("website-network",) and not MCPServerConfig("mcp-shell", "shell").website_browser
     with pytest.raises(ValueError, match="the env's topology places a server in any other network"):

@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from agent_env.env import topology
-from agent_env.env.topology import Nodes, database_nodes, segments
+from agent_env.env.topology import Nodes, OffDatabase, database_nodes, segments
 
 NODES = Nodes(servers=("slack", "github", "shell"), sites=("shop",), browser="playwright-mcp")
 
@@ -63,14 +63,26 @@ def test_a_topology_that_cant_name_the_nodes_is_refused_with_every_reason():
     (_segments(dev=["gitlab"]), "the env has no server or site named 'gitlab' (the website browser is @browser)"),
 ])
 def test_a_topology_that_cant_place_the_env_says_why(bad, problem):
-    found = topology.problems(bad, servers=["slack"], sites=["shop"])
+    found = topology.problems(bad, Nodes(servers=("slack",), sites=("shop",)))
     assert any(problem in line for line in found), found
 
 
 def test_a_topology_names_the_browser_by_its_name_or_its_group():
-    assert topology.problems(_segments(web=["playwright-mcp", "@sites"]), servers=[], sites=["shop"],
-                             browser="playwright-mcp") == []
-    assert topology.problems(_segments(web=["@browser", "@sites"]), servers=[], sites=["shop"]) == []
+    assert topology.problems(_segments(web=["playwright-mcp", "@sites"]),
+                             Nodes(sites=("shop",), browser="playwright-mcp")) == []
+    assert topology.problems(_segments(web=["@browser", "@sites"]), Nodes(sites=("shop",))) == []
+
+
+def test_a_browser_on_a_sandbox_of_its_own_joins_no_segment():
+    apart = Nodes(sites=("shop",), browser_apart=True)
+    assert topology.problems(_segments(web=["@browser", "@sites"]), apart) == [
+        "topology.segments.web: @browser names the website browser, which runs on a sandbox of its own and joins no "
+        "segment"]
+    assert topology.problems(_segments(web=["-@browser", "@sites"]), apart) != []
+    assert topology.problems(_segments(web=["chromium"]), apart) == [
+        "topology.segments.web: the env has no server or site named 'chromium' (the website browser runs on a sandbox "
+        "of its own and joins no segment)"]
+    assert "sites" not in segments(None, apart)
 
 
 def test_segments_that_are_not_a_table_are_refused_rather_than_read_as_none():
@@ -81,6 +93,8 @@ def test_segments_that_are_not_a_table_are_refused_rather_than_read_as_none():
 
 def test_the_servers_and_sites_that_share_no_segment_with_the_state_store_are_off_the_database():
     split = {"segments": {"env": ["github", "@db"], "dev": ["shell", "github"], "web": ["@browser", "@sites"]}}
-    assert topology.off_database(split, servers=["shell", "github"], sites=["shop"]) == ({"shell"}, {"shop"})
-    assert topology.off_database(_segments(dev=["shell", "github"]), servers=["shell", "github"], sites=["shop"]) == (set(), set())
-    assert topology.off_database(None, servers=["shell"], sites=["shop"]) == (set(), set())
+    nodes = Nodes(servers=("shell", "github"), sites=("shop",))
+    assert topology.off_database(split, nodes) == OffDatabase(servers=frozenset({"shell"}), sites=frozenset({"shop"}))
+    assert topology.off_database(split, nodes).names == {"shell", "shop"}
+    assert topology.off_database(_segments(dev=["shell", "github"]), nodes) == OffDatabase()
+    assert topology.off_database(None, nodes) == OffDatabase() and not OffDatabase().names

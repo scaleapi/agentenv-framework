@@ -34,10 +34,24 @@ def site_node(name: str) -> str:
 
 @dataclass(frozen=True)
 class Nodes:
-    """What a deploy of an env runs, by the names a topology's entries use."""
+    """What a deploy of an env runs, by the names a topology's entries use. ``browser_apart``: its website browser runs
+    on a sandbox of its own, as a browser computer does, so no segment can hold it."""
     servers: tuple[str, ...] = ()
     sites: tuple[str, ...] = ()
     browser: str | None = None
+    browser_apart: bool = False
+
+
+@dataclass(frozen=True)
+class OffDatabase:
+    """The servers and sites a topology keeps from the state store: no schema, no DATABASE_URL, nothing in its
+    snapshots."""
+    servers: frozenset[str] = frozenset()
+    sites: frozenset[str] = frozenset()
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self.servers | self.sites
 
 
 def is_default(topology: Any) -> bool:
@@ -76,11 +90,10 @@ def shape_problems(topology: Any) -> list[str]:
     return problems
 
 
-def problems(topology: Any, *, servers: list[str], sites: list[str], browser: str | None = None) -> list[str]:
+def problems(topology: Any, nodes: Nodes) -> list[str]:
     found = shape_problems(topology)
     if found or is_default(topology):
         return found
-    nodes = Nodes(servers=tuple(servers), sites=tuple(sites), browser=browser)
     for segment, entries in topology["segments"].items():
         found += _resolve(segment, entries, nodes)[1]
     return found
@@ -112,13 +125,12 @@ def database_nodes(members: dict[str, frozenset[str]]) -> frozenset[str]:
                      for node in ids if node.startswith((_SERVER, _SITE)))
 
 
-def off_database(topology: Any, *, servers: list[str], sites: list[str],
-                 browser: str | None = None) -> tuple[frozenset[str], frozenset[str]]:
+def off_database(topology: Any, nodes: Nodes) -> OffDatabase:
     if is_default(topology):
-        return frozenset(), frozenset()
-    database = database_nodes(segments(topology, Nodes(servers=tuple(servers), sites=tuple(sites), browser=browser)))
-    return (frozenset(name for name in servers if server_node(name) not in database),
-            frozenset(name for name in sites if site_node(name) not in database))
+        return OffDatabase()
+    database = database_nodes(segments(topology, nodes))
+    return OffDatabase(servers=frozenset(name for name in nodes.servers if server_node(name) not in database),
+                       sites=frozenset(name for name in nodes.sites if site_node(name) not in database))
 
 
 def _resolve(segment: str, entries: list[str], nodes: Nodes) -> tuple[set[str], list[str]]:
@@ -137,6 +149,8 @@ def _resolve(segment: str, entries: list[str], nodes: Nodes) -> tuple[set[str], 
 def _nodes(name: str, nodes: Nodes) -> tuple[set[str], str | None]:
     servers = {server_node(server) for server in nodes.servers}
     sites = {site_node(site) for site in nodes.sites}
+    if name == BROWSER and nodes.browser_apart:
+        return set(), f"{BROWSER} names the website browser, which runs on a sandbox of its own and joins no segment"
     if name in GROUPS:
         return {SERVERS: servers, SITES: sites, DB: {DB_NODE},
                 BROWSER: {BROWSER_NODE} if nodes.browser else set()}[name], None
@@ -147,7 +161,9 @@ def _nodes(name: str, nodes: Nodes) -> tuple[set[str], str | None]:
         if name == nodes.browser:
             matches.add(BROWSER_NODE)
     if not matches:
-        return set(), f"the env has no server or site named {name!r} (the website browser is {BROWSER})"
+        browser = ("runs on a sandbox of its own and joins no segment" if nodes.browser_apart
+                   else f"is {BROWSER}")
+        return set(), f"the env has no server or site named {name!r} (the website browser {browser})"
     if len(matches) > 1:
         return set(), f"{name!r} names more than one of the env's nodes: write server:{name} or site:{name}"
     return matches, None

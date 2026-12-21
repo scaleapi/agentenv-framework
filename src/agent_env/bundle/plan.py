@@ -945,6 +945,7 @@ class _Planner:
             computers: list[str] = []  # the computers' environment_names, in order
             apps: dict[str, set[str]] = {}  # each computer's apps' environment_names, when they're known
             browser: str | None = None
+            browser_apart = False  # a browser computer, which runs on a sandbox of its own
             has_unnamed_child = False
             claimed = [sites.Claim(domain, sites.SYNTHETIC, ref.where) for ref in source.references
                        if ref.where.startswith("website_envs[")
@@ -961,6 +962,7 @@ class _Planner:
                 if group == "browser_envs":  # a browser computer runs as a computer, any other browser as an MCP server
                     group = "computer_envs" if self._is_computer(ref, store_latest) else "mcp_server_envs"
                     browser = name if group == "mcp_server_envs" else None
+                    browser_apart = group == "computer_envs"
                 named.setdefault(group, set()).add(name)
                 if group == "computer_envs":
                     computers.append(name)
@@ -982,9 +984,9 @@ class _Planner:
             topology = source.config.get("topology")
             well_shaped = not env_topology.shape_problems(topology)
             if well_shaped and not has_unnamed_child:
-                self.problems += [f"{where}: {problem}" for problem in env_topology.problems(
-                    topology, servers=sorted(named.get("mcp_server_envs", set()) - {browser}),
-                    sites=sorted(named.get("website_envs", ())), browser=browser)]
+                self.problems += [f"{where}: {problem}" for problem in env_topology.problems(topology, env_topology.Nodes(
+                    servers=tuple(sorted(named.get("mcp_server_envs", set()) - {browser})),
+                    sites=tuple(sorted(named.get("website_envs", ()))), browser=browser, browser_apart=browser_apart))]
             provider_type = source.config.get("env_provider_type", EnvironmentGatewayProvider.type)
             try:
                 provider = _env_provider_class(provider_type)
