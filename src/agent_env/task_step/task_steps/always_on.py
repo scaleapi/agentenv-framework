@@ -783,8 +783,7 @@ class _Run:
                            "on its first wake instead")
 
         await prescribe_formats(ctx, user_sim_key(step.id), self.user_agent, self.user_url)
-        self.user_sim_trajectories = UserSimTrajectories(ctx, self.user_agent, self.user_url,
-                                                         step._trajectory_prefix() + "user_sim/")
+        self.user_sim_trajectories = UserSimTrajectories(ctx, self.user_agent, self.user_url, step._trajectory_prefix())
         if self.us.get("prompt_set"):  # deploy_user_sim_agent set the user sim's prompt and model at deploy
             await resend_tool_settings(self.user_agent, self.user_url)  # its tools, though, again, as the agent's
             self.user_model, self.user_model_from = self.us["model"], self.us["model_source"]
