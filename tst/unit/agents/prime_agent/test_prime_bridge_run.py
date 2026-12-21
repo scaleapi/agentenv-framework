@@ -396,10 +396,12 @@ def test_the_session_logs_the_turn_writes_are_fed_as_aux_and_an_earlier_turns_ar
     _run(model=I4)
 
     def second(run):
-        _logged(run, SESSION, r.message(r.user("again")))
+        # The subagent's log first: the feed polls in a thread, so one poll may land between the two writes, and
+        # with the root's line written first it would feed that line before the subagent's header.
         log = run["folder"] / "session-artifacts" / SESSION / "child-1" / f"{child}.jsonl"
         log.parent.mkdir(parents=True)
         log.write_text(json.dumps(r.header(child, parent="/p.jsonl", depth=1)) + "\n")
+        _logged(run, SESSION, r.message(r.user("again")))
         return FakeCLI(_answer("second"))
     queue.append(second)
     aux: list[tuple[str, dict]] = []
