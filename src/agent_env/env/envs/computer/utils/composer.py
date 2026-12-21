@@ -331,7 +331,7 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         downloads = [download for download in layer.install.downloads or [] if download.arch in (None, arch)]
         cpus, memory_mb = boot.DISK_SIZES["android"]
         key = attempt.key = _key(base=base_key, context=_digest(context), build_settings=settings,
-                                 downloads=[download.model_dump() for download in downloads],
+                                 install=layer.install.model_dump(mode="json"),
                                  emulator=emulator.model_dump(exclude={"sdk"}),
                                  prepare=builder.sha256_of(android_emulator.PREPARE),
                                  size=[cpus, memory_mb], layout=android_emulator.LAYOUT_VERSION, form="emulator",
@@ -375,8 +375,10 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         python_folder = android_emulator.unpack_python(
             pinned_fetched(url, sha256, android_emulator.python_path(sha256), say), Path(work) / "python")
         android_emulator.downloaded(root / "composed" / "beside" / name, downloads, say)
+        # A driver whose requirements pin the protocol, as a release's do, gets that one, never this checkout's too.
+        checkout = protocol and _pinned_protocol(context / layer.folder, install) is None
         android_emulator.install_packages(root / "composed" / "beside" / name, install.python,
-                                          context / "protocol" if protocol else None, python_folder, launcher_image)
+                                          context / "protocol" if checkout else None, python_folder, launcher_image)
         attempt.stage = "prepare"
         progress.at(pair, "composing", "booting the device once to ready it, its settings applied and its apps in")
         if base_folder is None:

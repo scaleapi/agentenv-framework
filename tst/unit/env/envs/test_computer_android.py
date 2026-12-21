@@ -126,8 +126,8 @@ class FakeNoKvm(FakeKvm):
 
 
 def _composed(tmp_path, monkeypatch, provider: SandboxProvider, held: dict[str, str] | None = None,
-              driver_code: str = "class Phone: ...\n",
-              downloads: list[Download] | None = None) -> tuple[Env, list[str]]:
+              driver_code: str = "class Phone: ...\n", downloads: list[Download] | None = None,
+              python: str | None = None) -> tuple[Env, list[str]]:
     """The env of the shipped android-13 and a phone driver of ``driver_code``, its amd64 emulator composed on
     ``provider``, with an image store holding ``held``'s images by key; and the keys it looked up."""
     looked_up: list[str] = []
@@ -138,9 +138,12 @@ def _composed(tmp_path, monkeypatch, provider: SandboxProvider, held: dict[str, 
 
     monkeypatch.setattr(composer, "_stored", stored)
     (tmp_path / "driver.py").write_text(driver_code)
-    bundle = FileArtifactUniverse.put_bundled("@local/~/kit/phone__files", files={"driver.py": tmp_path / "driver.py"})
+    for name in ("one.txt", "two.txt"):
+        (tmp_path / name).write_text(f"# {name}\n")
+    bundle = FileArtifactUniverse.put_bundled("@local/~/kit/phone__files", files={
+        name: tmp_path / name for name in ("driver.py", "one.txt", "two.txt")})
     install = AndroidInstall(services=[AndroidService(name="driver", command="venv/bin/python driver.py")],
-                             downloads=downloads)
+                             downloads=downloads, python=python)
     put = ComputerDriverEnv.put(id="@local/~/kit/phone", module="driver.py:Phone", files=bundle, port=18765,
                                 install={"android": install}, placement="beside", declaration=DECLARATION)
     base = ComputerArtifact.put(**_android_13().model_dump(exclude_none=True))
@@ -178,8 +181,11 @@ def test_an_emulators_key_is_the_same_for_the_same_inputs_and_new_when_its_drive
     _, downloading = _composed(tmp_path, monkeypatch, FakeNoKvm(), downloads=[
         Download(url="https://example.com/tool", sha256="ab" * 32, to="bin/tool")])
 
+    _, one = _composed(tmp_path, monkeypatch, FakeNoKvm(), python="one.txt")
+    _, two = _composed(tmp_path, monkeypatch, FakeNoKvm(), python="two.txt")
+
     assert first == again != changed
-    assert downloading not in (first, changed)
+    assert len({*first, *changed, *downloading, *one, *two}) == 5
 
 
 def test_a_drivers_downloads_are_fetched_by_sha256_and_put_at_their_place_in_its_folder(monkeypatch, tmp_path):
