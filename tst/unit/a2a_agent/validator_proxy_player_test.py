@@ -17,7 +17,7 @@ from agentenv_protocol import EnvironmentTool, ToolResult
 from agentenv_protocol.a2a_agent import proxy as proxy_module
 from agentenv_protocol.a2a_agent.proxy import ProxyAgent
 
-from agent_env.a2a_agent import A2AAgent
+from agent_env.a2a_agent import A2AAgent, proxy_player
 from agent_env.a2a_agent import validator as validator_module
 from agent_env.a2a_agent.object_transfer import send_and_wait
 from agent_env.a2a_agent.proxy_player import ProxyPlayer
@@ -64,11 +64,13 @@ class _Mail:
 
 
 class _Wire(httpx.AsyncBaseTransport):
-    """A proxy per host, each served in process, and the store's grant URLs, which write into it."""
+    """A proxy per host, each served in process, and the store's grant URLs, which write into it. ``unavailable``
+    counts, by path, how many requests to answer 503 first, as a sandbox's network can."""
 
     def __init__(self, store: GrantingObjectStore) -> None:
         self.store = store
         self.apps: dict[str, Any] = {}
+        self.unavailable: dict[str, int] = {}
 
     def serve(self, host: str) -> str:
         self.apps[host] = ProxyAgent(long_poll_seconds=0.2).create_app()
@@ -79,6 +81,9 @@ class _Wire(httpx.AsyncBaseTransport):
             self.store.put(unquote(request.url.path.lstrip("/")), await request.aread(),
                            content_type=request.headers["content-type"], allow_overwrite=True)
             return httpx.Response(200, request=request)
+        if self.unavailable.get(request.url.path, 0) > 0:
+            self.unavailable[request.url.path] -= 1
+            return httpx.Response(503, request=request)
         return await httpx.ASGITransport(app=self.apps[request.url.host]).handle_async_request(request)
 
 
@@ -158,6 +163,19 @@ async def test_a_turn_naming_no_tool_it_offers_replies_ok(monkeypatch, tmp_path)
                    for text in ("Hello, respond with OK.", "Use the `send_email` tool to write to 'bob'.")]
 
     assert replies == ["OK", "OK"] and proxies.mail.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_claim_or_read_the_proxy_answers_503_is_made_again(monkeypatch, tmp_path):
+    proxies = _Proxies(monkeypatch, tmp_path)
+    monkeypatch.setattr(proxy_player, "_RETRY_SECONDS", 0)
+    proxies.wire.unavailable.update({"/ext/proxy/claim": 2, "/ext/proxy/next": 2})
+
+    async with ProxyPlayer(proxies.context):
+        turn = await _send(await proxies.deploy("solver"), TEST_PROMPT)
+
+    assert (turn.task["status"]["state"], turn.reply.response_text) == ("completed", FOUND)
+    assert proxies.wire.unavailable == {"/ext/proxy/claim": 0, "/ext/proxy/next": 0}
 
 
 @pytest.mark.asyncio

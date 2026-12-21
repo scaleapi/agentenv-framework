@@ -73,14 +73,17 @@ class ProxyPlayer:
             logger.warning(f"validate stopped playing a proxy: {task.exception()!r}")
 
     async def _drain(self, agent: DeployedAgent) -> None:
-        """Claim ``agent``'s proxy and play each turn it opens."""
+        """Claim ``agent``'s proxy and play each turn it opens. A claim or read that fails as a sandbox's network can is
+        made again: a claim with the client's own token is taken again."""
         proxy = ProxyClient(agent.a2a_url or agent.api_url, agent.a2a_card or {}, headers=agent.control_headers)
         self._clients.append(proxy)
-        await proxy.claim()
-        logger.info(f"validate plays proxy '{agent.agent_name}''s turns")
-        after, played = 0, set()
+        claimed, after, played = False, 0, set()
         while True:
             try:
+                if not claimed:
+                    await proxy.claim()
+                    claimed = True
+                    logger.info(f"validate plays proxy '{agent.agent_name}''s turns")
                 answer = await proxy.next(after)
             except httpx.HTTPError as e:
                 logger.warning(f"reading proxy '{agent.agent_name}''s turns failed, retrying: {e!r}")
