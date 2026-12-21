@@ -227,6 +227,7 @@ def test_a_signal_after_the_run_has_ended_leaves_the_runs_own_exit_code(eval_of,
     outcome = invoke(FakeRunner(lambda run: PASSED))
     assert outcome.exit_code == 0, outcome.output
     assert "Traceback" not in outcome.output and "finished" in outcome.stdout
+    assert [signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)] == [signal.SIG_IGN, signal.SIG_IGN]
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])

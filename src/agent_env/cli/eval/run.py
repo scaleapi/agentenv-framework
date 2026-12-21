@@ -132,10 +132,11 @@ def run(eval_id: str, eval_version: Optional[int], k: int, max_concurrency: Opti
     try:
         result = drive(request, on_event=progress, on_plan=_echo_pinned)
     except Exception as e:
-        signals.hold()
+        signals.ignore()
         if progress.instance_id is not None:
             _report_failure(progress.instance_id, e, output_dir, as_json)
         raise
+    signals.ignore()
     _finish(result, fail_under, output_dir, as_json)
 
 
@@ -292,6 +293,13 @@ class _Signals:
 
     def hold(self) -> None:
         self.held = True
+
+    def ignore(self) -> None:
+        """Hold, with the signals ignored by the OS once the engine has handed the handlers back: the interpreter puts
+        a Python handler back to the default as it shuts down, but keeps an ignore."""
+        self.hold()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, signal.SIG_IGN)
 
     def _on_signal(self, signum: int, frame) -> None:
         if not self.held:
