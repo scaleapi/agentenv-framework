@@ -17,6 +17,8 @@ serial="emulator-5554"
 # How long Android may take to boot, and the device to power off, polled every 0.2 s.
 boot_wait_s=360
 power_off_wait_s=120
+# How long Android may take to list a keyboard just installed.
+keyboard_wait_s=30
 home=$(mktemp -d)
 export HOME=$home ANDROID_SDK_ROOT=$sdk ANDROID_HOME=$sdk ANDROID_USER_HOME=$home ANDROID_EMULATOR_HOME=$home \
     ANDROID_AVD_HOME=$home/avds XDG_RUNTIME_DIR=$home ADB_SERVER_SOCKET=localfilesystem:$home/adb.sock \
@@ -96,7 +98,7 @@ done
 if "$adb" -s "$serial" shell pm path dev.agentenv.helper >/dev/null 2>&1; then
     echo "prepare-android: selecting the helper keyboard" >&2
     # Android lists a keyboard some seconds after its install returns; until then it refuses to enable it.
-    for _ in $(seq 150); do
+    for _ in $(seq $((keyboard_wait_s * 5))); do
         "$adb" -s "$serial" shell ime list -a -s | tr -d '\r' | grep -qx dev.agentenv.helper/.HelperIme && break
         sleep 0.2
     done
