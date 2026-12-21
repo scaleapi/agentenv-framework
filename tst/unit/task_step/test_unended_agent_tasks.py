@@ -71,6 +71,22 @@ async def test_a_task_whose_cancel_landed_is_not_kept(instance_id, agent):
 
 
 @pytest.mark.asyncio
+async def test_a_poll_that_ran_out_of_time_without_its_cancel_landing_is_kept(instance_id, agent):
+    timed_out = TimeoutError("A2A task t-1 did not complete within 60s")
+    timed_out.task_id, timed_out.canceled = "t-1", False
+    await unended.remember(instance_id, "solve", "solver", "http://solver", timed_out)
+
+    assert _kept(instance_id) == [{"step_id": "solve", "agent_name": "solver", "a2a_url": "http://solver", "task_id": "t-1"}]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_that_names_no_task_is_not_kept(instance_id, agent):
+    await unended.remember(instance_id, "solve", "solver", "http://solver", TimeoutError("timed out"))
+
+    assert _kept(instance_id) == []
+
+
+@pytest.mark.asyncio
 async def test_while_its_agent_still_cant_be_reached_the_next_try_fails_and_keeps_it(instance_id, agent):
     await unended.remember(instance_id, "solve", "solver", "http://solver", _gave_up())
     agent.unreachable.add("http://solver")
