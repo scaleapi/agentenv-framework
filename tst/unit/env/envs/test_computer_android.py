@@ -233,6 +233,36 @@ def test_the_sdk_packages_are_fetched_into_the_cache_by_name_once(monkeypatch, t
     assert sorted(fetched) == sorted(bodies)
 
 
+def test_the_signing_tools_are_laid_out_once_by_their_pins_with_apksigner_executable(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    build_tools, java = io.BytesIO(), io.BytesIO()
+    with zipfile.ZipFile(build_tools, "w") as archive:
+        info = zipfile.ZipInfo("android-37.0/apksigner")
+        info.external_attr = 0o100755 << 16
+        archive.writestr(info, "#!/bin/sh\n")
+    with tarfile.open(fileobj=java, mode="w:gz") as archive:
+        info = tarfile.TarInfo("jdk-17.0.13+11-jre/bin/keytool")
+        info.size, info.mode = 3, 0o755
+        archive.addfile(info, io.BytesIO(b"key"))
+    bodies = {"https://example.test/build-tools.zip": build_tools.getvalue(),
+              "https://example.test/jre.tar.gz": java.getvalue()}
+    (tmp_path / "signing.toml").write_text("".join(
+        f'[{name}]\nurl = "{url}"\nsha256 = "{hashlib.sha256(body).hexdigest()}"\n'
+        for name, (url, body) in zip(("build_tools", "java"), bodies.items())))
+    monkeypatch.setattr(android_emulator, "SIGNING", tmp_path / "signing.toml")
+    fetched = []
+    monkeypatch.setattr(pinned.urllib.request, "urlopen",
+                        lambda url, timeout: fetched.append(url) or io.BytesIO(bodies[url]))
+
+    folder = android_emulator.signing_tools(lambda line: None)
+
+    assert android_emulator.signing_tools(lambda line: None) == folder
+    assert sorted(fetched) == sorted(bodies)
+    assert sorted(path.name for path in folder.iterdir()) == ["build-tools", "java"]
+    assert os.access(folder / "build-tools" / "apksigner", os.X_OK)
+    assert (folder / "java" / "bin" / "keytool").read_bytes() == b"key"
+
+
 SDK = "https://dl.google.com/android/repository"
 
 
@@ -408,10 +438,11 @@ def test_the_device_is_readied_with_its_build_settings_and_its_apks_in_their_ord
         apks.append(tmp_path / name)
 
     android_emulator.prepared(tmp_path / "avd", tmp_path / "base", apks, tmp_path / "staged", "launcher:1",
-                              gpu="swiftshader_indirect", cpus=4, memory_mb=4096, animations=False, locale="fr-FR",
-                              snapshot="clean")
+                              signing=tmp_path / "signing", gpu="swiftshader_indirect", cpus=4, memory_mb=4096,
+                              animations=False, locale="fr-FR", snapshot="clean")
 
     (args,) = runs
+    assert f"{tmp_path / 'signing'}:/signing:ro" in args
     variables = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-e")
     assert variables == {"GPU": "swiftshader_indirect", "CPUS": "4", "MEMORY_MB": "4096", "ANIMATIONS": "false",
                          "LOCALE": "fr-FR", "SNAPSHOT": "clean"}

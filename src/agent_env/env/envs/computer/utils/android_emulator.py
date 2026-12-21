@@ -3,6 +3,7 @@ the artifact pins them to."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -32,6 +33,8 @@ SNAPSHOT = "clean"
 PREPARE = RECIPE.parent / "prepare-android"
 #: How long reading one of Google's SDK manifests may take (``check_stable``).
 MANIFEST_TIMEOUT_S = 60
+#: The tools prepare-android signs a driver's APKs with, pinned (``signing_tools``).
+SIGNING = RECIPE.parent / "signing.toml"
 
 
 def exported_base(image: str, into: Path) -> Path:
@@ -47,12 +50,13 @@ def exported_base(image: str, into: Path) -> Path:
     return into / "base"
 
 
-def prepared(avd: Path, base: Path, apks: list[Path], staging: Path, launcher: str, *, gpu: str, cpus: int,
-             memory_mb: int, animations: bool | None, locale: str | None, snapshot: str | None) -> None:
+def prepared(avd: Path, base: Path, apks: list[Path], staging: Path, launcher: str, *, signing: Path, gpu: str,
+             cpus: int, memory_mb: int, animations: bool | None, locale: str | None, snapshot: str | None) -> None:
     """The AVD folder ``avd`` given the user data every deploy boots on: the device booted once in ``launcher``'s image,
     on this machine's KVM, from ``base``, at ``gpu``, ``cpus`` and ``memory_mb``, as a deploy boots it; ``animations``
-    and ``locale`` set, when given; ``apks`` installed in their order, staged in ``staging``; then saved as its snapshot
-    ``snapshot``, when given (``prepare-android``)."""
+    and ``locale`` set, when given; ``apks`` installed in their order, staged in ``staging``, an unsigned one signed
+    first with the tools at ``signing`` (``signing_tools``); then saved as its snapshot ``snapshot``, when given
+    (``prepare-android``)."""
     staging.mkdir(parents=True, exist_ok=True)
     for index, apk in enumerate(apks):
         shutil.copy(apk, staging / f"{index:03d}-{apk.name}")
@@ -62,10 +66,41 @@ def prepared(avd: Path, base: Path, apks: list[Path], staging: Path, launcher: s
     subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--device", "/dev/kvm",
                     "--user", f"{os.getuid()}:{os.getgid()}", "--group-add", str(os.stat("/dev/kvm").st_gid),
                     "-v", f"{base}:/base:ro", "-v", f"{avd}:/work/avd", "-v", f"{staging}:/work/apks:ro",
-                    "-v", f"{PREPARE}:/prepare-android:ro",
+                    "-v", f"{PREPARE}:/prepare-android:ro", "-v", f"{signing}:/signing:ro",
                     *(arg for name, value in settings.items() for arg in ("-e", f"{name}={value}")),
                     "--entrypoint", "/bin/bash", launcher, "/prepare-android"],
                    check=True, capture_output=True, text=True)
+
+
+def signing_tools(say: Callable[[str], None]) -> Path:
+    """The tools ``SIGNING`` pins, laid out in this machine's cache once: ``build-tools/``, holding apksigner, and
+    ``java/``, the JRE it runs on, with keytool; each fetched first, refused unless it comes with its sha256."""
+    pins = tomllib.loads(SIGNING.read_text())
+    cache = cache_root() / "android" / "signing"
+    folder = cache / hashlib.sha256(SIGNING.read_bytes()).hexdigest()[:16]
+    if folder.is_dir():
+        return folder
+    work = cache / f"{folder.name}.{uuid.uuid4().hex}.part"
+    try:
+        build_tools, java = pins["build_tools"], pins["java"]
+        unzip(fetched(build_tools["url"], build_tools["sha256"], cache / f"{build_tools['sha256']}.zip", say),
+              work / "unpacked")
+        with tarfile.open(fetched(java["url"], java["sha256"], cache / f"{java['sha256']}.tar.gz", say)) as tar:
+            tar.extractall(work / "unpacked", filter="data")
+        # Each archive holds one folder, named for its release.
+        for name, top in (("build-tools", "android-"), ("java", "jdk-")):
+            (only,) = (path for path in (work / "unpacked").iterdir() if path.name.startswith(top))
+            only.rename(work / name)
+        shutil.rmtree(work / "unpacked")
+        try:
+            work.rename(folder)
+        except OSError:
+            # Another compose on this machine laid them out first.
+            if not folder.is_dir():
+                raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return folder
 
 
 def downloaded(layer: Path, downloads: list[Download], say: Callable[[str], None]) -> None:
