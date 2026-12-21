@@ -178,20 +178,39 @@ async def test_a_claim_or_read_the_proxy_answers_503_is_made_again(monkeypatch, 
     assert proxies.wire.unavailable == {"/ext/proxy/claim": 0, "/ext/proxy/next": 0}
 
 
+async def _refused(self: ProxyClient, task_id: str, action: Any) -> Any:
+    raise ProxyRefused("the last recorded model call didn't make this call")
+
+
 @pytest.mark.asyncio
 async def test_a_turn_the_player_cant_play_ends_failed_naming_why(monkeypatch, tmp_path):
     proxies = _Proxies(monkeypatch, tmp_path)
-
-    async def refused(self: ProxyClient, task_id: str, action: Any) -> Any:
-        raise ProxyRefused("the last recorded model call didn't make this call")
-
-    monkeypatch.setattr(ProxyClient, "act", refused)
+    monkeypatch.setattr(ProxyClient, "act", _refused)
 
     async with ProxyPlayer(proxies.context):
         turn = await _send(await proxies.deploy("solver"), TEST_PROMPT)
 
     assert turn.task["status"]["state"] == "failed"
     assert "validate couldn't play the turn: ProxyRefused" in turn.reply.response_text
+
+
+@pytest.mark.parametrize("plays", [True, False])
+@pytest.mark.asyncio
+async def test_a_reply_the_proxy_answers_503_is_sent_again(monkeypatch, tmp_path, plays):
+    """A reply ends its turn, a turn the player can't play too, so the network failing one leaves no turn open."""
+    proxies = _Proxies(monkeypatch, tmp_path)
+    monkeypatch.setattr(proxy_player, "_RETRY_SECONDS", 0)
+    proxies.wire.unavailable["/ext/proxy/reply"] = 2
+    if not plays:
+        monkeypatch.setattr(ProxyClient, "act", _refused)
+
+    async with ProxyPlayer(proxies.context):
+        turn = await _send(await proxies.deploy("solver"), TEST_PROMPT)
+
+    assert turn.task["status"]["state"] == ("completed" if plays else "failed")
+    assert (turn.reply.response_text == FOUND if plays
+            else "validate couldn't play the turn: ProxyRefused" in turn.reply.response_text)
+    assert proxies.wire.unavailable["/ext/proxy/reply"] == 0
 
 
 @pytest.mark.asyncio

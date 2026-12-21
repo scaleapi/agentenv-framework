@@ -15,7 +15,7 @@ import httpx
 from agentenv_protocol.a2a_agent import PROXY_V1, ProxyTextPart, ProxyTool, ProxyToolAction, ProxyTurn
 
 from agent_env.a2a_agent.a2a_agent import A2AAgent
-from agent_env.task.episode.proxy import ProxyClient
+from agent_env.task.episode.proxy import ProxyClient, ProxyRefused
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 
 logger = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ async def _play(proxy: ProxyClient, agent: str, turn: ProxyTurn) -> None:
         tool = _named_tool(prompt, await proxy.tools(turn.task_id))
         if tool is None:
             await proxy.record(turn.task_id, {"role": "assistant", "content": NO_TOOL_REPLY}, MODEL, None)
-            await proxy.reply(turn.task_id, parts=[ProxyTextPart(text=NO_TOOL_REPLY)])
+            await _reply(proxy, turn.task_id, parts=[ProxyTextPart(text=NO_TOOL_REPLY)])
             return
         arguments = _arguments(prompt, tool)
         call = {"id": "call-0", "type": "function", "function": {"name": tool.name, "arguments": json.dumps(arguments)}}
@@ -111,13 +111,25 @@ async def _play(proxy: ProxyClient, agent: str, turn: ProxyTurn) -> None:
                                                                arguments=arguments))
         text = "".join(part.get("text", "") for part in result.content if part.get("type") == "text")
         await proxy.record(turn.task_id, {"role": "assistant", "content": text}, MODEL, None)
-        await proxy.reply(turn.task_id, parts=[ProxyTextPart(text=text)])
+        await _reply(proxy, turn.task_id, parts=[ProxyTextPart(text=text)])
     except asyncio.CancelledError:
         raise
     except Exception as e:  # a turn the player can't play fails as the agent's, not the validation's
         logger.warning(f"validate couldn't play proxy '{agent}''s turn {turn.task_id}: {e!r}")
-        with contextlib.suppress(httpx.HTTPError):
-            await proxy.reply(turn.task_id, error=f"validate couldn't play the turn: {e!r}")
+        with contextlib.suppress(ProxyRefused):
+            await _reply(proxy, turn.task_id, error=f"validate couldn't play the turn: {e!r}")
+
+
+async def _reply(proxy: ProxyClient, task_id: str, **reply: Any) -> None:
+    """The turn's end, sent again while the network fails it until the proxy takes it or the turn is gone, as it is
+    once a reply whose answer was lost ended it: nothing else would end the turn before its sender gives up."""
+    while True:
+        try:
+            await proxy.reply(task_id, **reply)
+            return
+        except httpx.HTTPError as e:
+            logger.warning(f"replying to proxy turn {task_id} failed, retrying: {e!r}")
+            await asyncio.sleep(_RETRY_SECONDS)
 
 
 def _named_tool(prompt: str, tools: list[ProxyTool]) -> Optional[ProxyTool]:
