@@ -320,6 +320,19 @@ async def test_after_always_on_one_ask_in_the_runs_session_recorded_and_never_de
 
 
 @pytest.mark.asyncio
+async def test_the_stored_rating_has_the_runs_scrubbed_values_redacted(monkeypatch, tmp_path):
+    secret = "sk-live-0123456789abcdef"
+    rig, ctx = await _always_on_run(monkeypatch, tmp_path, _reply("blue!"), _reply("amazing, thanks"),
+                                    json.dumps(rated(5, f"booked with {secret}", "S1")))
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await _rater().execute(ctx)
+
+    stored = get_config().get_object_store().get(ctx.metadata[SATISFACTION_KEY]["week"]["object_url"]).decode()
+    assert secret not in stored and f"booked with [redacted:{len(secret)}]" in stored
+
+
+@pytest.mark.asyncio
 async def test_after_always_on_the_messages_she_never_read_come_with_the_ask(monkeypatch, tmp_path):
     """After max_replies she stops reading, so the wrap-up is unread: it comes with the rating."""
     rig, ctx = await _always_on_run(monkeypatch, tmp_path, _reply("blue!"), json.dumps(rated(4, "booked, mostly")),

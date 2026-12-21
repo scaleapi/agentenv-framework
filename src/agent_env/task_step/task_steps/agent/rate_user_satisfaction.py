@@ -225,7 +225,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
             key = (f"{config.get_artifact_key_prefix()}user_sim_ratings/instance_id={context.instance_id or 'adhoc'}/"
                    f"{run_id}-{self.id}-{uuid.uuid4().hex[:8]}.json")
             summary["object_url"] = await asyncio.to_thread(
-                config.get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
+                config.get_object_store().put, key, json.dumps(context.scrub(full), indent=1, default=str).encode(),
                 content_type="application/json")
         except Exception as e:
             logger.warning(f"{self.type} '{self.id}': could not store the rating: {e}")

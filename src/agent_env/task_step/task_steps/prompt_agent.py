@@ -1894,13 +1894,17 @@ class _BuiltInUserSim:
                                               "gate_rewrites") if k in summary})
         try:
             key = self._read_key(full["turn"])
-            summary["object_url"] = await asyncio.to_thread(
-                get_config().get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
-                content_type="application/json")
+            summary["object_url"] = await self._put_read(key, full)
             self._stored = (key, full)
         except Exception as e:
             logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {full['turn']} again: {e}")
             summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+
+    async def _put_read(self, key: str, full: dict) -> str:
+        """Store the whole read ``full`` at ``key``, the run's values redacted, and return its url."""
+        return await asyncio.to_thread(get_config().get_object_store().put, key,
+                                       json.dumps(self._context.scrub(full), indent=1, default=str).encode(),
+                                       content_type="application/json")
 
     def _read_key(self, number: int) -> str:
         """A fresh object key for read ``number`` of this step."""
@@ -1921,9 +1925,7 @@ class _BuiltInUserSim:
             summary["first_answer"] = {"schema_errors": ans["first_answer"].get("schema_errors")}
         try:
             key = self._read_key(number)
-            summary["object_url"] = await asyncio.to_thread(
-                get_config().get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
-                content_type="application/json")
+            summary["object_url"] = await self._put_read(key, full)
             self._stored = (key, full)
         except Exception as e:
             logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {number}: {e}")
@@ -1940,9 +1942,7 @@ class _BuiltInUserSim:
             if "object_url" not in summary:
                 continue
             try:
-                summary["object_url"] = await asyncio.to_thread(
-                    get_config().get_object_store().put, self._read_key(full["turn"]),
-                    json.dumps(full, indent=1, default=str).encode(), content_type="application/json")
+                summary["object_url"] = await self._put_read(self._read_key(full["turn"]), full)
             except Exception as e:
                 logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {full['turn']} with its "
                                f"trajectories: {e}")
