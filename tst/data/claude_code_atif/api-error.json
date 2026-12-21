@@ -1,17 +1,17 @@
 {
  "scenario": "api-error",
- "cli": "2.1.322",
+ "cli": "2.1.354",
  "turns": [
   {
    "turn": {
     "index": 0,
     "context_id": "ctx-api-error",
-    "task_id": "b33c3abc-ab57-40ed-9a5b-1bcd6e472ce1",
-    "message_id": "650eb2624978488aacd8e0c01473b93d",
+    "task_id": "7935b4b4-f089-48a2-8ebd-7c0453051164",
+    "message_id": "b289605ae25a45edba51f0fffe38c095",
     "agent_name": "Claude Code",
     "agent_version": "1.0.0",
     "agent_model": "anthropic/claude-sonnet-5-5",
-    "started_at": "2026-11-22T02:48:51.958133Z",
+    "started_at": "2026-12-21T20:48:53.645899Z",
     "inbound": [
      "Reply with ok."
     ],
@@ -19,7 +19,7 @@
     "final": [
      "API Error: 400 refused by the recording proxy"
     ],
-    "ended_at": "2026-11-22T02:48:52.307455Z",
+    "ended_at": "2026-12-21T20:48:53.826639Z",
     "data": [
      {
       "data": {
@@ -38,7 +38,7 @@
      "type": "system",
      "subtype": "init",
      "cwd": "/app",
-     "session_id": "184a5b6f-3b51-4416-8192-6c728c1fe9ea",
+     "session_id": "32dee589-d072-42dd-b78f-c7f01cf25bf0",
      "tools": [
       "Task",
       "Bash",
@@ -78,17 +78,23 @@
      "model": "anthropic/claude-sonnet-5-5",
      "permissionMode": "bypassPermissions",
      "slash_commands": [
+      "compact",
+      "clear",
+      "goal",
+      "usage",
+      "code-review",
+      "context",
+      "loop",
+      "reload-skills",
       "deep-research",
       "dataviz",
       "update-config",
       "verify",
       "debug",
-      "code-review",
       "simplify",
       "batch",
       "fewer-permission-prompts",
       "doctor",
-      "loop",
       "claude-api",
       "workflow-authoring",
       "run",
@@ -97,12 +103,9 @@
       "agents",
       "auto-mode-setup",
       "autocompact",
-      "clear",
       "color",
-      "compact",
       "config",
       "output-style",
-      "context",
       "effort",
       "fast",
       "focus",
@@ -113,13 +116,10 @@
       "__remote-workflow",
       "workflow-launch-exec",
       "reload-plugins",
-      "reload-skills",
       "rename",
       "security-review",
-      "usage",
       "insights",
       "recap",
-      "goal",
       "list-agents",
       "team-onboarding"
      ],
@@ -130,7 +130,7 @@
       "reload-plugins"
      ],
      "apiKeySource": "none",
-     "claude_code_version": "2.1.322",
+     "claude_code_version": "2.1.354",
      "output_style": "default",
      "agents": [
       "claude",
@@ -172,6 +172,21 @@
        "name": "cc-plugin-plugin-authoring",
        "path": "builtin",
        "source": "cc-plugin-plugin-authoring@builtin"
+      },
+      {
+       "name": "cc-plugin-flag-gate",
+       "path": "builtin",
+       "source": "cc-plugin-flag-gate@builtin"
+      },
+      {
+       "name": "cc-plugin-flag",
+       "path": "builtin",
+       "source": "cc-plugin-flag@builtin"
+      },
+      {
+       "name": "cc-plugin-verbs",
+       "path": "builtin",
+       "source": "cc-plugin-verbs@builtin"
       }
      ],
      "capabilities": [
@@ -189,29 +204,51 @@
       "mcp_tool_ui_meta_v1",
       "ui_surface_v1",
       "mcp_call_result_not_for_model_v1",
-      "mcp_call_check_permissions_v1"
+      "mcp_call_soft_error_result_v1",
+      "mcp_call_check_permissions_v1",
+      "voice_call_talk_line_v1",
+      "voice_call_talk_line_v1:next",
+      "withdrawn_files_note_v2",
+      "withdrawn_tools_v1",
+      "file_attachments_keep_existing_v1",
+      "ui_pane_widget_v1",
+      "reload_plugins_refuse_if_busy_v1",
+      "get_usage_detached_v1",
+      "ask_remote_control_permission_v1",
+      "mcp_set_servers_starts_in_v1",
+      "rewind_replaces_restart_v1",
+      "rewind_replaces_restart_v2",
+      "rewind_refuse_if_open_elsewhere_v1",
+      "draft_activity_no_model_request_v1",
+      "notification_turn_card_host_v1",
+      "lifecycle_idle_v1",
+      "comment_images_v1",
+      "rewind_if_unanswered_v1"
      ],
      "analytics_disabled": true,
      "product_feedback_disabled": true,
-     "uuid": "e0d0a798-ad22-47b4-950f-3f82382f8fe3",
+     "served_by_anthropic": false,
+     "uuid": "1d3c7ee6-a15a-409f-877e-124782305415",
+     "sandbox_enabled": false,
      "memory_paths": {
       "auto": "/home/agent/.claude/projects/-app/memory/"
      },
      "original_cwd": "/app",
      "additional_directories": [],
-     "messaging_socket_path": "/tmp/cc-socks/1096.sock",
+     "messaging_socket_path": "/tmp/cc-socks/1101.sock",
      "fast_mode_state": "off",
      "fast_mode_disabled_reason": "sdk_opt_in_required",
      "per_turn_effort_active": true,
      "ultrathink_available": false,
      "ultrathink_typed_raises": false,
-     "view_mode": "default"
+     "view_mode": "default",
+     "written_at": "2026-12-21T20:48:53.779Z"
     },
     {
      "type": "assistant",
      "message": {
       "diagnostics": null,
-      "id": "a9237a78-3a58-4340-84d7-64d703a5efe5",
+      "id": "df7ba063-e568-4180-b794-ce9d50c6abb1",
       "container": null,
       "model": "<synthetic>",
       "role": "assistant",
@@ -248,17 +285,21 @@
       "context_management": null
      },
      "parent_tool_use_id": null,
-     "session_id": "184a5b6f-3b51-4416-8192-6c728c1fe9ea",
-     "uuid": "c432277e-59ed-4e2e-aa72-36e874ab5e4d",
-     "timestamp": "2026-11-22T02:48:52.281Z",
+     "session_id": "32dee589-d072-42dd-b78f-c7f01cf25bf0",
+     "uuid": "35f4ce5b-15e2-4320-9352-d12468c35b28",
+     "timestamp": "2026-12-21T20:48:53.804Z",
      "error": "unknown",
      "is_api_error_message": true,
-     "api_error_status": 400
+     "api_error_status": 400,
+     "api_error_params": {
+      "server_message": "refused by the recording proxy"
+     },
+     "api_error_type": "invalid_request_error"
     },
     {
      "duration_api_ms": 0,
      "stop_reason": "stop_sequence",
-     "session_id": "184a5b6f-3b51-4416-8192-6c728c1fe9ea",
+     "session_id": "32dee589-d072-42dd-b78f-c7f01cf25bf0",
      "total_cost_usd": 0,
      "usage": {
       "output_tokens_details": {
@@ -316,13 +357,15 @@
      "num_turns": 1,
      "subtype": "success",
      "api_error_status": 400,
+     "api_error_type": "invalid_request_error",
      "result": "API Error: 400 refused by the recording proxy",
      "type": "result",
-     "duration_ms": 79,
-     "uuid": "cff56c4a-fbf9-4ad9-aaab-d57a2f545020",
+     "duration_ms": 35,
+     "uuid": "4172e9aa-b7e8-4831-b8dc-7271cf2310c6",
      "queued_turn_count": 0,
      "result_index": 0,
-     "model_usage_since_last_result": {}
+     "model_usage_since_last_result": {},
+     "written_at": "2026-12-21T20:48:53.807Z"
     }
    ],
    "aux": [
@@ -330,8 +373,8 @@
      "name": "session",
      "record": {
       "type": "user",
-      "uuid": "990455d2-6c8a-4c17-9f47-23b0229cea04",
-      "timestamp": "2026-11-22T02:48:52.217Z",
+      "uuid": "2289591e-264b-45c9-9af3-bcdf8d2aabe3",
+      "timestamp": "2026-12-21T20:48:53.775Z",
       "isSidechain": false,
       "message": {}
      },
@@ -341,9 +384,9 @@
      "name": "tools",
      "record": {
       "type": "api-request-shape",
-      "shapeHash": "a2f232fa81dcec0661a1b2e451f9adb1ffb7e776608fcb58b6fd742b58d640d0",
+      "shapeHash": "9302ee4c4cf6ef482e858bea7649a44e017d176f33e1542da77dd0912ed1789b",
       "tools": {
-       "shared": "tools/a2f232fa81dcec06.json"
+       "shared": "tools/9302ee4c4cf6ef48.json"
       }
      },
      "after": 2
@@ -352,12 +395,12 @@
      "name": "session",
      "record": {
       "type": "assistant",
-      "uuid": "c432277e-59ed-4e2e-aa72-36e874ab5e4d",
-      "timestamp": "2026-11-22T02:48:52.281Z",
+      "uuid": "35f4ce5b-15e2-4320-9352-d12468c35b28",
+      "timestamp": "2026-12-21T20:48:53.804Z",
       "isSidechain": false,
       "isApiErrorMessage": true,
       "message": {
-       "id": "a9237a78-3a58-4340-84d7-64d703a5efe5",
+       "id": "df7ba063-e568-4180-b794-ce9d50c6abb1",
        "model": "<synthetic>",
        "usage": {
         "output_tokens_details": null,
@@ -383,6 +426,18 @@
       }
      },
      "after": 2
+    },
+    {
+     "name": "turn",
+     "record": {
+      "type": "turn",
+      "cost_usd": null,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0
+     },
+     "after": 3
     }
    ],
    "usage": {
@@ -393,6 +448,8 @@
     "cache_read_tokens": 0,
     "cache_write_tokens": 0,
     "input_includes_cache": true,
+    "service_tier": "standard",
+    "speed": "standard",
     "provider_details": {
      "cache_creation": {
       "ephemeral_5m_input_tokens": 0,
