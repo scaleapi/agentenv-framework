@@ -170,7 +170,7 @@ def test_a_404_from_the_endpoint_says_it_may_not_serve_anthropics_messages_api(m
 
 @pytest.mark.parametrize("workspace, project", [
     ("/app", "-app"),
-    ("/workspaces/my_ws.x-y/Sub Dir", "-workspaces-my-ws-x-y-Sub-Dir"),  # as the CLI names it, checked against 2.1.322
+    ("/workspaces/my_ws.x-y/Sub Dir", "-workspaces-my-ws-x-y-Sub-Dir"),  # as the CLI names it, checked against 2.1.354
 ])
 def test_a_sessions_transcripts_are_where_the_cli_keeps_them_for_its_workspace(workspace, project):
     assert claude_bridge.project_dir(Path(workspace)) == claude_bridge.CLAUDE_STATE_DIR / "projects" / project
