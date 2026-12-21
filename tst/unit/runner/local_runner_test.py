@@ -207,6 +207,79 @@ async def test_workers_bound_concurrency(docs, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_with_no_workers_configured_it_runs_two_at_once_unless_a_caller_admits_more(docs, monkeypatch):
+    gauge = {"cur": 0, "max": 0}
+
+    async def track(_kw):
+        gauge["cur"] += 1
+        gauge["max"] = max(gauge["max"], gauge["cur"])
+        await asyncio.sleep(0.15)
+        gauge["cur"] -= 1
+
+    _install_task(monkeypatch, _FakeTask(on_run=track))
+    runner = LocalRunner()
+    assert (runner.workers, runner.workers_limit) == (2, None)
+    runner.admit(3)
+    runner.admit(1)
+    handles = [await runner.submit("t1", 1) for _ in range(5)]
+    try:
+        for h in handles:
+            await _drain(runner, h.run_id)
+    finally:
+        await runner.stop()
+    assert (gauge["max"], runner.workers) == (3, 3)
+
+
+@pytest.mark.asyncio
+async def test_settle_waits_for_the_teardown_of_a_run_already_marked_ended(docs, monkeypatch):
+    torn_down = asyncio.Event()
+
+    async def slow_teardown(run_id, context):
+        await asyncio.sleep(0.3)
+        torn_down.set()
+
+    _install_task(monkeypatch, _FakeTask())
+    monkeypatch.setattr(LocalRunner, "_tear_down", staticmethod(slow_teardown))
+    runner = LocalRunner(workers=1)
+    handle = await runner.submit("t1", 1)
+    try:
+        assert (await _drain(runner, handle.run_id)).status is RunStatus.COMPLETED
+        assert not torn_down.is_set()
+        await asyncio.wait_for(runner.settle([handle.run_id, "no-such-run"]), 5)
+        assert torn_down.is_set()
+    finally:
+        await runner.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_runner_runs_and_cancels_again(docs, monkeypatch):
+    started = asyncio.Event()
+
+    async def slow(_kw):
+        started.set()
+        await asyncio.sleep(30)
+
+    _install_task(monkeypatch, _FakeTask(on_run=slow))
+    runner = LocalRunner(workers=1)
+    await runner.stop()
+    handle = await runner.submit("t1", 1)
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert await runner.cancel(handle.run_id) is True
+        assert (await _drain(runner, handle.run_id)).status is RunStatus.CANCELED
+    finally:
+        await runner.stop()
+
+
+def test_configured_workers_are_a_ceiling_a_caller_is_refused_above():
+    runner = LocalRunner(workers=2)
+    runner.admit(2)
+    with pytest.raises(ValueError, match="runs at most 2 runs at once"):
+        runner.admit(3)
+    assert (runner.workers, runner.workers_limit) == (2, 2)
+
+
+@pytest.mark.asyncio
 async def test_cancel_preempts_a_running_task(docs, monkeypatch):
     """Cancel actually stops the work — Task.run() is preempted at its current await, so a
     later step never runs (not just a relabel to CANCELED)."""

@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 from agentenv_protocol import client as protocol_v1
 
@@ -153,17 +153,9 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
     (``seed_template``), and a placeholder inside a reference raises ``TemplateError``."""
     if not seed:
         return list(steps)
-    placeholders = re.compile("|".join(re.escape(f"<{key}>") for key in seed))
+    placeholders = _seed_placeholders(seed)
     seeded_in_place: set[tuple[int, object]] = set()
-
-    def _sub(value):
-        if isinstance(value, str):
-            return placeholders.sub(lambda match: str(seed[match.group(0)[1:-1]]), value)
-        if isinstance(value, list):
-            return [x if (id(value), i) in seeded_in_place else _sub(x) for i, x in enumerate(value)]
-        if isinstance(value, dict):
-            return {k: v if (id(value), k) in seeded_in_place else _sub(v) for k, v in value.items()}
-        return value
+    fill = _seed_filler(seed, seeded_in_place)
 
     out: list["TaskStep"] = []
     for step in steps:
@@ -172,12 +164,41 @@ def substitute_seed_in_steps(steps: list["TaskStep"], seed: dict) -> list["TaskS
         for where, _kind, holder, key in list(declared_strings(type(step), data)):
             holder[key] = seed_template(step, where, holder[key], placeholders, seed)
             seeded_in_place.add((id(holder), key))
-        data = _sub(data)
+        data = fill(data)
         seeded = attach_base_fields(type(step).from_dict(data), data)
         if (keep := getattr(seeded, "seeded_from", None)) is not None:  # a step that keeps something as written
             keep(step)
         out.append(seeded)
     return out
+
+
+def substitute_seed(value: Any, seed: dict) -> Any:
+    """``value`` with each ``<key>`` placeholder of ``seed`` replaced in every string leaf, as
+    ``substitute_seed_in_steps`` fills a step's settings: for what a step keeps beside them, such as a run step's
+    prompt read when the task loads."""
+    return _seed_filler(seed)(value) if seed else value
+
+
+def _seed_placeholders(seed: dict) -> re.Pattern[str]:
+    return re.compile("|".join(re.escape(f"<{key}>") for key in seed))
+
+
+def _seed_filler(seed: dict, seeded_in_place: Optional[set[tuple[int, object]]] = None) -> Callable[[Any], Any]:
+    """Replaces ``seed``'s placeholders in every string leaf of a value, in one left-to-right pass so substituted text
+    is never re-scanned, skipping a leaf in ``seeded_in_place`` (``(id(container), key)``). ``seed`` is not empty."""
+    placeholders = _seed_placeholders(seed)
+    skip = seeded_in_place if seeded_in_place is not None else set()
+
+    def _sub(value):
+        if isinstance(value, str):
+            return placeholders.sub(lambda match: str(seed[match.group(0)[1:-1]]), value)
+        if isinstance(value, list):
+            return [x if (id(value), i) in skip else _sub(x) for i, x in enumerate(value)]
+        if isinstance(value, dict):
+            return {k: v if (id(value), k) in skip else _sub(v) for k, v in value.items()}
+        return value
+
+    return _sub
 
 
 def _dependency_ids(steps: list["TaskStep"]) -> dict[str, set[str]]:

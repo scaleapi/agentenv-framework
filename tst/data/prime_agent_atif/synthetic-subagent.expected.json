@@ -1,0 +1,190 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-prime-agent-synthetic-subagent",
+ "agent": {
+  "name": "Prime Agent",
+  "version": "1.0.0",
+  "model_name": "PrimeIntellect/INTELLECT-4"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-21T08:59:59.600Z",
+   "source": "user",
+   "message": "In your Python REPL, use rlm.spawn to start a subagent that runs `wc -l /etc/passwd` and reports the count back to you, wait for its result, then reply with only that number.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-subagent",
+     "task_id": "task-synthetic-subagent-0",
+     "message_id": "msg-synthetic-subagent-0",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-21T09:00:00.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "",
+   "reasoning_content": "I'll spawn a counter subagent.",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_0",
+     "function_name": "python_repl",
+     "arguments": {
+      "code": "result = await rlm.spawn('Run `wc -l /etc/passwd` with bash() and reply with only the count.', name='counter')\nprint(result)"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_0",
+      "content": "19\n",
+      "subagent_trajectory_ref": [
+       {
+        "trajectory_id": "019b2a20-2e3f-7c61-9f3d-7a8b9c0d1e03"
+       }
+      ]
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 5120,
+    "cached_tokens": 0,
+    "completion_tokens": 74,
+    "cost_usd": 0.0005415999999999999,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-21T09:00:03.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "19",
+   "metrics": {
+    "prompt_tokens": 5230,
+    "cached_tokens": 5120,
+    "completion_tokens": 6,
+    "cost_usd": 6.46e-05,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "subagent_trajectories": [
+  {
+   "schema_version": "ATIF-v1.8",
+   "trajectory_id": "019b2a20-2e3f-7c61-9f3d-7a8b9c0d1e03",
+   "agent": {
+    "name": "counter",
+    "version": "unknown",
+    "model_name": "PrimeIntellect/INTELLECT-4"
+   },
+   "steps": [
+    {
+     "step_id": 1,
+     "timestamp": "2026-12-21T09:00:01.300Z",
+     "source": "agent",
+     "model_name": "PrimeIntellect/INTELLECT-4",
+     "reasoning_effort": "high",
+     "message": "",
+     "tool_calls": [
+      {
+       "tool_call_id": "call_0#2",
+       "function_name": "python_repl",
+       "arguments": {
+        "code": "print(bash('wc -l < /etc/passwd'))"
+       }
+      }
+     ],
+     "observation": {
+      "results": [
+       {
+        "source_call_id": "call_0#2",
+        "content": "19\n"
+       }
+      ]
+     },
+     "metrics": {
+      "prompt_tokens": 3900,
+      "cached_tokens": 0,
+      "completion_tokens": 31,
+      "cost_usd": 0.00040239999999999997,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 0,
+        "cost_source": "harness"
+       }
+      }
+     },
+     "llm_call_count": 1
+    },
+    {
+     "step_id": 2,
+     "timestamp": "2026-12-21T09:00:02.300Z",
+     "source": "agent",
+     "model_name": "PrimeIntellect/INTELLECT-4",
+     "reasoning_effort": "high",
+     "message": "19",
+     "metrics": {
+      "prompt_tokens": 3960,
+      "cached_tokens": 3840,
+      "completion_tokens": 5,
+      "cost_usd": 5.24e-05,
+      "extra": {
+       "agentenv": {
+        "cache_write_tokens": 0,
+        "cost_source": "harness"
+       }
+      }
+     },
+     "llm_call_count": 1
+    }
+   ]
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 18210,
+  "total_completion_tokens": 116,
+  "total_cached_tokens": 8960,
+  "total_cost_usd": 0.001061,
+  "total_steps": 3,
+  "extra": {
+   "agentenv": {
+    "cost_source": "harness",
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "prime-agent-json/1",
+   "adapter": {
+    "name": "prime-agent-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

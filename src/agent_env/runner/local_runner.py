@@ -20,7 +20,7 @@ import socket
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Collection, Optional
 
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import KEEP_KEY, RunHandle, RunRecord, Runner, RunStatus, run_outcome
@@ -49,10 +49,14 @@ class LocalRunner(Runner):
     # How long after it last marked a run seen an owner still counts as alive, whatever its pid looks like.
     OWNER_LEASE_SECONDS = run_store.OWNER_LEASE_SECONDS
 
-    def __init__(self, workers: int = 2) -> None:
-        if workers < 1:
+    # How many runs it runs at once when its configuration sets no workers, unless a caller admits more.
+    DEFAULT_WORKERS = 2
+
+    def __init__(self, workers: Optional[int] = None) -> None:
+        if workers is not None and workers < 1:
             raise ValueError(f"workers must be >= 1, got {workers}")
-        self.workers = int(workers)
+        self._configured = None if workers is None else int(workers)
+        self.workers = self._configured or self.DEFAULT_WORKERS
         self._sem = asyncio.Semaphore(self.workers)
         self._inflight: dict[str, asyncio.Task] = {}
         self._tearing_down: set[str] = set()  # runs past their task, removing what it deployed
@@ -110,7 +114,8 @@ class LocalRunner(Runner):
     async def stop(self) -> None:
         """Cancel the runs still working and wait for every run, letting a teardown under way finish: each bounds
         its own teardown by TEARDOWN_WAIT_SECONDS. A run still going after a run's whole allowance, a step that
-        ignored its cancel or a teardown that never ended, is cancelled again and left behind."""
+        ignored its cancel or a teardown that never ended, is cancelled again and left behind. Once it returns the
+        runner runs again as new, so a process that runs one eval after another can stop it after each."""
         self._stopping = True
         if self._watch is not None:
             self._watch.cancel()
@@ -137,6 +142,7 @@ class LocalRunner(Runner):
                     finally:  # a run that ends later tears down whatever this one didn't
                         self._abandoned.difference_update(left)
         self._inflight.clear()
+        self._stopping = False
 
     async def _tear_down_abandoned(self, run_ids: list[str]) -> None:
         try:
@@ -153,6 +159,23 @@ class LocalRunner(Runner):
                                run_id, type(result).__name__, result)
 
     # --- Runner API --------------------------------------------------------
+
+    async def settle(self, run_ids: Collection[str]) -> None:
+        """Wait for each run's task, which ends with its teardown: a run is marked ended before its teardown runs."""
+        tasks = [task for run_id in run_ids if (task := self._inflight.get(run_id)) is not None]
+        if tasks:
+            await asyncio.wait(tasks)
+
+    @property
+    def workers_limit(self) -> Optional[int]:
+        return self._configured
+
+    def admit(self, concurrency: int) -> None:
+        """Refused above configured workers; with none configured, its default grows to ``concurrency``."""
+        super().admit(concurrency)
+        for _ in range(concurrency - self.workers):
+            self._sem.release()
+        self.workers = max(self.workers, concurrency)
 
     async def submit(
         self,

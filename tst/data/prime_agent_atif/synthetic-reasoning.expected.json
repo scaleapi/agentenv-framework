@@ -1,0 +1,75 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-prime-agent-synthetic-reasoning",
+ "agent": {
+  "name": "Prime Agent",
+  "version": "1.0.0",
+  "model_name": "PrimeIntellect/INTELLECT-4"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-21T09:59:59.600Z",
+   "source": "user",
+   "message": "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-reasoning",
+     "task_id": "task-synthetic-reasoning-0",
+     "message_id": "msg-synthetic-reasoning-0",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-21T10:00:00.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "max",
+   "message": "400",
+   "reasoning_content": "Multiples of 3 below 1000: 333. Of 5: 199. Of 15: 66. Divisible by 3 or 5: 333 + 199 - 66 = 466. Not by 15: 466 - 66 = 400.",
+   "metrics": {
+    "prompt_tokens": 3880,
+    "cached_tokens": 0,
+    "completion_tokens": 1450,
+    "cost_usd": 0.000968,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 3880,
+  "total_completion_tokens": 1450,
+  "total_cached_tokens": 0,
+  "total_cost_usd": 0.000968,
+  "total_steps": 2,
+  "extra": {
+   "agentenv": {
+    "cost_source": "harness",
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "prime-agent-json/1",
+   "adapter": {
+    "name": "prime-agent-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

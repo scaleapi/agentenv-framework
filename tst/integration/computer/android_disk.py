@@ -20,6 +20,7 @@ from pathlib import Path
 
 from agent_env.config.paths import cache_root
 from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
+from tst.util.docker_cli import docker_cli
 
 SDK = "https://dl.google.com/android/repository/"
 DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
@@ -180,9 +181,8 @@ def _as_root(member: tarfile.TarInfo) -> tarfile.TarInfo:
 
 def _image(tag: str, dockerfile: str, context: Path, *args: str) -> str:
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
-        built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
-                                f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context)],
-                               input=dockerfile, text=True, capture_output=True)
+        built = docker_cli("build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
+                           f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context), input=dockerfile)
         if built.returncode:
             raise RuntimeError(f"building {tag} failed:\n{built.stderr}")
     return tag
@@ -257,7 +257,7 @@ def _unzip(archive: Path, into: Path) -> None:
 def _unpack_deb(deb: Path, lib: Path, launcher: str) -> None:
     """``deb``'s shared libraries, in its usr/lib/x86_64-linux-gnu, copied into ``lib``."""
     lib.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-                    "-v", f"{deb.parent}:/debs:ro", "-v", f"{lib}:/lib-out", "--entrypoint", "sh", launcher, "-c",
-                    f'd=$(mktemp -d) && dpkg-deb -x "/debs/{deb.name}" "$d" && cp -a "$d"/usr/lib/x86_64-linux-gnu/. /lib-out/'],
-                   check=True, capture_output=True, text=True)
+    docker_cli("run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+               "-v", f"{deb.parent}:/debs:ro", "-v", f"{lib}:/lib-out", "--entrypoint", "sh", launcher, "-c",
+               f'd=$(mktemp -d) && dpkg-deb -x "/debs/{deb.name}" "$d" && cp -a "$d"/usr/lib/x86_64-linux-gnu/. /lib-out/',
+               check=True)

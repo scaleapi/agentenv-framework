@@ -1,15 +1,14 @@
-"""Each shipped agent's recorded atif/1 runs (``tst/data/<agent>_atif``), converted offline through the agent's own
-image, give back the document it served live, and convert back to native: the agents bundle's image, written as a
-bundle run writes it, is deployed by ``agent_env.a2a_agent.offline`` with no model, env or credentials configured, and
-agent-env imports none of its code. Needs a Docker daemon, and network access to build an image no release published."""
+"""The recorded atif/1 runs (``tst/data/<agent>_atif``) of each shipped agent whose card offers atif/1
+(``SERVES_ATIF``), converted offline through the agent's own image, give back the document it served live, and convert
+back to native: the agents bundle's image, written as a bundle run writes it, is deployed by
+``agent_env.a2a_agent.offline`` with no model, env or credentials configured, and agent-env imports none of its code.
+Needs a Docker daemon, and network access to build an image no release published."""
 import asyncio
 import logging
-from pathlib import Path
 
 import pytest
 from agentenv_protocol.atif import check_media, media_refs, strip_profile
 
-import agent_env
 from agent_env.a2a_agent import A2AAgent
 from agent_env.a2a_agent.offline import offline_adapter
 from agent_env.artifact.store import reset_artifact_store
@@ -17,12 +16,9 @@ from agent_env.bundle.installed import write_installed
 from agent_env.config import configure, reset_config
 from agent_env.store.object_store.local.grant_server import grant_server
 from agent_env.store.routing import namespace_routing
-from tst.util.atif_recorded import served
+from tst.util.atif_recorded import SERVES_ATIF, served
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
-
-AGENTS = sorted(folder.name for folder in (Path(agent_env.__file__).parent / "agents" / "agents").iterdir()
-                if any(folder.glob("*_atif.py")))
 
 
 @pytest.fixture
@@ -59,7 +55,7 @@ def _turn_media(tasks: list[dict]) -> set[str]:
             for item in task["turn"].get(key) or () if isinstance(item, dict) and "media" in item}
 
 
-@pytest.mark.parametrize("agent", AGENTS)
+@pytest.mark.parametrize("agent", sorted(SERVES_ATIF))
 def test_an_agents_recorded_runs_convert_offline_through_its_image_to_what_it_served(stores, agent: str) -> None:
     scenarios = served(agent)
     agent_id = f"@local/agentenv-framework/agents/{agent}"

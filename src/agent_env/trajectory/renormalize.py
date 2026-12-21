@@ -2,9 +2,11 @@
 carries it: one document per agent and A2A context, a backfill for a run that didn't prescribe atif/1. A run that did
 keeps each turn's atif/1 copy in place of its native one, so a context with such a turn has nothing to replay and is
 refused. Each turn's context is rebuilt from what the run recorded of it, which holds no times, so the document has
-none the native records don't give, and the final response of the last turn of each prompt step alone; an always_on
-wake's prompt is kept as its step kept it, each text part cut to ``always_on.TURN_TEXT_CHARS``. Each document is
-redacted as an export is, checked, and stored beside the run's native copies, one folder per attempt,
+none the native records don't give, and the final response of the last turn of each prompt step alone. An always_on
+turn's prompt, which its step kept cut, is whole again from the run's stored timeline
+(``always_on_prompts.whole_prompts``), and one the timeline doesn't give stays cut, the record naming it
+(``prompts_cut``). Each document is redacted as an export is, checked, and stored beside the run's native copies, one
+folder per attempt,
 ``{prefix}atif/instance_id=<run>/<agent>/renormalized/<attempt>/<trajectory id>.json`` with its media, and every
 context's outcome, its adapter version among it, is recorded beside that folder as ``renormalized/<attempt>.json``;
 stored prompt responses are never changed."""
@@ -30,7 +32,7 @@ from agent_env.config import get_config
 from agent_env.store.base import NotFoundError
 from agent_env.store.routing import run_scope
 from agent_env.store.object_store import ObjectStore
-from agent_env.task_step.context import AtifCopiesMetadata, TaskStepContext, turn_trajectories
+from agent_env.task_step.context import AtifCopiesMetadata, PromptResponse, TaskStepContext, turn_trajectories
 from agent_env.task_step.snapshot_utils.agent_state_capture import trajectory_prefix_key
 from agent_env.task_step.snapshot_utils.atif_copies import (
     ATIF_COPIES_KEY,
@@ -38,6 +40,9 @@ from agent_env.task_step.snapshot_utils.atif_copies import (
     document_name,
     run_folder_key,
 )
+from agent_env.task_step.task_steps.always_on import stored_timeline
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
+from agent_env.task_step.task_steps.always_on_prompts import WholePrompt, was_cut, whole_prompts
 from agent_env.trajectory.secrets import Redactor, run_secrets
 
 #: The folder, in an agent's atif/1 folder, that holds its renormalized copies, one folder per adapter version.
@@ -64,6 +69,10 @@ class NativeTurn:
     inbound: list[str]
     final: list[str] | None
     error: dict[str, str] | None
+    #: Why its prompt is as its step kept it, cut, when the run's timeline doesn't give it whole.
+    prompt_cut: str | None = None
+    #: Whether its prompt's text parts are one, as a timeline that didn't keep where each began joined them.
+    prompt_joined: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +109,10 @@ class Renormalized:
     rules: list[str] = field(default_factory=list)
     reason: str | None = None
     redacted: dict[str, int] = field(default_factory=dict)
+    #: Each turn, by its number in the context, whose prompt stays as its step kept it, cut, and why.
+    prompts_cut: list[dict[str, Any]] = field(default_factory=list)
+    #: The turns whose prompt's text parts are one (``NativeTurn.prompt_joined``).
+    prompts_joined: list[int] = field(default_factory=list)
 
 
 def native_contexts(context: TaskStepContext) -> tuple[list[NativeContext], list[Refused]]:
@@ -120,6 +133,7 @@ def native_contexts(context: TaskStepContext) -> tuple[list[NativeContext], list
         key = (agent, response.a2a_context_id)
         records = turn_trajectories(response.target_agent_per_turn_trajectories) or []
         parts = response.source_agent_per_turn_prompt_parts or []
+        whole = _whole_prompts(context, response, parts)
         for index, url in enumerate(urls):
             number = len(turns.get(key, [])) + 1
             stored_as = records[index].get("format") if index < len(records) else None
@@ -130,17 +144,36 @@ def native_contexts(context: TaskStepContext) -> tuple[list[NativeContext], list
             elif url is None or named is None:
                 refused.setdefault(key, f"turn {number} stored no native trajectory")
             last = index == len(urls) - 1
-            prompt = parts[index] if index < len(parts) else None
+            rebuilt = whole.get(index)
+            prompt = rebuilt.parts if rebuilt is not None and rebuilt.parts is not None else (
+                parts[index] if index < len(parts) else None)
             inbound = _texts(prompt) if prompt is not None else (
                 [response.prompt_text] if index == 0 and response.prompt_text else [])
             error = {"kind": "agent_error", "message": response.error_message or response.error_type} if (
                 last and response.error_type) else None
             turns.setdefault(key, []).append(NativeTurn(
                 url=url or "", task_id=named.group(1) if named else f"turn-{number}", inbound=inbound,
-                final=[response.response] if last and response.response and not error else None, error=error))
+                final=[response.response] if last and response.response and not error else None, error=error,
+                prompt_cut=rebuilt.reason if rebuilt is not None else None,
+                prompt_joined=rebuilt is not None and rebuilt.joined))
     found = [NativeContext(agent, context_id, recorded) for (agent, context_id), recorded in turns.items()
              if (agent, context_id) not in refused]
     return found, unkeyed + [Refused(agent, context_id, reason) for (agent, context_id), reason in refused.items()]
+
+
+def _whole_prompts(context: TaskStepContext, response: PromptResponse, parts: list) -> dict[int, WholePrompt]:
+    """Each turn an always_on step's ``response`` kept cut, by its index, whole again from the step's stored timeline,
+    or why it stays cut; none for another step's, which keeps its turns' prompts whole."""
+    record = (context.metadata.get(ALWAYS_ON_KEY) or {}).get(response.step_id or "")
+    if not isinstance(record, dict) or not any(was_cut(turn) for turn in parts):
+        return {}
+    if not record.get("object_url"):
+        error = record.get("timeline_store_error")
+        return whole_prompts(parts, None, missing=f"the run's timeline wasn't stored{f' ({error})' if error else ''}")
+    try:
+        return whole_prompts(parts, stored_timeline(record))
+    except Exception as exc:
+        return whole_prompts(parts, None, missing=f"the run's timeline doesn't read: {type(exc).__name__}: {exc}")
 
 
 async def renormalize_run(instance_id: str, context: TaskStepContext, *, agent_version: int | None = None,
@@ -217,7 +250,10 @@ def _agent(context: TaskStepContext, agent_name: str, version: int | None) -> A2
 
 async def _one(adapter: Any, entry: NativeContext, attempt: str, folder: str, store: ObjectStore,
                redactor: Redactor) -> Renormalized:
-    result = Renormalized(agent=entry.agent, context_id=entry.context_id, turns=len(entry.turns), attempt=attempt)
+    result = Renormalized(agent=entry.agent, context_id=entry.context_id, turns=len(entry.turns), attempt=attempt,
+                          prompts_cut=[{"turn": number, "reason": turn.prompt_cut}
+                                       for number, turn in enumerate(entry.turns, 1) if turn.prompt_cut],
+                          prompts_joined=[number for number, turn in enumerate(entry.turns, 1) if turn.prompt_joined])
     try:
         tasks = [{"turn": ServedTurn(index=index, context_id=entry.context_id, task_id=turn.task_id,
                                      agent_name=entry.agent, inbound=turn.inbound,

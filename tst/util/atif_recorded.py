@@ -16,6 +16,11 @@ from typing import Any
 
 from agentenv_protocol.atif import KitResult, RecordedTask, check_adapter
 
+#: The bundled agents whose card offers atif/1 beside native, which ``tst/unit/agents/test_trajectory_formats.py`` holds
+#: each card to, each with its recorded runs.
+SERVES_ATIF = frozenset({"antigravity", "browser-use", "claude-code", "codex", "gemini", "grok-build", "hermes",
+                         "letta-code", "muse-code", "opencode", "openhands", "pi", "prime-agent", "proxy", "pydantic-ai"})
+
 
 class Recordings:
     """The recordings in ``folder``, replayed through ``adapter``. ``aux`` turns a fixture's aux entry into the one the

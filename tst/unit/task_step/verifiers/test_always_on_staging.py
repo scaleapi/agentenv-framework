@@ -88,6 +88,17 @@ def test_each_turn_is_in_its_wake_by_url_and_a_nudge_in_its_wake(run):
     assert staged.record["formats"] == {"claude-code-stream-json": 1, "otel": 1, "gemini-stream-json": 1}
 
 
+def test_the_text_and_lengths_wake_and_nudge_events_keep_for_renormalize_change_nothing_a_judge_is_given(run):
+    timeline, turns = run
+    kept = copy.deepcopy(timeline)
+    for event in kept:
+        if event["event"] == "wake":
+            event["text_lengths"] = [len(event.get("parts_text") or "")]
+        elif event["event"] == "nudge":
+            event.update(parts_text="Your closing text was not delivered.", text_lengths=[36])
+    assert stage_run(kept, turns).files == stage_run(timeline, turns).files
+
+
 def test_a_missing_or_unreadable_trajectory_is_flagged_where_its_calls_would_be(run):
     timeline, turns = run
     staged = stage_run(timeline, turns)
@@ -843,3 +854,16 @@ def test_a_failure_note_keeps_its_kind_and_its_text_inline_while_a_long_part_of_
     assert note["text"].startswith("The harness says this wake failed: gateway") and message in note["text"]
     assert ("- error: the harness says the wake failed (gateway); an infrastructure failure isn't the assistant's "
             "doing (wakes/wake_001.jsonl:") in staged.files[INDEX_FILE]
+
+
+def test_a_user_sim_read_s_trajectories_are_never_staged():
+    """A read's user sim trajectories, its calls' urls and their records, are the run's, not the user's or the
+    assistant's: the judge is shown the same run with them or without."""
+    read = {"event": "user_sim_read", "virtual_time": "2026-12-02T09:06:00Z", "version": "v3", "outcome": "reply",
+            "message": "Yes, refund it.", "mode": "scheduled"}
+    record = {"format": "atif/1", "atif": {"url": "mem://atif/user-sim/conversation.json", "task_id": "user-1",
+                                           "through_step": 4, "status": "valid", "rules": [], "reason": None}}
+    with_them = _one_wake([], {**read, "user_sim_trajectory_urls": ["mem://atif/user-sim/conversation.json"],
+                               "user_sim_trajectories": [record]})
+
+    assert with_them.files == _one_wake([], read).files

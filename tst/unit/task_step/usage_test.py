@@ -6,7 +6,9 @@ from agentenv_protocol.a2a_agent import Usage
 from agent_env.a2a_agent.protocol import TerminalResponse
 from agent_env.config.model import ModelRole
 from agent_env.config.model_call import ModelReply
-from agent_env.config.model_pricing import Assumed, Cost, CostStatus, ModelPrice, PriceTable, ReportedBy, Unpriced
+from agent_env.config.model_pricing import (
+    Assumed, ContextTier, Cost, CostStatus, ModelPrice, PriceTable, ReportedBy, Unpriced,
+)
 from agent_env.task_step.context import ATTEMPT_EPOCH, STEP_TRY, DeployedAgent, TaskStepContext
 from agent_env.task_step import usage as usage_module
 from agent_env.task_step.usage import RoleUsage, StepUsage
@@ -285,6 +287,65 @@ def test_an_endpoint_that_billed_only_some_calls_has_the_map_price_them_all(monk
     usage.call(ModelRole.JUDGE, Usage(**counts), model="gpt-4o-mini", endpoint_host=None)
     [entry] = context.metadata["step_usage"]["grade"]
     assert (entry["cost_status"], entry["cost_usd"]) == ("priced", pytest.approx(0.42))
+
+
+TIERED = PriceTable({"long-1": ModelPrice(input=2.0, output=8.0,
+                                         context_tiers=(ContextTier(272_000, input=4.0, output=12.0),))}, "catalog@7")
+PAST_THE_TIER = Usage(input_tokens=300_000, output_tokens=100, input_includes_cache=True)
+
+
+def test_a_call_given_as_one_is_charged_the_tier_it_passed_and_a_sum_of_calls_the_base_rates_marked(monkeypatch):
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: TIERED)
+    context = TaskStepContext()
+    StepUsage(context, "direct").call(ModelRole.JUDGE, PAST_THE_TIER, model="long-1", endpoint_host=None,
+                                      reported_by=ReportedBy.PROVIDER, one_call=True)
+    StepUsage(context, "agent").call(ModelRole.JUDGE, PAST_THE_TIER, model="long-1", endpoint_host=None)
+
+    [direct] = context.metadata["step_usage"]["direct"]
+    [agent] = context.metadata["step_usage"]["agent"]
+    assert (direct["cost_usd"], direct["unit_prices"]["input"], "cost_assumed" in direct) == (
+        pytest.approx(1.2012), 4.0, False)
+    assert (agent["cost_usd"], agent["unit_prices"]["input"], agent["cost_assumed"]) == (
+        pytest.approx(0.6008), 2.0, ["below_context_tier"])
+
+
+def test_a_call_given_as_one_beside_a_cut_off_one_keeps_its_cost_and_the_entry_a_lower_bound(monkeypatch):
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: TIERED)
+    context = TaskStepContext()
+    usage = StepUsage(context, "direct")
+    usage.cut_off_call(ModelRole.JUDGE, model="long-1", endpoint_host=None, reported_by=ReportedBy.PROVIDER)
+    usage.call(ModelRole.JUDGE, PAST_THE_TIER, model="long-1", endpoint_host=None, reported_by=ReportedBy.PROVIDER,
+               one_call=True)
+
+    [entry] = context.metadata["step_usage"]["direct"]
+    assert (entry["turns"], entry["partial"], entry["cost_status"], entry["cost_usd"]) == (
+        2, True, "priced", pytest.approx(1.2012))
+
+
+def test_a_call_given_as_one_that_cant_be_priced_beside_one_that_can_leaves_the_entry_a_lower_bound(monkeypatch):
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: TIERED)
+    context = TaskStepContext()
+    usage = StepUsage(context, "direct")
+    for counts in (PAST_THE_TIER, Usage(input_tokens=300_000, input_includes_cache=True)):
+        usage.call(ModelRole.JUDGE, counts, model="long-1", endpoint_host=None, reported_by=ReportedBy.PROVIDER,
+                   one_call=True)
+
+    [entry] = context.metadata["step_usage"]["direct"]
+    assert (entry["turns"], entry["input_tokens"], entry["partial"], entry["cost_status"], entry["cost_usd"]) == (
+        2, 600_000, True, "priced", pytest.approx(1.2012))
+
+
+def test_calls_given_as_one_none_of_which_can_be_priced_leave_the_entry_unpriced_but_complete(monkeypatch):
+    monkeypatch.setattr(usage_module, "configured_prices", lambda: TIERED)
+    context = TaskStepContext()
+    usage = StepUsage(context, "direct")
+    for _ in range(2):
+        usage.call(ModelRole.JUDGE, PAST_THE_TIER, model="unlisted-1", endpoint_host=None,
+                   reported_by=ReportedBy.PROVIDER, one_call=True)
+
+    [entry] = context.metadata["step_usage"]["direct"]
+    assert (entry["turns"], entry["input_tokens"], entry["partial"], entry["cost_status"]) == (
+        2, 600_000, False, "unpriced")
 
 
 def test_a_judges_call_cut_off_before_any_answered_starts_its_role_as_a_lower_bound(monkeypatch):

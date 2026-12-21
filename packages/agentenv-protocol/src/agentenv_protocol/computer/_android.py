@@ -11,7 +11,7 @@ import io
 import os
 import shutil
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import grpc
 from google.protobuf import empty_pb2
@@ -20,12 +20,14 @@ from pydantic import Field
 
 from ._desktop import drag_steps
 from ._emulator import emulator_controller_pb2 as pb
-from ._emulator import emulator_controller_pb2_grpc as pb_grpc
 from .driver import ComputerDriverEnvironment
 from .errors import ComputerError, DeliveryFailed, DeviceUnavailable, Unsupported
 from .operations import Display, Effect, Image, ReadyCheck, capture, click, display, drag, press, scroll, type_text
 from .platform import Platform
 from .settings import ComputerSettings
+
+if TYPE_CHECKING:
+    from ._emulator.emulator_controller_pb2_grpc import EmulatorControllerStub
 
 GRPC_ENV = "AGENTENV_EMULATOR_GRPC"
 GRPC_TOKEN_ENV = "AGENTENV_EMULATOR_GRPC_TOKEN"
@@ -84,7 +86,7 @@ class AndroidDriver(ComputerDriverEnvironment):
         self._address = os.environ.get(GRPC_ENV) or DEFAULT_GRPC
         token = os.environ.get(GRPC_TOKEN_ENV)
         self._metadata = (("authorization", f"Bearer {token}"),) if token else ()
-        self._stub: pb_grpc.EmulatorControllerStub | None = None
+        self._stub: EmulatorControllerStub | None = None
         self._screen: tuple[int, int] | None = None
         self._held: tuple[float, float] | None = None
 
@@ -92,8 +94,12 @@ class AndroidDriver(ComputerDriverEnvironment):
         """One call to the emulator, on a channel opened on first use; a failed one raises ``failure``: an input's
         DeliveryFailed, since it may have reached the device."""
         if self._stub is None:
+            # Here, not at module top: the generated stubs read grpc.__version__ on import, which _declare's stub
+            # grpc lacks.
+            from ._emulator.emulator_controller_pb2_grpc import EmulatorControllerStub
+
             options = [("grpc.max_receive_message_length", MAX_MESSAGE_BYTES)]
-            self._stub = pb_grpc.EmulatorControllerStub(grpc.aio.insecure_channel(self._address, options=options))
+            self._stub = EmulatorControllerStub(grpc.aio.insecure_channel(self._address, options=options))
         try:
             return await getattr(self._stub, rpc)(request, metadata=self._metadata, timeout=CALL_TIMEOUT_S)
         except grpc.aio.AioRpcError as e:

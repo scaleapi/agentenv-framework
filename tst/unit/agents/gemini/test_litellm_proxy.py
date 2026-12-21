@@ -407,6 +407,85 @@ async def test_an_answer_that_breaks_off_ends_the_stream_short_and_is_a_refused_
     assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
 
 
+class _QuietAnswer(httpx.AsyncByteStream):
+    """An answer that sends ``first`` (or nothing), goes quiet, then sends ``rest`` once ``release`` is set, or never,
+    as a model writing one long tool call does."""
+
+    def __init__(self, first: bytes | None, rest: bytes | None = None) -> None:
+        self.first, self.rest = first, rest
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def __aiter__(self):
+        if self.first is not None:
+            yield self.first
+        await self.release.wait()
+        if self.rest is not None:
+            yield self.rest
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _bodies_until(sent: asyncio.Queue, wanted: bytes) -> list[bytes]:
+    bodies: list[bytes] = []
+    while not bodies or bodies[-1] != wanted:
+        bodies.append(await _next_body(sent))
+    return bodies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [_FIRST, None], ids=["after-an-event", "before-any-of-it"])
+async def test_a_quiet_answer_sends_the_cli_newlines_so_it_keeps_waiting_and_is_still_an_answered_call(
+        monkeypatch, upstream, agent, app, first):
+    """The CLI tears down a body silent for 300 s and does not retry that; a newline between events resets its timer
+    and its parser skips it, so the answer still arrives whole and is counted from LiteLLM's bytes alone."""
+    monkeypatch.setattr(a2a_server, "_KEEPALIVE_S", 0.05)
+    quiet = _QuietAnswer(first, rest=_LAST)
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=quiet)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    sent, task = await _call(app, STREAM)
+    if first is not None:
+        assert await _next_body(sent) == first
+    assert [await _next_body(sent) for _ in range(3)] == [b"\n"] * 3
+    quiet.release.set()
+    assert set((await _bodies_until(sent, _LAST))[:-1]) <= {b"\n"}
+    await asyncio.wait_for(task, 5)
+
+    assert calls.running == 0 and quiet.closed
+    (record,) = calls.records
+    assert (record["outcome"], record["status"]) == ("answered", 200)
+    assert (record["usage"]["input_tokens"], record["usage"]["output_tokens"]) == (7, 5)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_silent_inside_an_event_is_ended_short_with_no_newline_and_is_a_refused_call(
+        monkeypatch, upstream, agent, app):
+    """A newline inside a half-sent event would corrupt it, so the stream is ended short instead, which the CLI
+    retries as a stream with no finish reason."""
+    monkeypatch.setattr(a2a_server, "_KEEPALIVE_S", 0.05)
+    monkeypatch.setattr(a2a_server, "_STALL_S", 0.2)
+    half = _FIRST[:20]
+    quiet = _QuietAnswer(half)
+    upstream.response = httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=quiet)
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    sent, task = await _call(app, STREAM)
+    assert await _next_body(sent) == half
+    assert await _next_body(sent) == b""
+    await asyncio.wait_for(task, 5)
+
+    assert calls.running == 0 and quiet.closed
+    assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
+
+
+def test_the_cli_hears_from_a_quiet_answer_well_inside_its_300_s_silence_limit():
+    assert a2a_server._KEEPALIVE_S <= 100 and a2a_server._STALL_S <= 270
+
+
 @pytest.mark.asyncio
 async def test_a_cli_that_hangs_up_mid_answer_closes_the_upstream_and_counts_the_call_refused(upstream, agent, app):
     held = _HeldAnswer()

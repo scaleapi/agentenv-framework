@@ -172,7 +172,7 @@ def test_the_card_offers_the_proxy_env_servers_and_a_system_prompt():
     assert "urn:agentenv:mcp-config/v1" in extensions
     trajectory = extensions["urn:agentenv:trajectory/v1"]["params"]
     assert (trajectory["formats"], trajectory["native"], trajectory["default"]) == (
-        ["agentenv-proxy/v1"], "agentenv-proxy/v1", "agentenv-proxy/v1")
+        ["agentenv-proxy/v1", "atif/1"], "agentenv-proxy/v1", "agentenv-proxy/v1")
     assert "system_prompt" in extensions["urn:agentenv:agent-config/v1"]["params"]["methods"]["set"]["request"][
         "supported"]
 

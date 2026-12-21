@@ -32,7 +32,8 @@ from agent_env.task_step.task_steps import prompt_agent as prompt_agent_module
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
 from agent_env.task_step.task_steps.snapshot_env import EnvSnapshotResult, SnapshotEnvTaskStep
-from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _CONFIG_CARD, PROMPT, _context, said
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import (
+    _CONFIG_CARD, _OFFERS_ATIF, PROMPT, _context, _offering, _trajectory_reads, said)
 from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, pattern_judge, text  # noqa: F401
 
 run_cli = importlib.import_module("agent_env.cli.task.run")
@@ -404,6 +405,21 @@ async def test_atif_copies_in_place_of_native_trajectories_turn_checkpoints_off_
         await _hooked_step(model="model-a").execute(ctx)
     assert sessions.loaded == []
 
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_s_atif_copies_in_place_of_its_native_trajectories_turn_checkpoints_off_too(monkeypatch):
+    global _PEERS
+    _PEERS = Peers(monkeypatch, {AGENT: [text("draft one"), text("ok")], USER: [said("done", "thanks")]})
+    sessions = Sessions(monkeypatch)
+    _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    ctx.metadata["user_overrides"].update({cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0})
+
+    await _hooked_step().execute(ctx)
+
+    assert sessions.saved == []
+    assert "atif/1 copies replace native trajectories" in ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["disabled"]
 
 @pytest.mark.asyncio
 async def test_a_resume_refuses_an_env_the_checkpoint_holds_no_state_of(monkeypatch):

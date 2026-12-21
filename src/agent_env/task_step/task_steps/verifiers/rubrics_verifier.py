@@ -2212,15 +2212,16 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
     @staticmethod
     def _record_direct_call(usage: StepUsage, data: dict, *, model: str) -> None:
-        """One direct judge call's usage in the step's ``judge`` entry, as the response carried it, the endpoint's
-        bill its cost when it sent one, with or without token counts; in a judge's record, with what it was sent."""
+        """One direct judge call's usage in the step's ``judge`` entry, as the response carried it, costed as the one
+        call it is, as ``model_call`` costed it: the endpoint's bill when it sent one, with or without token counts,
+        else its tokens at the long-context tier they passed. In a judge's record, with what it was sent."""
         read = model_call.reply_usage(data.get("usage"), data.get("service_tier"))
         if data.get("reported_cost_usd") is not None:
             read = replace(read or Usage(), cost_usd=data["reported_cost_usd"])
         extra = ({"cost": {key: data[key] for key in Cost.KEYS if key in data}, "sent": data.get("judge_input")}
                  if isinstance(usage, JudgeUsage) else {})
         usage.call(ModelRole.JUDGE, read, model=data.get("model") or model, endpoint_host=data.get("endpoint_host"),
-                   reported_by=ReportedBy.PROVIDER, **extra)
+                   reported_by=ReportedBy.PROVIDER, one_call=True, **extra)
 
     async def _run_judge_with_output_retries(
         self,

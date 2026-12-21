@@ -1,7 +1,8 @@
 """A rubrics judge's model calls are the step's usage: one ``judge`` entry in ``metadata.step_usage[<step id>]``,
 summed over the step's calls (every batch, every output retry), so the task instance's usage ledger counts judging as
 it counts the agents' turns. A direct judge's call is read from its response, the endpoint's bill its cost when it sent
-one; an agent judge's from the usage its turn reported."""
+one, else priced as the one call it is, at the long-context tier it passed; an agent judge's from the usage its turn
+reported, a sum of its calls."""
 
 from __future__ import annotations
 
@@ -16,11 +17,12 @@ import pytest
 from agent_env.a2a_agent import A2AAgent, protocol
 from agent_env.config import model_call
 from agent_env.config.model import ModelRole
-from agent_env.config.model_pricing import PriceTable, ReportedBy, price
+from agent_env.config.model_pricing import ContextTier, Cost, ModelPrice, PriceTable, ReportedBy, price
 from agent_env.task_step.context import PromptResponse, TaskStepContext
 from agent_env.task_step.task_steps.verifiers import rubrics_verifier
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 from agent_env.task_step.usage import StepUsage
+from tst.unit.task_step.verifiers.test_rubrics_verifier_golden import _binary, _ids, _step
 from tst.util.config import install_model_config
 
 CRITERIA = [{"id": f"c{i}", "title": f"Criterion {i}"} for i in range(1, 8)]
@@ -105,9 +107,10 @@ _TAKES_A_MODEL = {"capabilities": {"extensions": [{"uri": A2AAgent.EXT_AGENT_CON
     "endpoint": "/ext/agent-config", "methods": {"set": {"request": {"supported": ["model"]}}}}}]}}
 
 
-async def _judge_once(verifier: RubricsVerifierTaskStep, context: TaskStepContext, card: dict = _TAKES_A_MODEL) -> None:
+async def _judge_once(verifier: RubricsVerifierTaskStep, context: TaskStepContext, card: dict = _TAKES_A_MODEL,
+                      model: str = "claude-haiku-4-5") -> None:
     await verifier._run_judge_with_output_retries(
-        eval_prompt="grade it", criteria=CRITERIA[:1], context=context, model="claude-haiku-4-5",
+        eval_prompt="grade it", criteria=CRITERIA[:1], context=context, model=model,
         judge_a2a_url="http://judge.test", judge_agent_card=card,
         judge_agent=SimpleNamespace(sandbox_id=None, control_headers={}, model_endpoint_host="proxy.example:4000"),
         judge_effort=None, judge_max_thinking_tokens=None, use_agent_judge=True,
@@ -363,3 +366,127 @@ async def test_a_judge_refused_on_every_attempt_records_nothing(monkeypatch):
 
     assert "verify" not in context.metadata.get("step_usage", {})
 
+
+LONG = "inhouse/long-1"
+# A source listing LONG at $2 in and $8 out per million, and at $4 and $12 for a call whose prompt is over 272,000 tokens.
+TIERED = PriceTable({LONG: ModelPrice(input=2.0, output=8.0,
+                                      context_tiers=(ContextTier(272_000, input=4.0, output=12.0),))}, "catalog@7")
+
+
+def _priced_from_tiered(monkeypatch, **model) -> None:
+    config = install_model_config(monkeypatch, **model)
+    monkeypatch.setattr(config, "_model_prices", TIERED)
+
+
+def _long_judge(monkeypatch, prompts: list[int | dict], failures: tuple = ()) -> None:
+    """The direct judge's calls to ``LONG`` through the configured endpoint, priced from ``TIERED``: the first raise
+    ``failures``, one each, and each other answers every criterion it's asked about, its usage the next of ``prompts``:
+    that many prompt tokens with 100 out, or the usage given, and no bill."""
+    _priced_from_tiered(monkeypatch, base_url="https://gw.test/v1", api_key="configured-key")
+    queued, failing = list(prompts), list(failures)
+
+    async def acompletion(**kwargs):
+        if failing:
+            raise failing.pop(0)
+        content = _binary(_ids(kwargs["messages"][-1]["content"]))
+        usage = queued.pop(0)
+        usage = usage if isinstance(usage, dict) else {"prompt_tokens": usage, "completion_tokens": 100}
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=usage,
+                               _hidden_params={})
+
+    monkeypatch.setattr(litellm, "acompletion", acompletion)
+
+
+def _cost(record: dict) -> dict:
+    return {key: record[key] for key in Cost.KEYS if key in record}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, rates", [(300_000, (4.0, 12.0)), (200_000, (2.0, 8.0))], ids=["past", "below"])
+async def test_a_direct_judge_call_is_charged_the_rates_of_the_tier_it_reached_as_its_grade_records_it(
+        monkeypatch, prompt, rates):
+    _long_judge(monkeypatch, [prompt])
+    context = _context()
+
+    await _step(default_model=LONG).execute(context)
+
+    [call] = context.metadata["grades"]["verify"]["judge_calls"]
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert _cost(entry) == _cost(call)
+    assert (entry["cost_status"], entry["cost_source"], entry["model"]) == ("priced", "catalog@7", LONG)
+    assert entry["cost_usd"] == pytest.approx((prompt * rates[0] + 100 * rates[1]) / 1_000_000)
+    assert (entry["unit_prices"]["input"], entry["unit_prices"]["output"]) == rates and "cost_assumed" not in entry
+
+
+@pytest.mark.asyncio
+async def test_direct_judge_calls_either_side_of_the_tier_are_each_charged_their_own_rates(monkeypatch):
+    _long_judge(monkeypatch, [300_000, 100_000])
+    context = _context()
+
+    await _step(default_model=LONG, judge_batch_size=1).execute(context)
+
+    calls = context.metadata["grades"]["verify"]["judge_calls"]
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert len(calls) == 2
+    assert entry["cost_usd"] == pytest.approx(sum(call["cost_usd"] for call in calls)) == pytest.approx(1.2012 + 0.2008)
+    assert (entry["turns"], entry["input_tokens"], entry["uncached_input_tokens"]) == (2, 400_000, 400_000)
+    assert "unit_prices" not in entry and "cost_assumed" not in entry
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_cut_off_before_one_past_the_tier_answered_leaves_that_calls_cost_a_lower_bound(
+        monkeypatch):
+    _long_judge(monkeypatch, [300_000], failures=(_timeout(),))
+    context = _context()
+
+    await _step(default_model=LONG).execute(context)
+
+    calls = context.metadata["grades"]["verify"]["judge_calls"]
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert [call["outcome"] for call in calls] == ["cut_off", "answered"]
+    assert (entry["turns"], entry["partial"], entry["cost_status"]) == (2, True, "priced")
+    assert entry["cost_usd"] == pytest.approx(calls[1]["cost_usd"]) == pytest.approx(1.2012)
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_whose_usage_cant_be_priced_beside_one_that_can_leaves_the_entry_a_lower_bound(
+        monkeypatch):
+    _long_judge(monkeypatch, [300_000, {"prompt_tokens": 100_000}])
+    context = _context()
+
+    await _step(default_model=LONG, judge_batch_size=1).execute(context)
+
+    calls = context.metadata["grades"]["verify"]["judge_calls"]
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert [call["cost_status"] for call in calls] == ["priced", "unpriced"]
+    assert (entry["turns"], entry["input_tokens"], entry["partial"], entry["cost_status"]) == (
+        2, 400_000, True, "priced")
+    assert entry["cost_usd"] == pytest.approx(calls[0]["cost_usd"]) == pytest.approx(1.2012)
+
+
+def test_a_billed_direct_call_past_the_tier_is_charged_its_bill(monkeypatch):
+    _priced_from_tiered(monkeypatch)
+    context = TaskStepContext()
+
+    RubricsVerifierTaskStep._record_direct_call(StepUsage(context, "verify"), {
+        "response": "", "usage": {"prompt_tokens": 300_000, "completion_tokens": 100}, "model": LONG,
+        "endpoint_host": None, "reported_cost_usd": 0.5}, model=LONG)
+
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert (entry["cost_status"], entry["cost_source"], entry["cost_usd"], entry["reported_cost_usd"]) == (
+        "reported", "provider", 0.5, 0.5)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_judges_turn_past_the_tier_keeps_the_base_rates_marked_as_maybe_low(monkeypatch):
+    answer = json.dumps({"results": [{"id": "c1", "score": 1.0, "justification": "asked first"}]})
+    verifier = _agent_judge(monkeypatch, "completed", answer, {"input_tokens": 300_000, "output_tokens": 100,
+                                                               "input_includes_cache": True})
+    _priced_from_tiered(monkeypatch)
+    context = TaskStepContext()
+
+    await _judge_once(verifier, context, model=LONG)
+
+    [entry] = context.metadata["step_usage"]["verify"]
+    assert (entry["model"], entry["cost_usd"], entry["unit_prices"]["input"]) == (LONG, pytest.approx(0.6008), 2.0)
+    assert entry["cost_assumed"] == ["below_context_tier"]
