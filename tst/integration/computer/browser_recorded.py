@@ -18,6 +18,8 @@ from typing import Callable
 import av
 from websockets.asyncio.client import connect
 
+from agentenv_protocol.website_browser.recording import DEFAULT_FPS
+
 from agent_env.artifact import Artifact
 from agent_env.config import get_config
 from agent_env.env.envs.computer.utils import inside
@@ -31,6 +33,8 @@ SITE = "http://127.0.0.1:8794/"
 COLORS = {"green": (0, 255, 0), "red": (255, 0, 0), "orange": (255, 136, 0), "blue": (0, 0, 255),
           "yellow": (255, 255, 0), "white": (255, 255, 255)}
 SERVE_S = 900
+# The most white frames a tab switch may show: a second of the recording's frames.
+BLANK_FRAMES = DEFAULT_FPS
 # Serves, for the seconds it's given, a page per colour at /<colour>, the whole page that colour, with a link that
 # opens /orange in a new tab and a button that only retitles the page.
 SERVE_COLORS = r"""import http.server, sys, threading, time
@@ -161,15 +165,16 @@ async def check_recorded_contexts(deployed, env_id: str, op_url: Callable[[str],
     print("recorded", {name: {color: colors[name].count(color) for color in set(colors[name])} for name in colors},
           {"followed": len(manifests["buyer"]["video"]["followed"]), "screencast_frames_heard": heard,
            "har_entries": len(har["log"]["entries"]), "child": [c["context"] for c in child]})
-    # A tab switch is blank until the new tab's first frame arrives: a few white frames, never another context's colour.
+    # A tab switch is blank until the new tab's first frame arrives, under a second of white frames however loaded the
+    # machine is, and never another context's colour.
     assert set(colors["buyer"]) - {"white"} == {"red", "orange"} and colors["buyer"][-1] == "red", colors["buyer"]
     assert set(colors["seller"]) - {"white"} == {"blue"} and set(colors["default"]) - {"white"} == {"green"}, colors
     tabs = [seen["tab"] for seen in manifests["buyer"]["video"]["followed"]]
     followed = [tab for n, tab in enumerate(tabs) if n == 0 or tab != tabs[n - 1]]
     assert len(followed) == 3 and followed[0] == followed[2] != followed[1], manifests["buyer"]["video"]["followed"]
     blanks = _runs(colors["buyer"], "white")
-    assert len(blanks) <= len(followed) - 1 and all(blank <= 3 for blank in blanks), colors["buyer"]
-    assert all(colors[name].count("white") <= 3 for name in ("seller", "default")), colors
+    assert len(blanks) <= len(followed) - 1 and all(blank <= BLANK_FRAMES for blank in blanks), colors["buyer"]
+    assert all(colors[name].count("white") <= BLANK_FRAMES for name in ("seller", "default")), colors
     assert [c["made_by"] for c in child] == ["bob"] and child[0]["missing"] is None, child
     assert set(_colors(files["seller"], child_prefix)) <= {"yellow", "white"}, child_prefix
     assert "yellow" in _colors(files["seller"], child_prefix)

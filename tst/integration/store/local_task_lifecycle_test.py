@@ -26,7 +26,6 @@ removes exactly the containers this run created and nothing a sibling worker own
 import datetime as dt
 import re
 import socket
-import subprocess
 import tempfile
 import time
 import uuid
@@ -42,6 +41,7 @@ from agent_env.store.image_store import LocalRegistryImageStore
 from agent_env.task import Task
 from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
 from tst.integration.utils.registry import REGISTRY_IMAGE
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -55,7 +55,7 @@ def _free_port() -> int:
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 # A local-sandbox container younger than this may belong to a run still in flight — a

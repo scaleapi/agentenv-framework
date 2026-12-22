@@ -1,0 +1,58 @@
+{
+ "scenario": "unrecorded",
+ "model": "anthropic/claude-haiku-4-5",
+ "turns": [
+  {
+   "turn": {
+    "index": 3,
+    "context_id": "ctx-proxy-unrecorded",
+    "task_id": "78f46c96-9a74-4364-a9dc-50a1ab11cc35",
+    "message_id": "94c9c87a56b4472e8d92ad7d4dd5ddfe",
+    "agent_name": "agentenv-proxy",
+    "agent_version": "1.0.0",
+    "started_at": "2026-12-18T18:14:40.191993Z",
+    "inbound": [
+     "Run echo hi."
+    ],
+    "state": "completed",
+    "final": [
+     "hi"
+    ],
+    "ended_at": "2026-12-18T18:14:40.246808Z"
+   },
+   "native": [
+    {
+     "name": "bash",
+     "start_time": "2026-12-18T18:14:40.193939+00:00",
+     "end_time": "2026-12-18T18:14:40.245549+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.prompt": "{\"input\": {\"command\": \"echo hi\"}}",
+      "gen_ai.completion": "{\"output\": \"hi\\n\", \"exit_code\": 0}",
+      "gen_ai.tool.call.id": "action-1"
+     }
+    },
+    {
+     "name": "turn",
+     "start_time": "2026-12-18T18:14:40.192113+00:00",
+     "end_time": "2026-12-18T18:14:40.246680+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chain",
+      "gen_ai.prompt": "{\"prompt\": \"Run echo hi.\", \"system_prompt\": null}",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"hi\"}]}"
+     }
+    }
+   ],
+   "aux": [],
+   "usage": {
+    "tool_call_count": 1
+   }
+  }
+ ]
+}

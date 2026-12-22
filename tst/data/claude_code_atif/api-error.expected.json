@@ -6,27 +6,27 @@
   "version": "1.0.0",
   "model_name": "anthropic/claude-sonnet-5-5",
   "tool_definitions": {
-   "shared": "tools/a2f232fa81dcec06.json"
+   "shared": "tools/9302ee4c4cf6ef48.json"
   }
  },
  "steps": [
   {
    "step_id": 1,
-   "timestamp": "2026-11-22T02:48:51.958133Z",
+   "timestamp": "2026-12-21T20:48:53.645899Z",
    "source": "user",
    "message": "Reply with ok.",
    "extra": {
     "agentenv": {
      "context_id": "ctx-api-error",
-     "task_id": "b33c3abc-ab57-40ed-9a5b-1bcd6e472ce1",
-     "message_id": "650eb2624978488aacd8e0c01473b93d",
+     "task_id": "7935b4b4-f089-48a2-8ebd-7c0453051164",
+     "message_id": "b289605ae25a45edba51f0fffe38c095",
      "turn": 0
     }
    }
   },
   {
    "step_id": 2,
-   "timestamp": "2026-11-22T02:48:52.281Z",
+   "timestamp": "2026-12-21T20:48:53.804Z",
    "source": "agent",
    "message": "API Error: 400 refused by the recording proxy",
    "llm_call_count": 0,

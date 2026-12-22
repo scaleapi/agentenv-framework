@@ -6,7 +6,6 @@ real Docker login/push/pull path. Requires a Docker daemon.
 
 import json
 import socket
-import subprocess
 import time
 import uuid
 
@@ -21,6 +20,7 @@ from agent_env.store import (
 )
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.store import image_conformance
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -40,12 +40,7 @@ def _free_port() -> int:
 
 
 def _docker(*args, env=None):
-    return subprocess.run(
-        ["docker", *args],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    return docker_cli(*args, env=env)
 
 
 @pytest.fixture(scope="module")

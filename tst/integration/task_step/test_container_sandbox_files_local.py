@@ -9,7 +9,6 @@ throwaway local registry.
 import re
 import shutil
 import socket
-import subprocess
 import tempfile
 import time
 import uuid
@@ -30,12 +29,13 @@ from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util.a2a_test_agent import put_test_agent
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 def _free_port() -> int:

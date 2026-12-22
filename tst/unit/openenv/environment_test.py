@@ -12,8 +12,11 @@ from agentenv_protocol.a2a_agent import proxy as proxy_module
 from openenv.core.env_server.mcp_types import CallToolAction, ListToolsAction, ToolErrorType
 
 import agent_env.task.episode.run as episode_run
+from agent_env.config import get_config
+from agent_env.eval.instance_store import EVAL_INSTANCES_COLLECTION, EVAL_SLOTS_COLLECTION
 from agent_env.openenv.reward import _score_at
 from agent_env.openenv.environment import ENDED, NOT_RESET, TIMEOUT_METADATA, AgentEnvEnvironment, Served, ServedTask
+from agent_env.store import Filter
 from agent_env.task import EpisodeError, EpisodeSpec, Task
 from tst.unit.task.episode.run_test import ALICE, ITEMS, REPLIES, TURN, _gate, _until
 
@@ -166,6 +169,18 @@ async def test_an_episode_resets_to_its_turn_steps_through_the_envs_tools_and_is
     assert teardowns.finished == []
     teardowns.hold.set()
     await _until(lambda: teardowns.finished == [env.state.episode_id])
+
+
+@pytest.mark.asyncio
+async def test_an_episode_openenv_serves_creates_no_eval_instance(teardowns, tools):
+    """Serving plays episodes, never evals: a session's episode records its run, and no eval instance or slot."""
+    env = _env(ITEMS, ALICE, TURN, REPLIES)
+    await env.reset_async(split="all", index=0)
+    ended = await _call(env, "end_turn", response="Added a crate.")
+    assert (ended.done, ended.reward) == (True, 1.0)
+    docs = get_config().get_document_store()
+    assert Task.get_instance(env.state.episode_id).status == "completed"
+    assert (docs.count(EVAL_INSTANCES_COLLECTION, Filter()), docs.count(EVAL_SLOTS_COLLECTION, Filter())) == (0, 0)
 
 
 @pytest.mark.asyncio

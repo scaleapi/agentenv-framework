@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 import shlex
-import subprocess
 import threading
 import time
 from pathlib import Path
@@ -18,6 +17,7 @@ from agent_env.env.bootstrap import PUBLISHED_IMAGES
 from agent_env.env.published_images import published_pinned
 from agent_env.store.image_store.registry_api import read_manifest
 from agent_env.utils.docker.build import DockerBuildError, build_image
+from tst.util.docker_cli import docker_cli
 
 logger = logging.getLogger(__name__)
 # A fixture build that fails is built once more after this pause: its base layers and packages come from registries and
@@ -85,6 +85,6 @@ def _platform_image(pinned: str | None, platform: str) -> str | None:
 
 
 def _docker(*args: str) -> None:
-    result = subprocess.run(["docker", *args], capture_output=True, text=True)
+    result = docker_cli(*args)
     if result.returncode != 0:
         raise RuntimeError(f"{shlex.join(['docker', *args])} failed: {result.stderr}")

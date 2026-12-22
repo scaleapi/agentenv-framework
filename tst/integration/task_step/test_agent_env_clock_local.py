@@ -153,6 +153,29 @@ async def _muse_turn(context: TaskStepContext, endpoint: fake_responses.FakeResp
     assert not [body for body in bodies if str(today) in body or today.strftime("%Y/%m/%d") in body]
 
 
+async def _prime_turn(context: TaskStepContext, endpoint: fake_openai.FakeOpenAI) -> None:
+    """One turn of the real Prime Agent CLI, its proxy variables set: the CLI and its Python kernel, glibc builds the
+    preloaded library reaches, read the env's time, so the date its system prompt gives the model and a `date` the
+    model's code runs are the env's, while its model calls reach the turn's relay on loopback, which the egress proxy
+    would refuse."""
+    code = "import subprocess; print(subprocess.run(['date', '-u', '+%FT%TZ'], capture_output=True, text=True).stdout)"
+    endpoint.respond = fake_openai.tool_then_answer("python_repl", {"code": code}, prefix="the shell said: ")
+    await PromptAgentTaskStep(id="ask", version=None, prompt="What's the date? Run date.", agent_name="solver",
+                              max_conversation_turns=1).execute(context)
+    bodies = [json.dumps(seen.body) for seen in endpoint.completions()]
+    dated = {m for body in bodies for m in re.findall(r"Current date: ([0-9]{4}-[0-9]{2}-[0-9]{2})", body)}
+    print("the date the model was told:", dated, "date:", endpoint.tool_results())
+    assert dated == {VIRTUAL[:10]}, dated
+    assert any(VIRTUAL in result for result in endpoint.tool_results()), endpoint.tool_results()
+    assert not [body for body in bodies if str(datetime.now(timezone.utc).date()) in body]
+
+
+def _prime_pinned() -> str:
+    """The Prime Agent version the agent's Dockerfile pins, which its CLI's --version prints."""
+    dockerfile = Path(agent_env.__file__).parent / "agents" / "agents" / "prime-agent" / "Dockerfile"
+    return re.search(r"^ARG PRIME_AGENT_VERSION=(\S+)$", dockerfile.read_text(), re.M).group(1)
+
+
 def _muse_pinned() -> str:
     """The Muse Code build the agent's Dockerfile pins, which its CLI's --version names."""
     dockerfile = Path(agent_env.__file__).parent / "agents" / "agents" / "muse-code" / "Dockerfile"
@@ -197,6 +220,8 @@ AGENTS = {
                        turn=_muse_turn,
                        endpoint=functools.partial(fake_responses.FakeResponses, pages={"/muse-code/models": MUSE_CATALOG})),
     "opencode": Agent(bridge="opencode_bridge", version=("opencode", "--version"), shows=_pinned("opencode", "opencode-ai")),
+    "prime-agent": Agent(bridge="prime_bridge", version=("prime-agent", "--version"), shows=_prime_pinned(),
+                         turn=_prime_turn, endpoint=fake_openai.FakeOpenAI),
 }
 
 

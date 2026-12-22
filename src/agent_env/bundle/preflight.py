@@ -57,7 +57,8 @@ from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.env.registry import get_env_registry
-from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _gateway_topology
+from agent_env.env.topology import is_default
+from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider, _fronted
 from agent_env.providers.env_providers.env_provider import _env_provider_class
 from agent_env.providers.env_providers.env_server_provider import EnvironmentServerProvider
 from agent_env.providers.env_state.env_state_provider import LOCAL_POSTGRES_STATE_TYPE
@@ -130,6 +131,7 @@ class _Deployment:
     images: list[_Image]  # what it runs, its children's included
     websites: bool
     one_server: bool  # a single MCP server, which a provider that deploys one server can take
+    segments: bool = False
 
 
 class _Walk:
@@ -228,7 +230,8 @@ class _Walk:
         else:  # a plugin's provider, or one deploy_env's own preflight refuses for this env
             return
         env_id, images, env_provider = step.env_id, deployment.images, deployment.provider
-        elsewhere = functools.partial(self._gateway_elsewhere, env_id, env_provider, kinds) if GATEWAY in kinds else None
+        elsewhere = (functools.partial(self._gateway_elsewhere, env_id, env_provider, kinds, deployment.segments)
+                     if GATEWAY in kinds else None)
         taking = self._check(where, provider, env_provider.accepts, images, vms_load=GATEWAY in kinds, elsewhere=elsewhere)
         if any(link.ON_THIS_MACHINE for link in taking):
             self.infra |= kinds
@@ -238,11 +241,12 @@ class _Walk:
         elif taking and stores_are_local():
             self.infra |= kinds
 
-    def _gateway_elsewhere(self, env_id: str, env_provider: type, kinds: set[str], link: SandboxProvider) -> list[str]:
+    def _gateway_elsewhere(self, env_id: str, env_provider: type, kinds: set[str], segments: bool,
+                           link: SandboxProvider) -> list[str]:
         """Why ``link``, a provider not on this machine, can't run env ``env_id``'s gateway deploy: its sandboxes, or
         the infra envs of ``kinds`` it runs."""
         found = []
-        if problem := env_provider.sandbox_problem(link, websites=WEBSITE_BROWSER in kinds):
+        if problem := env_provider.sandbox_problem(link, websites=WEBSITE_BROWSER in kinds, segments=segments):
             found.append(f"deploys env {env_id!r} on the {_shown(link)} sandbox provider, which {problem}; run it on a VM "
                          "provider, such as --sandbox local")
         return found + self._remote_infra(link, kinds if env_provider.in_vm(link) else kinds - {WEBSITE_BROWSER})
@@ -259,7 +263,8 @@ class _Walk:
         except ValueError:
             return None
         images, websites = self._planned_images(env_id)
-        return _Deployment(provider_class, images, websites, issubclass(cls, MCPServerEnv))
+        return _Deployment(provider_class, images, websites, issubclass(cls, MCPServerEnv),
+                           segments=not is_default(self.envs[env_id].config.get("topology")))
 
     def _planned_images(self, env_id: str) -> tuple[list[_Image], bool]:
         """The images an env the bundle writes runs, its children's included, and whether it has websites."""
@@ -583,14 +588,15 @@ def _stored(step: DeployEnvTaskStep) -> _Deployment | None:
     if not isinstance(provider_class, type):
         provider_class = type(provider_class)
     images, websites = _stored_images(env)
-    return _Deployment(provider_class, images, websites, isinstance(env, MCPServerEnv))
+    return _Deployment(provider_class, images, websites, isinstance(env, MCPServerEnv),
+                       segments=not is_default(getattr(env, "topology", None)))
 
 
 def _stored_images(env: Env) -> tuple[list[_Image], bool]:
     """The images a store env runs through a gateway, and whether it has websites."""
-    topology = _gateway_topology(env)
-    images = [*topology.mcp_server_images, *(topology.website_images or [])]
-    return [_Image(f"env {env.id!r}'s image {image.id!r}", image) for image in images], bool(topology.website_configs)
+    fronted = _fronted(env)
+    images = [*fronted.mcp_server_images, *(fronted.website_images or [])]
+    return [_Image(f"env {env.id!r}'s image {image.id!r}", image) for image in images], bool(fronted.website_configs)
 
 
 def _state_type(step: DeployEnvTaskStep, user_overrides: Mapping[str, Any]) -> str | None:

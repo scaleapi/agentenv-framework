@@ -24,6 +24,7 @@ from agent_env.entity.refs import EntityKind
 from agent_env.env import legacy_protocol
 from agent_env.env.env import Env
 from agent_env.env.legacy_protocol import BackingServer
+from agent_env.env.topology import OffDatabase
 from agent_env.store import get_config
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.task_step.task_steps import conversation_checkpoint as cp
@@ -32,7 +33,8 @@ from agent_env.task_step.task_steps import prompt_agent as prompt_agent_module
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from agent_env.task_step.snapshot_utils.atif_copies import AtifCopies
 from agent_env.task_step.task_steps.snapshot_env import EnvSnapshotResult, SnapshotEnvTaskStep
-from tst.unit.task_step.test_prompt_agent_built_in_user_sim import _CONFIG_CARD, PROMPT, _context, said
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import (
+    _CONFIG_CARD, _OFFERS_ATIF, PROMPT, _context, _offering, _trajectory_reads, said)
 from tst.unit.task_step.test_prompt_agent_user_side import AGENT, USER, Peers, pattern_judge, text  # noqa: F401
 
 run_cli = importlib.import_module("agent_env.cli.task.run")
@@ -391,6 +393,21 @@ async def test_atif_copies_in_place_of_native_trajectories_turn_checkpoints_off_
         await _hooked_step(model="model-a").execute(ctx)
     assert sessions.loaded == []
 
+
+
+@pytest.mark.asyncio
+async def test_a_user_sim_s_atif_copies_in_place_of_its_native_trajectories_turn_checkpoints_off_too(monkeypatch):
+    global _PEERS
+    _PEERS = Peers(monkeypatch, {AGENT: [text("draft one"), text("ok")], USER: [said("done", "thanks")]})
+    sessions = Sessions(monkeypatch)
+    _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    ctx.metadata["user_overrides"].update({cp.CHECKPOINT_OVERRIDE: True, cp.INTERVAL_OVERRIDE: 0})
+
+    await _hooked_step().execute(ctx)
+
+    assert sessions.saved == []
+    assert "atif/1 copies replace native trajectories" in ctx.metadata[cp.CHECKPOINTS_KEY]["talk"]["disabled"]
 
 @pytest.mark.asyncio
 async def test_a_resume_refuses_an_env_the_checkpoint_holds_no_state_of(monkeypatch):
@@ -783,6 +800,16 @@ async def test_a_checkpoint_exports_every_service_whose_changes_the_changelog_do
     assert calls == [({"gdocs", "fresh", "playwright", "desktop"}, ["gdrive"])]
     assert entry["reused"] == ["gdrive"] and entry["exported"] == ["desktop", "fresh", "gdocs", "playwright"]
     assert entry["exported_services"] == ["desktop", "fresh", "gdocs", "playwright"]
+
+
+@pytest.mark.asyncio
+async def test_a_checkpoint_exports_a_service_the_envs_topology_keeps_out_of_the_database(monkeypatch):
+    deployed, calls = _multi_env_world(monkeypatch, [])
+    Env.get(deployed.env_id).off_database = lambda: OffDatabase(servers=frozenset({"gdrive"}))
+
+    entry = await cp.save_env(TaskStepContext(instance_id="ti-1"), deployed, "talk", "cp/", 0)
+
+    assert entry["reused"] == ["gdocs"] and "gdrive" in entry["exported"]
 
 
 @pytest.mark.asyncio

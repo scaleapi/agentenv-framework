@@ -1,0 +1,130 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-prime-agent-synthetic-image",
+ "agent": {
+  "name": "Prime Agent",
+  "version": "1.0.0",
+  "model_name": "openai/gpt-5.4-mini"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-21T13:59:59.600Z",
+   "source": "user",
+   "message": "Attach /app/shot.png with attach_image and reply with the colour of its one pixel.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-image",
+     "task_id": "task-synthetic-image-0",
+     "message_id": "msg-synthetic-image-0",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-21T14:00:00.100Z",
+   "source": "agent",
+   "model_name": "openai/gpt-5.4-mini",
+   "reasoning_effort": "medium",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_0",
+     "function_name": "python_repl",
+     "arguments": {
+      "code": "attach_image('/app/shot.png')"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_0",
+      "content": [
+       {
+        "type": "text",
+        "text": "Attached /app/shot.png"
+       },
+       {
+        "type": "image",
+        "source": {
+         "media_type": "image/png",
+         "path": "media/6b7fa434f92a8b80aab02d9bf1a12e49ffcae424e4013a1c4f68b67e3d2bbcd0.png"
+        }
+       }
+      ],
+      "extra": {
+       "agentenv": {
+        "media": {
+         "media/6b7fa434f92a8b80aab02d9bf1a12e49ffcae424e4013a1c4f68b67e3d2bbcd0.png": {
+          "sha256": "6b7fa434f92a8b80aab02d9bf1a12e49ffcae424e4013a1c4f68b67e3d2bbcd0",
+          "bytes": 70,
+          "width": 1,
+          "height": 1
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 3500,
+    "cached_tokens": 0,
+    "completion_tokens": 20,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-21T14:00:00.800Z",
+   "source": "agent",
+   "model_name": "openai/gpt-5.4-mini",
+   "reasoning_effort": "medium",
+   "message": "Green.",
+   "metrics": {
+    "prompt_tokens": 3600,
+    "cached_tokens": 0,
+    "completion_tokens": 4,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 7100,
+  "total_completion_tokens": 24,
+  "total_cached_tokens": 0,
+  "total_steps": 3,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "prime-agent-json/1",
+   "adapter": {
+    "name": "prime-agent-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

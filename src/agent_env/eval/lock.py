@@ -135,14 +135,17 @@ class RoleModel:
 class IntentLock:
     """What every run of an eval instance was planned with, beside its tasks' locks: each role's ``RoleModel`` by the
     role's name (``agent_env.config.model.ModelRole``); the runs' ``overrides``, without secrets, with an endpoint
-    override as its host alone; the result rules version its runs record their results under; and the versions of
-    the agent-env packages it was planned with, by distribution name."""
+    override as its host alone; the result rules version its runs record their results under; the versions of
+    the agent-env packages it was planned with, by distribution name; and how its summary scores the runs
+    (``scoring``: the ``grade`` picked in place of each task's headline and the ``min_passing_score``, those set),
+    saved only when set."""
 
     roles: dict[str, RoleModel]
     overrides: dict[str, Any]
     result_rules_version: int
     packages: dict[str, Optional[str]]
     lock_version: int = LOCK_VERSION
+    scoring: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -151,6 +154,7 @@ class IntentLock:
             "overrides": self.overrides,
             "result_rules_version": self.result_rules_version,
             "packages": dict(self.packages),
+            **({"scoring": dict(self.scoring)} if self.scoring else {}),
         }
 
     @classmethod
@@ -161,4 +165,5 @@ class IntentLock:
             result_rules_version=data["result_rules_version"],
             packages=data.get("packages") or {},
             lock_version=data.get("lock_version", LOCK_VERSION),
+            scoring=data.get("scoring") or {},
         )

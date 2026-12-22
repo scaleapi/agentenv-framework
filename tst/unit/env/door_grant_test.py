@@ -269,6 +269,20 @@ async def test_a_slot_refuses_computers_on_sandboxes_of_their_own_and_the_defaul
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("layout", [DEFAULT_STACK_LAYOUT, StackLayout.for_slot(2)])
+async def test_a_slot_refuses_a_named_topology_and_the_default_stack_takes_it(layout):
+    class _Stop(Exception):
+        pass
+
+    with patch.object(EnvironmentGatewayProvider, "in_vm", side_effect=_Stop), \
+            pytest.raises(ValueError if layout.is_slot else _Stop, match="'backend'" if layout.is_slot else None):
+        await EnvironmentGatewayProvider()._deploy_gateway(
+            SimpleNamespace(), state_instance=None, mcp_servers=[], mcp_server_images=[],
+            existing_sandbox=SimpleNamespace(walls_verified=True), stack_layout=layout,
+            topology={"segments": {"backend": ["crm"]}})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("door", [{}, DOOR])
 async def test_the_console_check_asks_through_the_door_so_the_first_401_is_the_gateways(monkeypatch, door):
     requests: list[httpx.Request] = []
