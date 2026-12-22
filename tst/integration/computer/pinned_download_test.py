@@ -1,4 +1,4 @@
-"""The android disk's downloads against a loopback server playing scripted answers: a 5xx, a dropped connection and a
+"""A pinned download against a loopback server playing scripted answers: a 5xx, a dropped connection and a
 body cut short are tried again after doubling waits, and a 4xx or a sha256 mismatch fails at once."""
 
 import hashlib
@@ -10,7 +10,7 @@ import urllib.error
 
 import pytest
 
-from tst.integration.computer import android_disk
+from agent_env.env.envs.computer.utils import pinned
 
 BODY = bytes(range(256)) * 8192
 SHA256 = hashlib.sha256(BODY).hexdigest()
@@ -43,6 +43,10 @@ class _Scripted(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+def _fetched(server, folder):
+    return pinned.fetched(f"{server}/lib.deb", SHA256, folder / "lib.deb", lambda line: None)
+
+
 @pytest.fixture
 def server():
     _Scripted.answers, _Scripted.served = [], []
@@ -56,7 +60,7 @@ def server():
 @pytest.fixture
 def waits(monkeypatch):
     slept = []
-    monkeypatch.setattr(android_disk, "time", types.SimpleNamespace(sleep=slept.append))
+    monkeypatch.setattr(pinned, "time", types.SimpleNamespace(sleep=slept.append))
     return slept
 
 
@@ -68,7 +72,7 @@ def waits(monkeypatch):
 def test_a_server_error_or_a_body_cut_short_is_tried_again(server, waits, tmp_path, answers, expected_waits):
     _Scripted.answers = list(answers)
 
-    path = android_disk._download(f"{server}/lib.deb", SHA256, tmp_path)
+    path = _fetched(server, tmp_path)
 
     assert path.read_bytes() == BODY
     assert _Scripted.served == [*answers, "file"]
@@ -80,9 +84,9 @@ def test_the_last_try_s_error_is_raised(server, waits, tmp_path):
     _Scripted.answers = ["cut short", 502, 502, "cut short"]
 
     with pytest.raises(ConnectionError, match="short of its Content-Length"):
-        android_disk._download(f"{server}/lib.deb", SHA256, tmp_path)
+        _fetched(server, tmp_path)
 
-    assert len(_Scripted.served) == android_disk.DOWNLOAD_TRIES
+    assert len(_Scripted.served) == pinned.DOWNLOAD_TRIES
     assert waits == [5, 10, 20]
 
 
@@ -90,7 +94,7 @@ def test_a_client_error_fails_at_once(server, waits, tmp_path):
     _Scripted.answers = [404]
 
     with pytest.raises(urllib.error.HTTPError) as raised:
-        android_disk._download(f"{server}/lib.deb", SHA256, tmp_path)
+        _fetched(server, tmp_path)
 
     assert raised.value.code == 404
     assert _Scripted.served == [404]
@@ -100,8 +104,8 @@ def test_a_client_error_fails_at_once(server, waits, tmp_path):
 def test_other_bytes_fail_at_once_and_leave_no_part(server, waits, tmp_path):
     _Scripted.answers = [502, "other bytes"]
 
-    with pytest.raises(RuntimeError, match="not the pinned"):
-        android_disk._download(f"{server}/lib.deb", SHA256, tmp_path)
+    with pytest.raises(RuntimeError, match="came with sha256"):
+        _fetched(server, tmp_path)
 
     assert _Scripted.served == [502, "other bytes"]
     assert waits == [5]
@@ -109,7 +113,7 @@ def test_other_bytes_fail_at_once_and_leave_no_part(server, waits, tmp_path):
 
 
 def test_a_downloaded_file_is_not_fetched_again(server, waits, tmp_path):
-    first = android_disk._download(f"{server}/lib.deb", SHA256, tmp_path)
+    first = _fetched(server, tmp_path)
 
-    assert android_disk._download(f"{server}/lib.deb", SHA256, tmp_path) == first
+    assert _fetched(server, tmp_path) == first
     assert _Scripted.served == ["file"]

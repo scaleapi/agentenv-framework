@@ -34,6 +34,15 @@ for layer in base composed; do
         exit 2
     fi
 done
+# The layout this launcher boots (composed/layout.json, android_emulator.LAYOUT_VERSION); an image of another was
+# composed for another launcher.
+layout_version=1
+found=$(sed -n 's/.*"version": *\([0-9]*\).*/\1/p' "$ro/composed/layout.json" 2>/dev/null || true)
+if [ "$found" != "$layout_version" ]; then
+    echo "launch: this android image's layout is v${found:-none}; this launcher boots v$layout_version: recompose it" \
+         "with agent-env env build" >&2
+    exit 2
+fi
 sdk=$ro/base/sdk
 avd=$android/avd
 home=$android/home
