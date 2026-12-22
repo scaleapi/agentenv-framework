@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agent_env.task_step.context import PromptResponse, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
     CONTEXT_FACT_NOT_AVAILABLE,
     RubricsVerifierTaskStep,
@@ -16,7 +17,7 @@ FACTS = {"wf-1 status": f"env_trigger_state[{ENV}].statuses.wf-1"}
 
 
 def _resolved(metadata: dict, facts: dict = FACTS) -> str:
-    return next(iter(dict(resolve_context_facts(facts, metadata)).values()))
+    return next(iter(dict(resolve_context_facts(facts, metadata, ScrubRegistry())).values()))
 
 
 def _state(key: str, status: str) -> dict:

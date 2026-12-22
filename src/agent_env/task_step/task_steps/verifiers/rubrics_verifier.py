@@ -276,12 +276,13 @@ def _render_fact(value: object) -> str:
         return str(value)
 
 
-def resolve_context_facts(facts: dict[str, str], metadata: dict) -> list[tuple[str, str]]:
+def resolve_context_facts(facts: dict[str, str], metadata: dict, secrets: ScrubRegistry) -> list[tuple[str, str]]:
     """Resolve ``{label: dotted path}`` against ``metadata`` into ``[(label, rendered value)]``, in order.
     A path walks dicts by key and lists by ASCII index; one that does not resolve renders as
     ``CONTEXT_FACT_NOT_AVAILABLE`` so the judge sees the fact was requested. A judge sees no credential: a path through
     one (``credential_key``, or the run's ``user_overrides``) renders as ``CONTEXT_FACT_NOT_AVAILABLE`` and a value
-    holding one renders without it, each with a warning. Never raises.
+    holding one renders without it, each with a warning. A value ``secrets`` scrubs is redacted once its credentials
+    are gone and before the fact is cut. Never raises.
     A bundle rewrites an id a path names to the one it gives that entity (``TaskStep.context_paths``)."""
     rendered: list[tuple[str, str]] = []
     for label, path in facts.items():
@@ -295,7 +296,7 @@ def resolve_context_facts(facts: dict[str, str], metadata: dict) -> list[tuple[s
             text = CONTEXT_FACT_NOT_AVAILABLE
         else:
             dropped: set[str] = set()
-            text = _render_fact(_without_credentials(value, dropped))
+            text = secrets.scrub(_render_fact(_without_credentials(value, dropped)))
             if dropped:
                 logger.warning("context_facts_for_judge %r: %s holds %s, which a judge isn't shown; it renders without "
                                "them", label, path, ", ".join(sorted(dropped)))
@@ -1354,7 +1355,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     e for e in (context.metadata.get(LOADED_FILE_UNIVERSES) or [])
                     if e.get("agent_name") == self.agent_name
                 ]
-            context_facts = (resolve_context_facts(self.context_facts_for_judge, context.scrub(context.metadata))
+            context_facts = (resolve_context_facts(self.context_facts_for_judge, context.metadata,
+                                                   context.scrub_registry)
                              if self.context_facts_for_judge else [])
             image_blocks: list[dict] = []
             trajectory_inline: Optional[str] = None

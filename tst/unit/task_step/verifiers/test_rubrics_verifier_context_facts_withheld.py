@@ -9,6 +9,7 @@ import logging
 import pytest
 
 from agent_env.task_step.context import _REDACTED_KEYS, credential_key
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
     CONTEXT_FACT_MAX_CHARS,
     CONTEXT_FACT_NOT_AVAILABLE,
@@ -17,6 +18,8 @@ from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
 from tst.unit.task_step.verifiers.test_judge_inputs_stored import _Store, _using
 from tst.unit.task_step.verifiers.test_rubrics_verifier_golden import _context, _step
 from tst.unit.task_step.verifiers.test_rubrics_verifier_judge_settings import _grade, _llm
+
+NO_SECRETS = ScrubRegistry()
 
 MODEL_KEY = "sk-decrypted-model-key-0123456789"
 CAPABILITY_NAMES = ["control_token", "vnc_url", "tunnel_urls", "staging_url", "db_web_url", "db_mcp_url", "egress_proxy"]
@@ -54,7 +57,7 @@ def test_every_path_and_parent_into_a_run_without_credentials_renders_as_before(
     facts = {f"f{i}": path for i, path in enumerate(paths)}
 
     with caplog.at_level(logging.WARNING):
-        rendered = resolve_context_facts(facts, RUN)
+        rendered = resolve_context_facts(facts, RUN, NO_SECRETS)
 
     expected = []
     for label, path in facts.items():
@@ -78,7 +81,7 @@ def test_a_path_through_a_credential_renders_unavailable_with_a_warning(path, ca
                 "verifications": {"v": {"control_token": [MODEL_KEY]}}}
 
     with caplog.at_level(logging.WARNING):
-        assert resolve_context_facts({"fact": path}, metadata) == [("fact", CONTEXT_FACT_NOT_AVAILABLE)]
+        assert resolve_context_facts({"fact": path}, metadata, NO_SECRETS) == [("fact", CONTEXT_FACT_NOT_AVAILABLE)]
 
     [record] = caplog.records
     assert "'fact'" in record.getMessage() and path in record.getMessage() and MODEL_KEY not in record.getMessage()
@@ -88,7 +91,8 @@ def test_only_the_runs_own_user_overrides_are_withheld_not_a_key_of_that_name_de
     metadata = {"script_results": {"user_overrides": {"seen": 1}}}
 
     with caplog.at_level(logging.WARNING):
-        assert resolve_context_facts({"f": "script_results.user_overrides"}, metadata) == [("f", '{"seen": 1}')]
+        assert resolve_context_facts({"f": "script_results.user_overrides"}, metadata, NO_SECRETS) == [
+            ("f", '{"seen": 1}')]
     assert not caplog.records
 
 
@@ -100,7 +104,8 @@ def test_a_value_holding_credentials_renders_without_them_and_keeps_the_rest(cap
                                            "remote_tokens": {"gh": "ghp_x"}, "litellm_api_key": "secret:KEY"}}}
 
     with caplog.at_level(logging.WARNING):
-        rendered = dict(resolve_context_facts({"log": "agent_changelog", "run": "script_results.run"}, metadata))
+        rendered = dict(resolve_context_facts({"log": "agent_changelog", "run": "script_results.run"}, metadata,
+                                              NO_SECRETS))
 
     assert rendered["log"] == '[{"version": 2}, {"notes": "fix", "version": 3}]'
     assert rendered["run"] == '{"headers": {"x": 1}, "stdout": "done"}'
@@ -115,7 +120,7 @@ def test_a_value_holding_credentials_renders_without_them_and_keeps_the_rest(cap
 def test_a_list_index_that_isnt_ascii_digits_renders_unavailable_instead_of_raising(segment):
     step = _step(context_facts_for_judge={"f": f"items.{segment}"})
 
-    assert resolve_context_facts(step.context_facts_for_judge, {"items": ["a", "b", "c", "d"]}) == [
+    assert resolve_context_facts(step.context_facts_for_judge, {"items": ["a", "b", "c", "d"]}, NO_SECRETS) == [
         ("f", CONTEXT_FACT_NOT_AVAILABLE)]
 
 
@@ -174,3 +179,18 @@ async def test_a_fact_holding_a_value_the_run_scrubs_is_redacted_before_it_is_cu
 
     prompts = json.dumps([r["messages"] for r in requests])
     assert secret[:8] not in prompts and "n" * (CONTEXT_FACT_MAX_CHARS - 9) + "[redacte" in prompts
+
+
+@pytest.mark.asyncio
+async def test_a_credential_is_left_out_of_a_fact_before_a_value_the_run_scrubs_renames_its_key(monkeypatch):
+    """A key that holds a scrubbed value is still a credential's name: it is left out before the fact is redacted."""
+    _using(monkeypatch, _Store())
+    requests = _llm(monkeypatch)
+    context = _context({"agent_model": "m"})
+    context.scrub_registry.add("control_token", "API_TOKEN")
+    context.metadata["script_results"] = {"out": {"control_token": "another-private-token", "rows": 3}}
+
+    await _grade(_step(context_facts_for_judge={"out": "script_results.out"}), context)
+
+    prompts = json.dumps([r["messages"] for r in requests])
+    assert "another-private-token" not in prompts and '- out: {\\"rows\\": 3}' in prompts
