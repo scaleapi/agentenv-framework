@@ -6,7 +6,8 @@
 #   /work/avd  the composed layer's AVD, written in place: the user data it boots on lands beside config.ini
 #   /work/apks the APKs to install, in the order their names sort
 # and GPU, CPUS and MEMORY_MB the emulator boots with, a deploy's own. ANIMATIONS (true/false) and LOCALE (a BCP 47 tag,
-# or empty) are the computer's build settings.
+# or empty) are the computer's build settings. With SNAPSHOT, the device readied is saved as the AVD's snapshot of that
+# name, which launch-android boots from, on the hardware it was saved on, else cold.
 set -euo pipefail
 
 sdk=/base/sdk
@@ -79,6 +80,11 @@ for apk in /work/apks/*.apk; do
     "$adb" -s "$serial" install -r -g "$apk" >/dev/null
 done
 
+if [ -n "${SNAPSHOT:-}" ]; then
+    # RAM and disks as they are now; the power-off below changes only the user data a cold boot starts from.
+    "$adb" -s "$serial" emu avd snapshot save "$SNAPSHOT"
+fi
+
 # Powered off, not killed: Android writes its settings out after a delay, so only a shutdown leaves the user data with
 # all of it. The emulator exits as the device powers off.
 "$adb" -s "$serial" shell reboot -p >/dev/null 2>&1 || true
@@ -93,6 +99,10 @@ fi
 wait "$emulator" || true
 trap - EXIT
 "$adb" kill-server >/dev/null 2>&1 || true
+if [ -n "${SNAPSHOT:-}" ] && [ ! -d "/work/avd/snapshots/$SNAPSHOT" ]; then
+    echo "prepare-android: the emulator saved no snapshot $SNAPSHOT" >&2
+    exit 1
+fi
 find /work/avd -name '*.lock' -exec rm -rf {} +
 # The emulator writes its files for their owner alone; the image keeps them as root's, and launch-android, which runs as
 # another user, copies them from there.

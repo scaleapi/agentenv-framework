@@ -26,6 +26,8 @@ from agent_env.env.envs.computer.utils.pinned import fetched
 #: The recipe an emulator computer's base layer is laid out by: the libraries the emulator opens and the driver's
 #: CPython, pinned (``base.toml``).
 RECIPE = Path(__file__).resolve().parents[4] / "computers" / "emulator" / "android"
+#: The snapshot an emulator image boots from, when its form composes one.
+SNAPSHOT = "clean"
 #: The script that boots the device once in the launcher and readies it for every deploy (``prepared``).
 PREPARE = RECIPE.parent / "prepare-android"
 #: How long reading one of Google's SDK manifests may take (``check_stable``).
@@ -46,15 +48,17 @@ def exported_base(image: str, into: Path) -> Path:
 
 
 def prepared(avd: Path, base: Path, apks: list[Path], staging: Path, launcher: str, *, gpu: str, cpus: int,
-             memory_mb: int, animations: bool | None, locale: str | None) -> None:
+             memory_mb: int, animations: bool | None, locale: str | None, snapshot: str | None) -> None:
     """The AVD folder ``avd`` given the user data every deploy boots on: the device booted once in ``launcher``'s image,
     on this machine's KVM, from ``base``, at ``gpu``, ``cpus`` and ``memory_mb``, as a deploy boots it; ``animations``
-    and ``locale`` set, when given; ``apks`` installed in their order, staged in ``staging`` (``prepare-android``)."""
+    and ``locale`` set, when given; ``apks`` installed in their order, staged in ``staging``; then saved as its snapshot
+    ``snapshot``, when given (``prepare-android``)."""
     staging.mkdir(parents=True, exist_ok=True)
     for index, apk in enumerate(apks):
         shutil.copy(apk, staging / f"{index:03d}-{apk.name}")
     settings = {"GPU": gpu, "CPUS": str(cpus), "MEMORY_MB": str(memory_mb),
-                "ANIMATIONS": "" if animations is None else str(animations).lower(), "LOCALE": locale or ""}
+                "ANIMATIONS": "" if animations is None else str(animations).lower(), "LOCALE": locale or "",
+                "SNAPSHOT": snapshot or ""}
     subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--device", "/dev/kvm",
                     "--user", f"{os.getuid()}:{os.getgid()}", "--group-add", str(os.stat("/dev/kvm").st_gid),
                     "-v", f"{base}:/base:ro", "-v", f"{avd}:/work/avd", "-v", f"{staging}:/work/apks:ro",
@@ -149,11 +153,11 @@ LAYOUT_VERSION = 1
 
 def layout() -> dict:
     """What ``composed/layout.json`` says of the image's layout: its version, where launch-android finds each part
-    under ``VM_STATE/android/ro``, the services file and the guest file."""
+    under ``VM_STATE/android/ro``, the services file, the snapshot it boots and the guest file."""
     return {"version": LAYOUT_VERSION,
             "ro": {"sdk": "base/sdk", "lib": "base/lib", "python": "base/python", "avd": "composed/avd",
                    "beside": "composed/beside"},
-            "services": "composed/beside/services", "guest": "guest"}
+            "services": "composed/beside/services", "snapshot": SNAPSHOT, "guest": "guest"}
 
 
 def composed_layer(root: Path, config: str, layers: dict[str, tuple[Path, list[str]]]) -> Path:

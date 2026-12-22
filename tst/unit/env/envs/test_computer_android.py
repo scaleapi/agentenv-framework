@@ -408,12 +408,13 @@ def test_the_device_is_readied_with_its_build_settings_and_its_apks_in_their_ord
         apks.append(tmp_path / name)
 
     android_emulator.prepared(tmp_path / "avd", tmp_path / "base", apks, tmp_path / "staged", "launcher:1",
-                              gpu="swiftshader_indirect", cpus=4, memory_mb=4096, animations=False, locale="fr-FR")
+                              gpu="swiftshader_indirect", cpus=4, memory_mb=4096, animations=False, locale="fr-FR",
+                              snapshot="clean")
 
     (args,) = runs
     variables = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-e")
     assert variables == {"GPU": "swiftshader_indirect", "CPUS": "4", "MEMORY_MB": "4096", "ANIMATIONS": "false",
-                         "LOCALE": "fr-FR"}
+                         "LOCALE": "fr-FR", "SNAPSHOT": "clean"}
     assert ["--device", "/dev/kvm"] == args[args.index("--device"):args.index("--device") + 2]
     assert sorted(path.read_bytes() for path in (tmp_path / "staged").iterdir()) == [b"app.apk", b"keyboard.apk"]
     assert sorted(path.name for path in (tmp_path / "staged").iterdir()) == ["000-keyboard.apk", "001-app.apk"]
