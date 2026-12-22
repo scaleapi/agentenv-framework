@@ -104,10 +104,9 @@ booted() {
         [ "$("$adb" -s "$serial" shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r')" = stopped ]
 }
 
-# start_device MODE SECONDS: the emulator started afresh on a new copy of the composed AVD, from its snapshot (MODE
-# snapshot) or cold (MODE cold), its pid in qemu.pid and its output copied to emulator.log. Returns 0 once Android has
-# booted, 1 if the emulator exited first, 2 if Android didn't boot within SECONDS, the emulator then killed.
-start_device() {
+# stage_device: a new copy of the composed AVD, and the folders and adb key the emulator runs with. Called on its own,
+# never in a condition, so set -e stops the launcher when any of it fails.
+stage_device() {
     # An earlier attempt's adb server, stopped before its socket goes with run/.
     timeout -s KILL 5 "${as[@]}" "$adb" kill-server >/dev/null 2>&1 || true
     rm -rf "$avd" "$run" "$android/avds"
@@ -124,6 +123,12 @@ start_device() {
         chown -R 65534:65534 "$home" "$run"
     fi
     [ -s "$home/adbkey" ] || "${as[@]}" "$adb" keygen "$home/adbkey" >/dev/null
+}
+
+# start_device MODE SECONDS: the emulator started on the AVD stage_device staged, from its snapshot (MODE snapshot) or
+# cold (MODE cold), its pid in qemu.pid and its output copied to emulator.log. Returns 0 once Android has booted, 1 if
+# the emulator exited first, 2 if Android didn't boot within SECONDS, the emulator then killed.
+start_device() {
     local from=(-no-snapshot-load)
     [ "$1" = snapshot ] && from=(-snapshot "$snapshot")
     "$sdk/emulator/emulator" -avd agentenv -no-window -no-audio -no-boot-anim -accel on -gpu swiftshader_indirect \
@@ -161,6 +166,7 @@ boot_device() {
     local status=0
     local cold_boot_status=0
     if [ -d "$ro/composed/avd/snapshots/$snapshot" ]; then
+        stage_device
         start_device snapshot "$snapshot_wait_s" || status=$?
 
         if [ "$status" -eq 0 ]; then
@@ -175,6 +181,7 @@ boot_device() {
         fi
     fi
 
+    stage_device
     start_device cold "$cold_wait_s" || cold_boot_status=$?
     if [ "$cold_boot_status" -eq 2 ]; then
         echo "launch: Android didn't finish booting within $cold_wait_s s, so the computer is stopped" >&2
