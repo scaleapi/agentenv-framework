@@ -92,8 +92,15 @@ or one of them only where it is used.
   (`refuse_kept_model_key`): in an agent's or the unit-test verifier's environment, as an install's or an
   agent judge's key, as a `deploy_env`'s `litellm_api_key`, and in an environment's, a website's, a
   computer's or an app's settings. `resolve_call` sends the configured key to the configured endpoint only,
-  so a role whose own URL is elsewhere needs that endpoint's own key. The default, true, gives sandboxes the
-  configured key and changes none of this.
+  so a role whose own URL is elsewhere needs that endpoint's own key. `[model.headers]` stay out of sandboxes
+  as well (`get_sandbox_model_headers`), since a header may carry a credential, and the local provider drops
+  the key from the environment of the commands it runs on this machine (`without_kept_model_key`). The
+  default, true, gives sandboxes the configured key and headers and changes none of this.
+  What the switch doesn't do: it matches the configured key exactly, so it isn't general secret isolation,
+  and a run's `env:` or `secret:` reference to any other secret still resolves into a sandbox; a credential
+  in the endpoint URL still goes with the URL; `bundle run` has no option that passes a key, so a bundle
+  whose agent or agent judge needs the configured one can't run; and `sail_vm` with `inject_model_key` is
+  refused like any other provider, though the key wouldn't enter its sandbox.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.

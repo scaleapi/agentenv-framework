@@ -487,6 +487,8 @@ class _Config:
     def get_model_headers(self, base_url):
         return {}
 
+    get_sandbox_model_headers = get_model_headers
+
 
 @pytest.fixture
 def no_provider_env(monkeypatch):

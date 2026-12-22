@@ -481,6 +481,8 @@ class _HeadersConfig(_FakeConfig):
     def get_model_headers(self, base_url):
         return {"x-litellm-tags": "useCase:agent-env"}
 
+    get_sandbox_model_headers = get_model_headers
+
 
 def test_the_agents_model_headers_are_the_steps_else_the_configured_ones():
     def headers(**kwargs):

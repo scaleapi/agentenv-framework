@@ -300,8 +300,10 @@ def test_an_agent_judge_is_deployed_with(monkeypatch, configured, overrides, exp
 KEPT_AGENT_CASES = {
     "no-key-is-refused": (None, None, REFUSED),
     "configured-url-alone-is-refused": ({"LITELLM_BASE_URL": MODEL}, None, REFUSED),
-    "passed-key": ({"LITELLM_API_KEY": "theirs"}, None, {"key": "theirs", "url": MODEL, "headers": HEADERS}),
-    "own-key": (None, {"LITELLM_API_KEY": "own"}, {"key": "own", "url": MODEL, "headers": HEADERS}),
+    "passed-key": ({"LITELLM_API_KEY": "theirs"}, None, {"key": "theirs", "url": MODEL, "headers": None}),
+    "own-key": (None, {"LITELLM_API_KEY": "own"}, {"key": "own", "url": MODEL, "headers": None}),
+    "passed-headers": ({"LITELLM_API_KEY": "theirs", "LITELLM_EXTRA_HEADERS": '{"X-Run": "r"}'}, None,
+                       {"key": "theirs", "url": MODEL, "headers": {"X-Run": "r"}}),
 }
 
 
@@ -487,6 +489,21 @@ def test_an_env_deploy_given_the_kept_key_is_refused_and_forwards_it_where_it_is
     monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(share_key_with_sandboxes=False))
     assert _env_key(monkeypatch, override) == REFUSED
     assert _env_key(monkeypatch, "env:OWN_KEY") == "own"
+
+
+def test_the_configured_headers_and_key_stay_out_of_a_sandboxes_environment_where_the_key_is_kept(monkeypatch,
+                                                                                                  local_stores):
+    monkeypatch.setenv("LITELLM_BASE_URL", MODEL)
+    monkeypatch.setenv("LITELLM_API_KEY", "k")
+    environment = {"LITELLM_API_KEY": "k", "ANTHROPIC_API_KEY": "k", "OWN_KEY": "own", "PATH": "/bin"}
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(headers=HEADERS))
+    assert get_config().get_sandbox_model_headers(MODEL) == HEADERS
+    assert get_config().without_kept_model_key(environment) == environment
+
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(headers=HEADERS, share_key_with_sandboxes=False))
+    assert get_config().get_sandbox_model_headers(MODEL) == {}
+    assert get_config().get_model_headers(MODEL) == HEADERS
+    assert get_config().without_kept_model_key(environment) == {"OWN_KEY": "own", "PATH": "/bin"}
 
 
 KEPT_CALL_CASES = {

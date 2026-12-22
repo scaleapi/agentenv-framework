@@ -155,7 +155,7 @@ def _build_param_resolvers(
         "litellm_base_url":  lambda: host_url_for(config.get_litellm_base_url(), sandbox_type),
         # A JSON object: the step's model headers, else [model.headers], {} when neither is set.
         "litellm_extra_headers": lambda: json.dumps(
-            model_headers or config.get_model_headers(config.get_litellm_base_url())
+            model_headers or config.get_sandbox_model_headers(config.get_litellm_base_url())
         ),
         # KEY='VALUE' lines pointing TLS clients at the local transfer CA, which grants on a sandbox on this machine
         # need; empty elsewhere. Asking for it puts the CA's files where the lines point.

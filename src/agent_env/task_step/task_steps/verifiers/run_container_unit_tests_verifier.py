@@ -547,12 +547,12 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                            else config.get_sandbox_litellm_api_key("litellm_api_key in the run's overrides"))
             merged_env["LITELLM_API_KEY"] = litellm_key
             merged_env["ANTHROPIC_API_KEY"] = litellm_key
-        except (KeyError, ConfigError):
+        except (KeyError, ConfigError) as e:
             if run_key:
                 # never agent-env's key instead: the run named its own, and would be billed for none of it
                 logger.warning("this run's LiteLLM key could not be resolved; verifier won't have LLM creds")
             else:
-                logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds")
+                logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds: %s", e)
         try:
             litellm_url = (run_url if run_key else None) or config.get_litellm_base_url()
             merged_env["LITELLM_BASE_URL"] = litellm_url
@@ -565,7 +565,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         # Unlike a missing key or URL, configured headers that don't resolve fail the step: a verifier that ran
         # without them would grade against an endpoint that answers differently, or bills someone else.
         if MODEL_HEADERS_ENV not in merged_env:
-            if headers := config.get_model_headers(merged_env.get("LITELLM_BASE_URL")):
+            if headers := config.get_sandbox_model_headers(merged_env.get("LITELLM_BASE_URL")):
                 merged_env[MODEL_HEADERS_ENV] = json.dumps(headers)
         for key in _MODEL_URL_KEYS & merged_env.keys():
             merged_env[key] = host_url_for(merged_env[key], sandbox_type)

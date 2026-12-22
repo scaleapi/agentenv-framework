@@ -530,6 +530,19 @@ class Config:
     def get_model_headers(self, base_url: str | None) -> dict[str, str]:
         return self._model_config().headers_for(base_url, secret_resolver=self._resolve_secret)
 
+    def get_sandbox_model_headers(self, base_url: str | None) -> dict[str, str]:
+        """``[model.headers]`` for a sandbox pointed at ``base_url``: none where ``[model] share_key_with_sandboxes``
+        is false, since a header may carry a credential as the key does."""
+        if not self._model_config().share_key_with_sandboxes:
+            return {}
+        return self.get_model_headers(base_url)
+
+    def without_kept_model_key(self, environment: Mapping[str, str]) -> dict[str, str]:
+        """``environment`` less each variable that holds the configured key where ``[model] share_key_with_sandboxes``
+        is false, for a command a sandbox provider runs with this process's environment."""
+        kept = self._model_config().kept_keys(secret_resolver=self._resolve_secret)
+        return {name: value for name, value in environment.items() if value not in kept}
+
     def is_model_endpoint(self, url: str | None) -> bool:
         return self._model_config().is_endpoint(url)
 
