@@ -24,6 +24,7 @@ class ScrubRegistry:
         self._held = False
         self._forms: dict[str, set[str]] = {}
         self._shared: set[str] = set()
+        self._structures: list[tuple[dict | list, str]] = []
 
     def add(self, value: str, *names: str | int) -> None:
         """Scrub ``value`` from now on when one of ``names``, the variable it was read from or the key it was given
@@ -35,6 +36,8 @@ class ScrubRegistry:
                 for form in _forms(value):
                     self._forms.setdefault(f"[redacted:{len(form)}]", set()).add(form)
                 self._shared = {marker for marker, forms in self._forms.items() if len(forms) > 1}
+                if (structure := _container(value)) is not None:
+                    self._structures.append((structure, f"[redacted:{len(value)}]"))
 
     @property
     def held(self) -> bool:
@@ -48,24 +51,36 @@ class ScrubRegistry:
 
     def scrub_text(self, text: str) -> str:
         """``text`` with every scrubbed value redacted; a JSON object or array, or lines of them, redacted as parsed
-        values and written again, so a value inside a number can't leave it unparseable (the number stays as it is, as
-        in every record). A string in it that is itself a JSON object or array, as an OpenTelemetry span's prompt and
-        completion are, is redacted the same way."""
+        values and written again when that redacts something, so a value inside a number can't leave it unparseable
+        (the number stays as it is, as in every record). A string in it that is itself a JSON object or array, as an
+        OpenTelemetry span's prompt and completion are, is redacted the same way, and so is an object or array equal to
+        a value that is itself one, however it is written."""
         scrubbed = self.scrub(text)
-        if scrubbed == text:
+        if scrubbed == text and not self._structures:
             return text
         if (rows := _json_lines(text)) is not None:
-            return "\n".join(row if isinstance(row, str) else json.dumps(self._parsed(row), ensure_ascii=False)
-                             for row in rows)
+            out = [row if isinstance(row, str) else self._parsed(row) for row in rows]
+            if out == rows:
+                return text
+            return "\n".join(row if isinstance(row, str) else json.dumps(new, ensure_ascii=False)
+                             for row, new in zip(rows, out))
         if (document := _container(text)) is not None:
-            return json.dumps(self._parsed(document), ensure_ascii=False, indent=1)
+            out = self._parsed(document)
+            return text if out == document else json.dumps(out, ensure_ascii=False, indent=1)
         return scrubbed
 
     def _parsed(self, value: Any) -> Any:
+        if isinstance(value, (dict, list)):
+            for structure, marker in self._structures:
+                if value == structure:
+                    return marker
         if isinstance(value, str):
             scrubbed = self.scrub(value)
-            if scrubbed != value and (inner := _container(value)) is not None:
-                return json.dumps(self._parsed(inner), ensure_ascii=False)
+            if (scrubbed != value or self._structures) and (inner := _container(value)) is not None:
+                out = self._parsed(inner)
+                if out == inner:
+                    return value
+                return out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
             return scrubbed
         if isinstance(value, dict):
             return {self.scrub(key): self._parsed(item) for key, item in value.items()}

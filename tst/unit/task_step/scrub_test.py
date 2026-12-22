@@ -318,6 +318,46 @@ def test_scrub_text_redacts_a_string_holding_json_as_parsed_values_so_it_still_p
         assert inner == {"count": 12345678, "note": "pin [redacted:8]", "screenshot": "/9j/AAAA"}
 
 
+@pytest.mark.parametrize("value", ['{"key": "abcdefgh"}', '{"key":"abcdefgh"}', '[{"key": "abcdefgh"}, 1]'])
+def test_scrub_text_redacts_a_value_that_is_itself_json_wherever_parsed_json_holds_it(value):
+    """A value that is itself a JSON object or array, such as a credentials file, isn't parsed apart and written again:
+    a string equal to it, a string holding it written another way, and an object or array equal to it are redacted."""
+    registry = ScrubRegistry()
+    registry.add(value, "CREDENTIALS_JSON")
+    structure = json.loads(value)
+    marker = f"[redacted:{len(value)}]"
+    span = {"attributes": {"gen_ai.prompt": value, "gen_ai.completion": json.dumps({"creds": structure, "count": 7}),
+                           "pretty": json.dumps(structure, indent=2)}}
+    document = {"spans": [span], "creds": structure, "kept": "abcdefg"}
+
+    for text, read in ((json.dumps(document), json.loads), (json.dumps(document, indent=2), json.loads),
+                       (json.dumps(span) + "\n" + json.dumps(document), lambda out: json.loads(out.splitlines()[1]))):
+        out = registry.scrub_text(text)
+        assert "abcdefgh" not in out
+        scrubbed = read(out)
+        attributes = scrubbed["spans"][0]["attributes"]
+        assert attributes["gen_ai.prompt"] == attributes["pretty"] == marker
+        assert json.loads(attributes["gen_ai.completion"]) == {"creds": marker, "count": 7}
+        assert scrubbed["creds"] == marker and scrubbed["kept"] == "abcdefg"
+
+
+def test_scrub_text_redacts_an_object_equal_to_a_value_that_is_itself_json_when_no_text_matches_it():
+    registry = ScrubRegistry()
+    registry.add('{"key":"abcdefgh"}', "CREDENTIALS_JSON")
+
+    out = registry.scrub_text(json.dumps({"creds": {"key": "abcdefgh"}, "n": 1}))
+
+    assert json.loads(out) == {"creds": "[redacted:18]", "n": 1}
+
+
+def test_scrub_text_keeps_json_it_redacts_nothing_in_as_written():
+    registry = ScrubRegistry()
+    registry.add('{"key": "abcdefgh"}', "CREDENTIALS_JSON")
+    text = '{"a":   {"key": "other"},\n "b": "{\\"x\\":1}"}'
+
+    assert registry.scrub_text(text) == text
+
+
 @pytest.mark.parametrize("value", ["metadata", "prompt_responses", "context.metadata", "ontext.prompt_re"])
 def test_a_value_the_field_s_own_name_holds_leaves_the_field_a_diff_writes_to_as_it_is(value):
     pre = TaskStepContext(metadata={"set": {}}, prompt_responses=[])
