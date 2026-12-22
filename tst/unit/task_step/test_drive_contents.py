@@ -1,6 +1,7 @@
 """A universe built from gdrive's /export-state takes its file bytes from the source universe's data zip, or marks the file."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -12,7 +13,8 @@ import pytest
 
 from agent_env.artifact import EnvironmentArtifact, EnvironmentUniverseArtifact, FileArtifact
 from agent_env.task_step.snapshot_utils import drive_contents
-from agent_env.task_step.snapshot_utils.drive_contents import CHANGED, MISSING_KEY, NEW, NO_SOURCE, carry_into
+from agent_env.task_step.snapshot_utils.drive_contents import (CHANGED, MISSING_KEY, NEW, NO_SOURCE, SOURCE_LACKS,
+                                                               UNBUNDLED, UNREADABLE, carry_into)
 from agent_env.task_step.task_steps.multienv_validator.verify_universe_roundtrip import VerifyUniverseLoadExportRoundtripStep
 from agent_env.task_step.task_steps.snapshot_env import SnapshotEnvTaskStep
 
@@ -24,10 +26,13 @@ BUDGET = "1bD5gT2kWn8Xq0Lr3VmYs7Zc9HeUp4JoF"
 CHECKLIST = "1sH4nB7kWq0Xr2Lm5VdYt8Zc3HeUo9JgP"
 QUOTE = "1qT9rI2kWq5Xr7Lm1VnYs4Zc8HeUo0JgK"
 LEASE_COPY = "1cL6pX2kWq4Xr8Lm1VdYs3Zc9HeUo5JgN"
+DRAFT = "1dR7aF2kWq9Xr4Lm6VnYs1Zc0HeUo3JgB"
 
 LEASE_PATH = f"{PRIYA}/Apartment/Lease - 418 Alder St Apt 3.pdf"
 PHOTO_PATH = f"{PRIYA}/Apartment/Move-in walkthrough - kitchen.png"
 BUDGET_PATH = f"{PRIYA}/Apartment/Household budget 2026.csv"
+DRAFT_PATH = f"{PRIYA}/Apartment/Lease draft - 418 Alder St Apt 3 (unsigned).pdf"
+INDEX_MEMBER = "index/content_text.jsonl"
 
 
 def _png(width: int, height: int) -> bytes:
@@ -46,9 +51,22 @@ BUDGET_CSV = (b"Month,Rent,Groceries,Utilities,Internet\n2026-10,2450.00,612.40,
 # The budget after the run added December's row.
 BUDGET_CSV_RUN = BUDGET_CSV + b"2026-12,2450.00,640.10,162.75,65.00\n"
 QUOTE_PDF = b"%PDF-1.7\n(Renters insurance quote - Lemonade - $14.25/month, $25,000 personal property)\n%%EOF\n"
-INDEX = (b'{"format": "content_text/v1", "extractors": {"pypdf": "5.1.0"}}\n'
-         + json.dumps({"content_path": LEASE_PATH, "mime_type": "application/pdf",
-                       "text": "Residential Lease Agreement - 418 Alder St", "crc32": zlib.crc32(LEASE_PDF)}).encode() + b"\n")
+# The unsigned draft the run deleted.
+DRAFT_PDF = b"%PDF-1.7\n(DRAFT Residential Lease Agreement - 418 Alder St, Apt 3 - unsigned - rent $2,450.00)\n%%EOF\n"
+
+
+def _text_line(path: str, mime: str, data: bytes, text: str) -> bytes:
+    """A line of gdrive's carried text index: a file's extracted text, keyed by its content_path and its bytes' CRC."""
+    return (json.dumps({"path": path, "mime": mime, "crc32": zlib.crc32(data), "text": text}) + "\n").encode()
+
+
+INDEX_HEADER = (json.dumps({"format": 1, "extractor": "1;openpyxl=3.1.5;pypdf=5.4.0;python-docx=1.1.2;python-pptx=1.0.2;"
+                                                      "antiword=absent;python=3.12;mimetypes=5d0e8a41c9b7"}) + "\n").encode()
+LEASE_TEXT = _text_line(LEASE_PATH, "application/pdf", LEASE_PDF,
+                        "Residential Lease Agreement - 418 Alder St, Apt 3, Portland OR 97209 - term 2026-01-01 to 2026-12-31")
+INDEX = (INDEX_HEADER + LEASE_TEXT + _text_line(BUDGET_PATH, "text/csv", BUDGET_CSV, BUDGET_CSV.decode())
+         + _text_line(DRAFT_PATH, "application/pdf", DRAFT_PDF,
+                      "DRAFT Residential Lease Agreement - 418 Alder St, Apt 3 - unsigned - rent $2,450.00"))
 
 
 def _sha(data: bytes) -> str:
@@ -79,7 +97,9 @@ def _source_zip() -> bytes:
             _source_row(LEASE, "Lease - 418 Alder St Apt 3.pdf", "application/pdf", APARTMENT, LEASE_PATH, len(LEASE_PDF)),
             _source_row(PHOTO, "Move-in walkthrough - kitchen.png", "image/png", APARTMENT, PHOTO_PATH, len(PHOTO_PNG)),
             _source_row(BUDGET, "Household budget 2026.csv", "text/csv", APARTMENT, BUDGET_PATH, len(BUDGET_CSV)),
-            _source_row(CHECKLIST, "Moving checklist", "application/vnd.google-apps.document", APARTMENT)]
+            _source_row(CHECKLIST, "Moving checklist", "application/vnd.google-apps.document", APARTMENT),
+            _source_row(DRAFT, "Lease draft - 418 Alder St Apt 3 (unsigned).pdf", "application/pdf", APARTMENT, DRAFT_PATH,
+                        len(DRAFT_PDF))]
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("data.json", json.dumps({"drive_users": [{"id": "108245913377021846513", "email": PRIYA,
@@ -87,12 +107,25 @@ def _source_zip() -> bytes:
         zf.writestr(f"root/{LEASE_PATH}", LEASE_PDF)
         zf.writestr(zipfile.ZipInfo(f"root/{PHOTO_PATH}"), PHOTO_PNG, compress_type=zipfile.ZIP_STORED)
         zf.writestr(f"root/{BUDGET_PATH}", BUDGET_CSV)
-        zf.writestr("index/content_text.jsonl", INDEX)
+        zf.writestr(f"root/{DRAFT_PATH}", DRAFT_PDF)
+        zf.writestr(INDEX_MEMBER, INDEX)
     return out.getvalue()
 
 
+def _damaged(bundle: bytes, *names: str) -> bytes:
+    """``bundle`` with a byte flipped in the middle of each named member's stored data, as a bad disk or a cut transfer
+    leaves it."""
+    out = bytearray(bundle)
+    with zipfile.ZipFile(io.BytesIO(bundle)) as zf:
+        for name in names:
+            info = zf.getinfo(name)
+            name_length, extra_length = struct.unpack("<HH", out[info.header_offset + 26:info.header_offset + 30])
+            out[info.header_offset + 30 + name_length + extra_length + info.compress_size // 2] ^= 0xFF
+    return bytes(out)
+
+
 def _run_export(hashed: bool = True) -> dict:
-    """/export-state after a run that added a row to the budget, saved a quote and copied the lease."""
+    """/export-state after a run that added a row to the budget, saved a quote, copied the lease and deleted the draft."""
     return {"drive_users": [{"id": "108245913377021846513", "emailAddress": PRIYA, "displayName": "Priya Raman"}],
             "drive_files": [
                 _export_row(APARTMENT, "Apartment", "application/vnd.google-apps.folder"),
@@ -114,8 +147,8 @@ def _loaded(bundle: bytes) -> tuple[dict, dict[str, bytes]]:
         return rows, {fid: zf.read(f"root/{row['content_path']}") for fid, row in rows.items() if row.get("content_path")}
 
 
-def _source_universe(tmp_path, gmail_state: dict) -> EnvironmentUniverseArtifact:
-    (tmp_path / "gdrive.zip").write_bytes(_source_zip())
+def _source_universe(tmp_path, gmail_state: dict, gdrive_zip: bytes | None = None) -> EnvironmentUniverseArtifact:
+    (tmp_path / "gdrive.zip").write_bytes(_source_zip() if gdrive_zip is None else gdrive_zip)
     (tmp_path / "gmail.json").write_text(json.dumps(gmail_state))
     gdrive = EnvironmentArtifact.put("priya-home-gdrive", environment_name="gdrive", file_artifact=FileArtifact.put(
         "priya-home-gdrive-file", description="Priya's Drive", file_path=str(tmp_path / "gdrive.zip")))
@@ -147,7 +180,6 @@ def test_a_run_export_takes_unchanged_and_copied_files_bytes_from_the_source_and
     # The export is kept as it was: its rows say what the run left, each named by the hash its bytes have.
     assert rows[LEASE]["sha256"] == _sha(contents[LEASE]) and rows[CHECKLIST].get("content_path") is None
     with zipfile.ZipFile(zip_path) as zf:
-        assert zf.read("index/content_text.jsonl") == INDEX
         assert zf.getinfo(f"root/{PHOTO_PATH}").compress_type == zipfile.ZIP_STORED
         assert f"root/{BUDGET_PATH}" not in zf.namelist()
         # The copy's bytes are its own member, so a later edit to one file never changes the other.
@@ -171,6 +203,114 @@ def test_without_a_source_data_zip_the_export_stays_json_with_each_file_that_has
     assert not carried.bundled and not zip_path.exists()
     assert carried.missing == {fid: NO_SOURCE for fid in (LEASE, PHOTO, BUDGET, QUOTE, LEASE_COPY)}
     assert {fid for fid, row in rows.items() if row.get(MISSING_KEY) == NO_SOURCE} == set(carried.missing)
+
+
+def test_without_a_source_a_file_gdrive_holds_no_bytes_for_is_marked_too(tmp_path):
+    """A file loaded without bytes keeps its size, and gdrive names no sha256 for it."""
+    export = _run_export()
+    for row in export["drive_files"]:
+        if row["id"] == BUDGET:
+            del row["sha256"]
+
+    carried, _, _ = _carried(tmp_path, export, None)
+
+    assert carried.missing == {fid: NO_SOURCE for fid in (LEASE, PHOTO, BUDGET, QUOTE, LEASE_COPY)}
+
+
+def test_the_bundles_text_index_holds_the_text_of_the_files_it_carries_and_no_other(local_stores, tmp_path):
+    (source, _) = _source_universe(tmp_path, GMAIL).get_environment_artifacts()
+
+    _, _, zip_path = _carried(tmp_path, _run_export(), source)
+
+    rows, _ = _loaded(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as zf:
+        header, *lines = zf.read(INDEX_MEMBER).splitlines(keepends=True)
+        texts = {entry["path"]: entry for entry in map(json.loads, lines)}
+        # gdrive's load takes a line only when its root/ member is in the bundle with the CRC the text was extracted from.
+        assert all(zf.getinfo(f"root/{path}").CRC == entry["crc32"] for path, entry in texts.items())
+    assert header == INDEX_HEADER
+    # The lease and the run's copy of it have the lease's text; the changed budget's and the deleted draft's old text is gone.
+    copy_path = rows[LEASE_COPY]["content_path"]
+    assert texts == {LEASE_PATH: json.loads(LEASE_TEXT), copy_path: {**json.loads(LEASE_TEXT), "path": copy_path}}
+
+
+def test_a_source_whose_data_json_is_damaged_leaves_the_export_json_with_its_files_marked(local_stores, tmp_path):
+    (source, _) = _source_universe(tmp_path, GMAIL, _damaged(_source_zip(), "data.json")).get_environment_artifacts()
+
+    carried, json_path, zip_path = _carried(tmp_path, _run_export(), source)
+
+    rows = {row["id"]: row for row in json.loads(json_path.read_text())["drive_files"]}
+    assert not carried.bundled and not zip_path.exists()
+    assert "priya-home-gdrive, whose data zip is unreadable" in carried.describe()
+    assert carried.missing == {fid: NO_SOURCE for fid in (LEASE, PHOTO, BUDGET, QUOTE, LEASE_COPY)}
+    assert {fid for fid, row in rows.items() if row.get(MISSING_KEY) == NO_SOURCE} == set(carried.missing)
+
+
+@pytest.mark.parametrize("hashed", [True, False], ids=["sha256", "size"])
+def test_damaged_bytes_in_the_source_leave_out_only_that_file_and_the_text_index(local_stores, tmp_path, hashed):
+    damaged = _damaged(_source_zip(), f"root/{PHOTO_PATH}", INDEX_MEMBER)
+    (source, _) = _source_universe(tmp_path, GMAIL, damaged).get_environment_artifacts()
+
+    carried, _, zip_path = _carried(tmp_path, _run_export(hashed), source)
+
+    rows, contents = _loaded(zip_path.read_bytes())
+    others = {BUDGET: CHANGED, QUOTE: NEW} if hashed else {BUDGET: CHANGED, QUOTE: NEW, LEASE_COPY: NEW}
+    assert carried.bundled and carried.missing == {**others, PHOTO: UNREADABLE} and rows[PHOTO][MISSING_KEY] == UNREADABLE
+    assert contents[LEASE] == LEASE_PDF and PHOTO not in contents
+    with zipfile.ZipFile(zip_path) as zf:
+        assert zf.testzip() is None and INDEX_MEMBER not in zf.namelist()
+
+
+def test_a_bundle_that_cannot_be_written_leaves_the_export_json_with_its_files_marked(local_stores, monkeypatch, tmp_path):
+    (source, _) = _source_universe(tmp_path, GMAIL).get_environment_artifacts()
+
+    def full_disk(*_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(drive_contents, "_copy", full_disk)
+    carried, json_path, zip_path = _carried(tmp_path, _run_export(), source)
+
+    rows = {row["id"]: row for row in json.loads(json_path.read_text())["drive_files"]}
+    assert not carried.bundled and not zip_path.exists()
+    assert carried.missing == {fid: UNBUNDLED for fid in (LEASE, PHOTO, BUDGET, QUOTE, LEASE_COPY)}
+    # The JSON is the export as it came with those rows marked: no row names a path the half-written bundle gave it.
+    assert {fid: row[MISSING_KEY] for fid, row in rows.items() if MISSING_KEY in row} == carried.missing
+    assert not any("content_path" in row for row in rows.values())
+
+
+@pytest.mark.parametrize("hashed", [True, False], ids=["sha256", "size"])
+def test_a_snapshot_of_a_snapshot_keeps_its_bytes_and_marks_the_same_files(local_stores, tmp_path, hashed):
+    """One run's bundle is the next one's source: a file it left without bytes is marked again, not dropped silently."""
+    (source, _) = _source_universe(tmp_path, GMAIL).get_environment_artifacts()
+    first, _, first_zip = _carried(tmp_path, _run_export(hashed), source)
+    snapshot = EnvironmentArtifact.put("priya-home-after-run-gdrive", environment_name="gdrive", file_artifact=FileArtifact.put(
+        "priya-home-after-run-gdrive-file", description="Priya's Drive after the run", file_path=str(first_zip)))
+    # A run on that snapshot that changes nothing: each file it loaded without bytes keeps its size, and gdrive names no
+    # sha256 for it.
+    export = _run_export(hashed)
+    for row in export["drive_files"]:
+        if row["id"] in first.missing:
+            row.pop("sha256", None)
+    (tmp_path / "again").mkdir()
+
+    second, _, second_zip = _carried(tmp_path / "again", export, snapshot)
+
+    rows, contents = _loaded(second_zip.read_bytes())
+    assert first.missing and second.missing == {fid: SOURCE_LACKS for fid in first.missing}
+    assert {fid: row[MISSING_KEY] for fid, row in rows.items() if MISSING_KEY in row} == second.missing
+    assert second.carried == first.carried and contents == _loaded(first_zip.read_bytes())[1]
+    with zipfile.ZipFile(first_zip) as before, zipfile.ZipFile(second_zip) as after:
+        assert after.read(INDEX_MEMBER) == before.read(INDEX_MEMBER)
+
+
+def test_an_export_that_is_not_json_is_left_as_it_is(tmp_path):
+    json_path = tmp_path / "export.json"
+    # A legacy /export-state body cut off mid-stream.
+    cut = json.dumps(_run_export())[:-40]
+    json_path.write_text(cut)
+
+    assert carry_into("gdrive", str(json_path), None, str(tmp_path / "export.zip")) is None
+    assert json_path.read_text() == cut
 
 
 def test_a_source_holding_a_json_state_carries_nothing_and_marks_the_files(local_stores, tmp_path):
@@ -259,7 +399,9 @@ def test_the_roundtrip_validators_export_reloads_with_the_universes_bytes(local_
     loaded = {"drive_users": _run_export()["drive_users"],
               "drive_files": [_export_row(LEASE, "Lease - 418 Alder St Apt 3.pdf", "application/pdf", APARTMENT, LEASE_PDF),
                               _export_row(PHOTO, "Move-in walkthrough - kitchen.png", "image/png", APARTMENT, PHOTO_PNG),
-                              _export_row(BUDGET, "Household budget 2026.csv", "text/csv", APARTMENT, BUDGET_CSV)]}
+                              _export_row(BUDGET, "Household budget 2026.csv", "text/csv", APARTMENT, BUDGET_CSV),
+                              _export_row(DRAFT, "Lease draft - 418 Alder St Apt 3 (unsigned).pdf", "application/pdf",
+                                          APARTMENT, DRAFT_PDF)]}
     export1 = {"gdrive": loaded, "gmail": GMAIL}
     step = VerifyUniverseLoadExportRoundtripStep(id="rt", version=None, env_id="priya-household",
                                                  universe_artifact_id="priya-home", emit_file_artifact_universe=True)
@@ -269,7 +411,7 @@ def test_the_roundtrip_validators_export_reloads_with_the_universes_bytes(local_
 
     files = {e.environment_name: e.get_file_artifact() for e in exported.get_environment_artifacts()}
     rows, contents = _loaded(files["gdrive"].load())
-    assert contents == {LEASE: LEASE_PDF, PHOTO: PHOTO_PNG, BUDGET: BUDGET_CSV}
+    assert contents == {LEASE: LEASE_PDF, PHOTO: PHOTO_PNG, BUDGET: BUDGET_CSV, DRAFT: DRAFT_PDF}
     assert not any(MISSING_KEY in row for row in rows.values())
     assert json.loads(files["gmail"].load()) == GMAIL
     # The judge reads each export_1 as the JSON state the verdict compared.
