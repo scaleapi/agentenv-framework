@@ -1045,7 +1045,6 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
                     calls.record(via="passthrough", model=model, status=None, counts=None)
                 raise HTTPException(status_code=502,
                                     detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
-            resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
             if upstream.status_code >= 400:
                 try:
                     await upstream.aread()
@@ -1057,6 +1056,35 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
                 finally:
                     await upstream.aclose()
                 _log_upstream_error("gemini", upstream)
+                unsigned = _rejected_signature(upstream) and _skip_thought_signatures(body)
+                if unsigned:
+                    logger.warning("gemini: Google rejected a thought signature; resending with %d signatures "
+                                   "replaced by %s", unsigned[1], _SKIP_THOUGHT_SIGNATURE)
+                    try:
+                        upstream = await client.send(
+                            client.build_request(request.method, f"{base}/gemini/{rest}",
+                                                 params=request.query_params, headers=fwd_headers,
+                                                 content=unsigned[0]),
+                            stream=True,
+                        )
+                    except httpx.HTTPError as e:
+                        if calls is not None:
+                            calls.record(via="passthrough", model=model, status=None, counts=None)
+                        raise HTTPException(status_code=502,
+                                            detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+            resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
+            if upstream.status_code >= 400:
+                if not upstream.is_closed:
+                    try:
+                        await upstream.aread()
+                    except httpx.HTTPError as e:
+                        if calls is not None:
+                            calls.record(via="passthrough", model=model, status=None, counts=None)
+                        raise HTTPException(status_code=502,
+                                            detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+                    finally:
+                        await upstream.aclose()
+                    _log_upstream_error("gemini", upstream)
                 if calls is not None:
                     calls.record(via="passthrough", model=model, status=upstream.status_code, counts=None)
                 return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
@@ -1190,6 +1218,37 @@ _MEDIA_MAGIC = {
     "image/gif": lambda raw: raw.startswith((b"GIF87a", b"GIF89a")),
     "image/webp": lambda raw: raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
 }
+
+
+# Google's documented stand-in for a thought signature, which its validator accepts in place of one.
+_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_SIGNATURE_KEYS = ("thoughtSignature", "thought_signature")
+
+
+def _rejected_signature(upstream: httpx.Response) -> bool:
+    """Whether Google refused the call over a thought signature it could not validate: Gemini answers
+    400 INVALID_THOUGHT_SIGNATURE ("Corrupted thought signature") and the CLI ends the turn on it."""
+    return upstream.status_code == 400 and b"INVALID_THOUGHT_SIGNATURE" in upstream.content
+
+
+def _skip_thought_signatures(body: bytes) -> tuple[bytes, int] | None:
+    """The request body with every thought signature in its history replaced by Google's stand-in, and how many
+    were; None when it has none or isn't a JSON object. The model loses its earlier reasoning, not the turn."""
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(request, dict):
+        return None
+    replaced = 0
+    for content in request.get("contents") or []:
+        parts = content.get("parts") if isinstance(content, dict) else None
+        for part in parts if isinstance(parts, list) else []:
+            for key in _SIGNATURE_KEYS:
+                if isinstance(part, dict) and part.get(key) and part[key] != _SKIP_THOUGHT_SIGNATURE:
+                    part[key] = _SKIP_THOUGHT_SIGNATURE
+                    replaced += 1
+    return (json.dumps(request).encode(), replaced) if replaced else None
 
 
 def _textualize_mislabeled_media(body: bytes) -> tuple[bytes, int]:

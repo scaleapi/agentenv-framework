@@ -611,3 +611,57 @@ async def test_a_cli_disconnect_mid_answer_closes_the_upstream_and_counts_the_ca
 
     assert calls.running == 0 and held.closed
     assert [(r["outcome"], r["status"]) for r in calls.records] == [("refused", None)]
+
+
+_BAD_SIGNATURE = {"error": {"code": 400, "message": "Corrupted thought signature.", "status": "INVALID_ARGUMENT",
+                            "details": [{"reason": "INVALID_THOUGHT_SIGNATURE"}]}}
+_SIGNED = {"contents": [
+    {"role": "user", "parts": [{"text": "hello"}]},
+    {"role": "model", "parts": [{"text": "plan", "thought": True, "thoughtSignature": "c2lnLTE="},
+                                {"functionCall": {"name": "ls", "args": {}}, "thoughtSignature": "c2lnLTI="}]},
+    {"role": "user", "parts": [{"functionResponse": {"name": "ls", "response": {"output": "a.txt"}}}]},
+]}
+
+
+def test_a_rejected_thought_signature_is_resent_once_with_googles_stand_in(upstream, agent, client):
+    upstream.response = [httpx.Response(400, json=_BAD_SIGNATURE),
+                         httpx.Response(200, content=b'data: {"candidates":[]}\n\n',
+                                        headers={"content-type": "text/event-stream"})]
+    _route(agent, model="gemini-4-neon", project_id="p-1", task_id="t-1")
+    calls = agent._routes[TOKEN].calls
+
+    response = client.post(STREAM + "?alt=sse", json=_SIGNED)
+
+    first, second = upstream.requests
+    assert json.loads(first.content) == _SIGNED
+    resent = json.loads(second.content)
+    assert [p.get("thoughtSignature") for p in resent["contents"][1]["parts"]] == [
+        "skip_thought_signature_validator"] * 2
+    assert resent["contents"][0] == _SIGNED["contents"][0] and resent["contents"][2] == _SIGNED["contents"][2]
+    assert str(second.url) == str(first.url) and second.headers["x-litellm-tags"] == first.headers["x-litellm-tags"]
+    assert (response.status_code, response.content) == (200, b'data: {"candidates":[]}\n\n')
+    assert calls.running == 0 and [r["outcome"] for r in calls.records] == ["unreported"]
+
+
+def test_a_second_rejection_is_passed_back_and_counts_one_refused_call(upstream, agent, client):
+    upstream.response = [httpx.Response(400, json=_BAD_SIGNATURE), httpx.Response(400, json=_BAD_SIGNATURE)]
+    _route(agent, model="gemini-4-neon")
+    calls = agent._routes[TOKEN].calls
+
+    response = client.post(STREAM + "?alt=sse", json=_SIGNED)
+
+    assert len(upstream.requests) == 2
+    assert (response.status_code, response.json()) == (400, _BAD_SIGNATURE)
+    assert calls.running == 0 and [(r["outcome"], r["status"]) for r in calls.records] == [("refused", 400)]
+
+
+@pytest.mark.parametrize("answer", [httpx.Response(400, json=_BAD_SIGNATURE), httpx.Response(400, json={"error": "bad"})])
+def test_nothing_is_resent_without_both_a_signature_rejection_and_a_signature_to_replace(upstream, agent, client, answer):
+    unsigned = {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+    body = unsigned if b"INVALID_THOUGHT_SIGNATURE" in answer.content else _SIGNED
+    upstream.response = [answer]
+    _route(agent, model="gemini-4-neon")
+
+    response = client.post(STREAM + "?alt=sse", json=body)
+
+    assert len(upstream.requests) == 1 and response.status_code == 400
