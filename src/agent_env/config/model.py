@@ -222,14 +222,15 @@ class ModelConfig:
 
     def kept_keys_in_environment(self) -> frozenset[str]:
         """The kept keys this process's environment can hold: ``LITELLM_API_KEY``'s, and ``api_key``'s when it is
-        written out or an ``env:`` reference. A ``secret:`` reference isn't resolved: its value is in the secret
-        store, not here, and reading the store could fail a command that needs no key."""
+        written out, an ``env:`` reference, or a ``secret:`` reference to a name this process has a variable of,
+        which is where the local secret store reads it. The secret store itself isn't read: a remote one could fail
+        a command that needs no key, and what it holds isn't in this environment."""
         if self.share_key_with_sandboxes:
             return frozenset()
         keys = {os.getenv(ENV_API_KEY)}
-        if self.api_key is not None and not self.api_key.startswith(SECRET_REF_PREFIX):
+        if self.api_key is not None:
             with contextlib.suppress(ConfigError):
-                keys.add(interpolate(self.api_key))
+                keys.add(interpolate(self.api_key, secret_resolver=os.getenv))
         return frozenset(key for key in keys if key)
 
     def is_endpoint(self, url: Optional[str]) -> bool:

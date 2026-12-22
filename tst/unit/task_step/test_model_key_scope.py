@@ -517,6 +517,9 @@ def test_the_configured_headers_and_key_stay_out_of_a_sandboxes_environment_wher
     monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(api_key="secret:model", share_key_with_sandboxes=False))
     assert get_config().without_kept_model_key(environment) == environment
 
+    monkeypatch.setenv("model", "k")
+    assert get_config().without_kept_model_key(environment) == {"OWN_KEY": "own", "PATH": "/bin"}
+
 
 KEPT_CALL_CASES = {
     "the-files-key-passed-elsewhere-is-refused": ({}, {"base_override": OTHER, "default_api_key": "file-key"}, REFUSED),

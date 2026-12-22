@@ -540,7 +540,8 @@ class Config:
     def without_kept_model_key(self, environment: Mapping[str, str]) -> dict[str, str]:
         """``environment`` less each variable that holds the configured key where ``[model] share_key_with_sandboxes``
         is false, for a command a sandbox provider runs with this process's environment. The secret store isn't
-        read, so a command that needs no key runs when the store can't be reached."""
+        read, so a command that needs no key runs when the store can't be reached; a ``secret:`` key the local store
+        reads from a variable of this process is still dropped."""
         kept = self._model_config().kept_keys_in_environment()
         return {name: value for name, value in environment.items() if value not in kept}
 
