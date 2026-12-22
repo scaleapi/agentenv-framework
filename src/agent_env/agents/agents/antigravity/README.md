@@ -20,7 +20,7 @@ shared with other agents), which forwards each call to `$LITELLM_BASE_URL/v1/cha
 - the endpoint's key from `LITELLM_API_KEY`, `[model.headers]` (`LITELLM_EXTRA_HEADERS`) and the run's `project_id` and
   `task_id` as `x-litellm-customer-id` and `x-litellm-tags`. The run's tags join an `x-litellm-tags` that
   `[model.headers]` names;
-- the task's `effort` as `reasoning_effort` (`max` as `high`) and its images, which the SDK has no setting
+- the task's `effort` as `reasoning_effort` (`max` as `xhigh`) and its images, which the SDK has no setting
   for, recorded by the message they came with so the turns after carry them too;
 - `stream_options.include_usage` on a streamed call, which the harness never asks for, so the stream ends on its usage;
 - the env's time in the harness's "The current local time is" line while the agent follows an armed clock (below).
