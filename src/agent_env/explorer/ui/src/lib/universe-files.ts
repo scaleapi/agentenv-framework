@@ -2,6 +2,8 @@
  *  file universe's files keep their names; an environment universe's sit under their service's name, and its metadata
  *  files under `metadata/<key>/`, the layout the framework uses when it writes a Universe to a folder. */
 
+import { firstText, humanize, record } from './display-name';
+
 export type UniverseFile = {
   path: string;
   objectUrl: string | null;
@@ -23,10 +25,23 @@ type RawFile = {
   version?: unknown;
 };
 
-type RawService = {
-  service_name?: unknown;
-  artifact_id?: unknown;
-  files?: unknown;
+export type UniverseServiceRenderer = {
+  kind: 'html' | 'view';
+  ref: string;
+  objectUrl: string | null;
+  filename: string | null;
+  envId: string | null;
+  envVersion: number | null;
+};
+
+export type UniverseServiceEntry = {
+  serviceName: string;
+  displayName: string;
+  artifactId: string;
+  version: number | null;
+  environmentRef: { id: string; version: number } | null;
+  files: UniverseFile[];
+  renderer: UniverseServiceRenderer | null;
 };
 
 const list = <T extends object>(value: unknown): T[] =>
@@ -47,20 +62,49 @@ function toFile(raw: RawFile, path: string): UniverseFile {
   };
 }
 
+function namedFiles(raw: unknown, prefix = ''): UniverseFile[] {
+  const out: UniverseFile[] = [];
+  for (const f of list<RawFile>(raw)) {
+    const name = str(f.filename);
+    if (name) out.push(toFile(f, prefix + name));
+  }
+  return out;
+}
+
+function serviceRenderer(raw: unknown): UniverseServiceRenderer | null {
+  const { kind, ref, object_url, filename, env_id, env_version } = record(raw);
+  if (typeof ref !== 'string' || !ref || (kind !== 'html' && kind !== 'view')) return null;
+  if (kind === 'html' && !str(object_url)) return null;
+  return {
+    kind, ref, objectUrl: str(object_url), filename: str(filename),
+    envId: str(env_id), envVersion: typeof env_version === 'number' ? env_version : null,
+  };
+}
+
+const serviceNameOf = (s: Record<string, unknown>) => firstText(s.service_name, s.artifact_id, 'service');
+
+export function universeServices(artifact: Record<string, unknown>): UniverseServiceEntry[] {
+  return list<Record<string, unknown>>(artifact.services).map(s => {
+    const serviceName = serviceNameOf(s);
+    const { id, version } = record(s.environment_ref);
+    return {
+      serviceName,
+      displayName: humanize(s.environment_name) || humanize(serviceName) || serviceName,
+      artifactId: firstText(s.artifact_id),
+      version: typeof s.version === 'number' ? s.version : null,
+      environmentRef: typeof id === 'string' && typeof version === 'number' ? { id, version } : null,
+      files: namedFiles(s.files),
+      renderer: serviceRenderer(s.renderer),
+    };
+  });
+}
+
 export function universeFiles(
   artifact: Record<string, unknown>,
 ): UniverseFile[] {
-  const out: UniverseFile[] = [];
-  for (const f of list<RawFile>(artifact.files)) {
-    const name = str(f.filename);
-    if (name) out.push(toFile(f, name));
-  }
-  for (const s of list<RawService>(artifact.services)) {
-    const service = str(s.service_name) ?? str(s.artifact_id) ?? 'service';
-    for (const f of list<RawFile>(s.files)) {
-      const name = str(f.filename);
-      if (name) out.push(toFile(f, `${service}/${name}`));
-    }
+  const out = namedFiles(artifact.files);
+  for (const s of list<Record<string, unknown>>(artifact.services)) {
+    out.push(...namedFiles(s.files, `${serviceNameOf(s)}/`));
   }
   for (const f of list<RawFile>(artifact.metadata_files)) {
     const name = str(f.filename);

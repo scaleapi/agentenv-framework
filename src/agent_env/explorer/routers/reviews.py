@@ -1,4 +1,4 @@
-"""Reviews a person decides: the list, one review's packet, and the decision.
+"""Reviews a person decides: the list, one review's packet, a private draft, and the decision.
 
 Every route takes its caller from the identity resolver (``identity.caller``). The packet is what a reviewer's page
 draws: what the review asks, of whom, since when and until when, the run and the sandboxes it still holds, the files
@@ -311,6 +311,53 @@ def _mark_earlier(files: list[dict], earlier: Optional[dict]) -> None:
             if edit else None
 
 
+def _review_for_decider(instance_id: str, step_id: str, identity: Identity) -> dict:
+    record = get_review_store().get(instance_id, step_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"no review {step_id!r} of instance {instance_id!r}")
+    if not caller_may_decide(record, identity):
+        raise HTTPException(status_code=403, detail=f"{identity.id} may not decide review {step_id!r}")
+    return record
+
+
+class DraftRequest(BaseModel):
+    """An incomplete form and any text edits the caller wants to keep until the review is decided."""
+
+    values: Optional[dict[str, Any]] = None
+    comment: Optional[str] = None
+    edits: Optional[dict[str, str]] = None
+    attempt_epoch: Optional[int] = None
+
+
+@router.get("/{instance_id}/{step_id}/draft", summary="Get Review Draft")
+def get_review_draft(instance_id: EntityId, step_id: EntityId, identity: Identity = Depends(caller)) -> dict:
+    """The caller's draft, or null if the current attempt has none or the review closed."""
+    _review_for_decider(instance_id, step_id, identity)
+    return {"draft": get_review_store().get_draft(instance_id, step_id, identity.id)}
+
+
+@router.put("/{instance_id}/{step_id}/draft", summary="Save Review Draft")
+def save_review_draft(instance_id: EntityId, step_id: EntityId, body: DraftRequest,
+                      identity: Identity = Depends(caller)) -> dict:
+    """Replace the caller's draft while the review is waiting on this attempt."""
+    record = _review_for_decider(instance_id, step_id, identity)
+    if record.get("state") != AWAITING:
+        _refuse(DecisionOutcome.NOT_WAITING, record, instance_id, step_id)
+    epoch = record.get("attempt_epoch")
+    if body.attempt_epoch is not None and epoch is not None and body.attempt_epoch != epoch:
+        _refuse(DecisionOutcome.STALE, record, instance_id, step_id)
+    try:
+        saved = get_review_store().save_draft(
+            instance_id, step_id, identity.id, values=body.values, comment=body.comment, edits=body.edits,
+            attempt_epoch=body.attempt_epoch if body.attempt_epoch is not None else epoch,
+        )
+    except InvalidDecisionError as e:
+        raise HTTPException(status_code=422, detail={"error": "invalid_draft", "errors": e.errors}) from e
+    if saved is None:
+        raise HTTPException(status_code=404, detail=f"no review {step_id!r} of instance {instance_id!r}")
+    return {"draft": saved}
+
+
 # --- the decision -------------------------------------------------------------------------------------------------
 
 
@@ -360,11 +407,7 @@ async def decide_review(instance_id: EntityId, step_id: EntityId, body: Decision
 
 def _record_decision(instance_id: str, step_id: str, body: DecisionRequest, identity: Identity):
     store = get_review_store()
-    record = store.get(instance_id, step_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail=f"no review {step_id!r} of instance {instance_id!r}")
-    if not caller_may_decide(record, identity):
-        raise HTTPException(status_code=403, detail=f"{identity.id} may not decide review {step_id!r}")
+    record = _review_for_decider(instance_id, step_id, identity)
     edits = _edit_bytes(body.edits) if body.edits else None
     try:
         result = store.set_decision(

@@ -73,7 +73,7 @@ class WebsiteEnv(Env):
     toml_keys: ClassVar[dict[str, type]] = {"backend_image": object, "frontend_image": object, "environment_name": str,
                                             "health": str, "domains": list, "env_provider_type": str, "live": bool,
                                             "allow_hosts": list, "settings": object, "ready_timeout_s": object,
-                                            "shm_mb": object}
+                                            "shm_mb": object, "renderer": str}
 
     def __init__(
         self,
@@ -94,8 +94,9 @@ class WebsiteEnv(Env):
         secret_settings: Optional[list[str]] = None,
         ready_timeout_s: Optional[float] = None,
         shm_mb: Optional[int] = None,
+        renderer: Optional[str] = None,
     ):
-        super().__init__(id, version, metadata=metadata)
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         if not environment_name:
             raise ValueError("environment_name cannot be empty")
         if not env_provider_type:
@@ -190,6 +191,7 @@ class WebsiteEnv(Env):
             health_path=data.get("health_path", DEFAULT_HEALTH_PATH),
             domains=data.get("domains") or [],
             metadata=data.get("metadata", {}),
+            renderer=data.get("renderer"),
             env_provider_type=data.get("env_provider_type", "gateway"),
             live=bool(data.get("live", False)),
             allow_hosts=data.get("allow_hosts") or [],
@@ -226,7 +228,8 @@ class WebsiteEnv(Env):
                        settings=fields.get("settings") or {},
                        secret_settings=fields.get("secret_settings") or [],
                        ready_timeout_s=fields.get("ready_timeout_s"),
-                       shm_mb=fields.get("shm_mb"))
+                       shm_mb=fields.get("shm_mb"),
+                       renderer=fields.get("renderer"))
 
     def to_toml(self, out: ExportContext) -> dict:
         """The env.toml of a folder this env's images are built from, which ``from_toml`` reads back as it."""

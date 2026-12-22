@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { preferredFile, previewKindFor, type PreviewKind } from '../lib/file-kinds';
 import { initialSelection } from '../lib/recording';
+import type { PreviewDraft } from '../lib/preview-bridge';
 import {
   buildFileTree,
   type FileTreeNode,
@@ -56,6 +57,7 @@ export function UniverseFilesView({
   defaultFile,
   hideInternalViewFiles = true,
   initialTreeOpen = true,
+  reviewDraft,
 }: {
   files: UniverseFile[];
   previous?: UniverseFile[];
@@ -64,6 +66,7 @@ export function UniverseFilesView({
   defaultFile?: string;
   hideInternalViewFiles?: boolean;
   initialTreeOpen?: boolean;
+  reviewDraft?: PreviewDraft;
 }) {
   const [treeOpen, setTreeOpen] = useState(initialTreeOpen);
   const [showInternal, setShowInternal] = useState(!hideInternalViewFiles);
@@ -223,7 +226,7 @@ export function UniverseFilesView({
             <ComparisonPane key={`${compared.key}:${file.path}`} file={file} files={files} comparison={compared} />
           </div>
         ) : file ? (
-          <FilePreviewPane key={`${file.path}:${file.objectUrl}`} file={file} files={files} onToggleTree={toggleTree} />
+          <FilePreviewPane key={`${file.path}:${file.objectUrl}`} file={file} files={files} onToggleTree={toggleTree} reviewDraft={reviewDraft} />
         ) : (
           <button type="button" onClick={toggleTree} className="flex gap-2 items-center p-3 text-xs text-[var(--muted-foreground)]">
             <PanelLeft size={15} /> Select a file to preview it.

@@ -426,14 +426,19 @@ async function reviewTabs() {
     earlier.includes('Support has not signed off yet.') && earlier.includes('edited report.md'), earlier.replace(/\s+/g, ' ').slice(0, 160));
   await page.keyboard.press('Escape').catch(() => {});
 
-  const served = page.waitForResponse(r => r.url().includes('/api/v1/objects/content') && r.url().includes('hostile_overview.html'), { timeout: 10_000 }).catch(() => null);
+  const served = page.waitForResponse(r => r.url().includes('/api/v1/objects/preview') && r.url().includes('hostile_overview.html'), { timeout: 10_000 }).catch(() => null);
   await page.locator('button[title="hostile_overview.html"]').click().catch(() => {});
   const response = await served;
   await sleep(4000); // a meta refresh, lazy loads and the like
+  const preview = page.locator('[data-html-preview="hostile_overview.html"] iframe');
   const frames = await page.locator('iframe').evaluateAll(els => els.map(el => el.getAttribute('sandbox')));
   const policy = response ? await response.headerValue('content-security-policy') : null;
-  record(group, 'inline HTML renders in a frame with an empty sandbox, served with no network allowed, and reaches nothing',
-    frames.length >= 1 && frames.every(s => s === '') && policy?.startsWith("sandbox; default-src 'none'") && canaries.anythingSince(m) === 0 && offsite.length === 0,
+  record(group, 'the Files preview runs scripts in an opaque frame, sends no referrer and reaches nothing',
+    response?.status() === 200 && await preview.getAttribute('sandbox') === 'allow-scripts' &&
+    await preview.getAttribute('referrerpolicy') === 'no-referrer' &&
+    frames.filter(s => s === 'allow-scripts').length === 1 && frames.every(s => s === '' || s === 'allow-scripts') &&
+    policy?.split(';').some(d => d.trim() === 'sandbox allow-scripts') && policy.includes("default-src 'none'") &&
+    policy.includes("frame-ancestors 'self'") && canaries.anythingSince(m) === 0 && offsite.length === 0,
     `${frames.length} frames ${JSON.stringify(frames)}; ${policy}; canaries ${JSON.stringify(canaries.tagsSince(m))}`);
 
   const kept = await page.getByLabel('Comment').inputValue().catch(() => '');

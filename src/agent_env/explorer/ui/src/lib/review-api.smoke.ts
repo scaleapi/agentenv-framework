@@ -57,6 +57,18 @@ async function main() {
   assert((await api.getReview('run/1', 'step a')) === null, 'a packet that is not there is null');
   assert(sent.at(-1)?.url === '/api/v1/reviews/run%2F1/step%20a', 'ids travel as one encoded segment each');
 
+  const draftUrl = '/api/v1/reviews/run%2F1/step%20a/draft';
+  answer = { status: 200, body: { draft: null } };
+  assert(await api.getDraft?.('run/1', 'step a') === null && sent.at(-1)?.url === draftUrl,
+    'a review with no saved draft starts empty');
+  const draft = { values: { picks: ['a'] }, comment: 'Reviewing', edits: { 'note.txt': 'edited' }, attempt_epoch: 3 };
+  answer = { status: 200, body: { draft: { ...draft, reviewer_id: 'ann', instance_id: 'run/1', step_id: 'step a', updated_at: '2026-01-01' } } };
+  const saved = await api.saveDraft?.('run/1', 'step a', draft);
+  const put = sent.at(-1)!;
+  assert(put.url === draftUrl && put.init?.method === 'PUT' && put.init.credentials === 'same-origin' &&
+    put.init.body === JSON.stringify(draft) && saved?.reviewer_id === 'ann', 'a draft sends the attempt and fields without a reviewer id');
+  assert((await api.getDraft?.('run/1', 'step a'))?.edits['note.txt'] === 'edited', 'the current draft restores file edits');
+
   answer = {
     status: 200,
     body: {

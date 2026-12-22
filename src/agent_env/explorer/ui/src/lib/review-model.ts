@@ -252,8 +252,7 @@ export function collectedUniverses(files: ReviewFile[]): CollectedUniverse[] {
   return [...out.values()];
 }
 
-/** The static HTML files among a packet's files, which a review page draws as they are, each in a frame that may run
- *  and load nothing. */
+/** Stored HTML files eligible for the sandboxed preview in the review workspace. */
 export function staticHtml(files: ReviewFile[]): ReviewFile[] {
   return files.filter(f => !!f.object_url && (/^text\/html\b/i.test(f.content_type ?? '') || /\.html?$/i.test(f.path)));
 }

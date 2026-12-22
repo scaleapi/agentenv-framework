@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from agent_env.config import get_config, get_runner, runtime
 from agent_env.config.errors import ConfigError
 from agent_env.explorer.entity_ids import EncodedIdRouting
+from agent_env.explorer.entity_ids import route_path as route_path
 from agent_env.explorer.identity import load_identity_resolver
 from agent_env.explorer.openapi_docs import docs_metadata, enrich_openapi_schema, package_version
 from agent_env.explorer.plugin import load_plugins
@@ -28,6 +29,7 @@ from agent_env.explorer.routers import identity as identity_router
 from agent_env.explorer.routers import objects as objects_router
 from agent_env.explorer.routers import reviews as reviews_router
 from agent_env.explorer.routers import runs as runs_router
+from agent_env.explorer.routers import thumbnails as thumbnails_router
 from agent_env.explorer.routers import triggers as triggers_router
 from agent_env.explorer.routers import views as views_router
 from agent_env.explorer.routers.common import versioned_router
@@ -144,10 +146,11 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
             "[explorer] cors_origins cannot contain '*': the explorer has no auth, so a "
             "wildcard would let any site you visit drive it. List the origins explicitly."
         )
+    app.state.preview_ancestors = tuple(cors or ())
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors or [],
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["*"],
     )
     app.add_middleware(EncodedIdRouting, prefixes=_ENTITY_ID_PREFIXES)
@@ -172,12 +175,14 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
         host = _host_only(request.headers.get("host") or "")
         if host and host not in allowed_hosts:
             return JSONResponse(status_code=421, content={"detail": f"host {host!r} not allowed"})
-        if request.url.path.startswith("/api") and _from_another_page(request, allowed_origins):
+        # A frame navigation can omit Origin, even from a development port. The preview route
+        # requires Fetch Metadata and names the permitted parents in frame-ancestors.
+        preview = (request.method == "GET" and request.url.path == f"{API}/objects/preview"
+                   and "origin" not in request.headers)
+        if request.url.path.startswith("/api") and not preview and _from_another_page(request, allowed_origins):
             return JSONResponse(status_code=403, content={"detail": "request from another page refused"})
         response = await call_next(request)
-        # The object byte-proxy picks its own per-content-type policy (CSP sandbox on anything
-        # not plainly passive, a scriptless one on the rest), so leave it alone entirely
-        # rather than layering a weaker app policy over it.
+        # Object responses set their own policies for previews, inline bytes and downloads.
         if request.url.path.startswith(f"{API}/objects/"):
             return response
         # Swagger and ReDoc load their bundles from a CDN, so `default-src 'self'`
@@ -199,6 +204,7 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
             "img-src 'self' data: blob:; "
             "font-src 'self' data:; "
             "connect-src 'self'; "
+            "frame-src 'self'; "
             "object-src 'none'; "
             "base-uri 'self'; "
             "form-action 'self'; "
@@ -222,6 +228,7 @@ def create_app(static_dir: Optional[str] = None) -> FastAPI:
 
     # The five (id, version) collections behind Task/Env/Agent/Universe/Evals Hub.
     # Universes Hub reads /artifacts?type=environment_universe — no route of its own.
+    app.include_router(thumbnails_router.router)
     app.include_router(versioned_router(prefix=f"{API}/artifacts", tag="artifacts", collection="artifacts",
                                         noun="artifact", enrich=enrich_universe))
     app.include_router(versioned_router(prefix=f"{API}/envs", tag="envs", collection="envs", noun="environment"))

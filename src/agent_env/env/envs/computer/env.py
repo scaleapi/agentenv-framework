@@ -86,8 +86,8 @@ class ComputerEnv(Env):
                  driver: ComputerDriverEnv, display: Optional[dict] = None, network: Optional[dict] = None,
                  computer_settings: Optional[dict[str, SettingValue]] = None, metadata: Optional[dict[str, Any]] = None,
                  apps: Optional[list[ComputerAppEnv]] = None, app_settings: Optional[dict[str, dict]] = None,
-                 tools: Optional[str] = None):
-        super().__init__(id, version, metadata=metadata)
+                 tools: Optional[str] = None, *, renderer: Optional[str] = None):
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         self.environment_name = environment_name
         self.computer, self.driver, self.apps = computer, driver, apps or []
         self.display, self.network, self.tools = display, network, tools
@@ -128,13 +128,13 @@ class ComputerEnv(Env):
                    display=data.get("display"), network=data.get("network"),
                    computer_settings=data.get("computer_settings"), metadata=data.get("metadata") or {}, apps=apps,
                    app_settings={app.environment_name: ref["settings"] for app, ref in zip(apps, refs)
-                                 if ref.get("settings")}, tools=data.get("tools"))
+                                 if ref.get("settings")}, tools=data.get("tools"), renderer=data.get("renderer"))
 
     @classmethod
     def put(cls, *, id: str, computer: ComputerArtifact, driver: ComputerDriverEnv, environment_name: str,
             apps: Any = (), display: Any = None, network: Any = None, computer_settings: Any = None,
             app_settings: Optional[dict[str, dict]] = None, tools: Optional[str] = None, compose: bool = True,
-            composing: Composing = Composing()) -> Self:
+            composing: Composing = Composing(), renderer: Optional[str] = None) -> Self:
         """Write a computer env of ``computer``, ``driver`` and ``apps``, computer app envs built into it in their
         order, with ``app_settings``, defaults for some of their settings by app name, and ``tools``, which of them its
         agents get (``TOOLS``), once gate 1 passes, then compose it as ``composing`` says unless ``compose`` is False.
@@ -152,7 +152,8 @@ class ComputerEnv(Env):
             raise ValueError(f"computer env {id!r}: " + "; ".join(problems))
         env = get_env_store().put_document(cls(
             id=id, version=None, environment_name=environment_name, computer=computer, driver=driver, apps=apps,
-            display=display, network=network, computer_settings=values, app_settings=app_settings, tools=tools))
+            display=display, network=network, computer_settings=values, app_settings=app_settings, tools=tools,
+            renderer=renderer))
         if compose:
             composer.compose(env, composing=composing)
         return env
@@ -182,6 +183,8 @@ class ComputerEnv(Env):
         for key in ("display", "network", "computer_settings", "tools"):
             if value := getattr(self, key):
                 toml[key] = value
+        if self.renderer is not None:
+            toml["renderer"] = self.renderer
         return toml
 
     @classmethod
@@ -190,7 +193,7 @@ class ComputerEnv(Env):
         both required, its ``apps``, ``display``, ``network``, ``computer_settings`` and ``tools``, and
         ``environment_name``, the folder's when it sets none. Raises BundleError listing every problem."""
         fields, refused = ctx.accepted(data, environment_name=str, computer=object, driver=object, apps=list,
-                                       display=dict, network=dict, computer_settings=dict, tools=str)
+                                       display=dict, network=dict, computer_settings=dict, tools=str, renderer=str)
         missing = [ctx.config_problem(f"{key} is required: the {what}, such as {example}") for key, what, example in (
             ("computer", "base computer", '"ubuntu-24.04"'), ("driver", "driver", '"reference"')) if key not in data]
         refused += [ctx.config_problem(problem) for problem in _tools_problems(fields.get("tools"))]

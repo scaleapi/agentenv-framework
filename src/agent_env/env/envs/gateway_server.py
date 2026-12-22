@@ -12,8 +12,9 @@ class GatewayEnv(Env):
     type: ClassVar[str] = "gateway_server"
     description = "Gateway server that orchestrates multiple MCP servers"
 
-    def __init__(self, id: str, version: Optional[int], docker_image_artifact: DockerImageArtifact, metadata: Optional[dict[str, str]] = None):
-        super().__init__(id, version, metadata=metadata)
+    def __init__(self, id: str, version: Optional[int], docker_image_artifact: DockerImageArtifact,
+                 metadata: Optional[dict[str, str]] = None, *, renderer: Optional[str] = None):
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         self.docker_image_artifact = docker_image_artifact
 
     def to_dict(self) -> dict:
@@ -29,4 +30,5 @@ class GatewayEnv(Env):
     def from_dict(cls, data: dict) -> "GatewayEnv":
         artifact_ref = data["docker_image_artifact"]
         docker_image_artifact = Artifact.get(artifact_ref["id"], version=artifact_ref["version"])
-        return cls(id=data["id"], version=data.get("version"), docker_image_artifact=docker_image_artifact, metadata=data.get("metadata", {}))
+        return cls(id=data["id"], version=data.get("version"), docker_image_artifact=docker_image_artifact,
+                   metadata=data.get("metadata", {}), renderer=data.get("renderer"))

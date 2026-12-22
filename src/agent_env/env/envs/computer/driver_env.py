@@ -51,8 +51,9 @@ class ComputerDriverEnv(Env):
     def __init__(self, id: str, version: Optional[int], module: str, files: FileArtifactUniverse,
                  declaration: DriverDeclaration, install: Optional[dict[str, Install]] = None, port: int = DEFAULT_PORT,
                  metadata: Optional[dict[str, Any]] = None,
-                 known_failures: Optional[dict[str, list[KnownFailure]]] = None, placement: str = DEFAULT_PLACEMENT):
-        super().__init__(id, version, metadata=metadata)
+                 known_failures: Optional[dict[str, list[KnownFailure]]] = None, placement: str = DEFAULT_PLACEMENT,
+                 *, renderer: Optional[str] = None):
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         self.module = module
         self.files = files
         self.declaration = declaration
@@ -80,7 +81,7 @@ class ComputerDriverEnv(Env):
                    declaration=DriverDeclaration.model_validate(data["declaration"]), install=install,
                    port=data.get("port", DEFAULT_PORT), metadata=data.get("metadata") or {},
                    known_failures=_known_failures(data.get("known_failures") or {})[0],
-                   placement=data.get("placement", DEFAULT_PLACEMENT))
+                   placement=data.get("placement", DEFAULT_PLACEMENT), renderer=data.get("renderer"))
 
     @classmethod
     def from_toml(cls, data: dict, ctx: AuthoringContext) -> ComputerDriverEnv:
@@ -97,7 +98,7 @@ class ComputerDriverEnv(Env):
         universe = FileArtifactUniverse.put_bundled(derive_id(ctx.id, "files"), files=ctx.files())
         return cls.put(id=ctx.id, module=fields["module"], files=universe, declaration=declaration,
                        install=fields["install"], port=fields.get("port", DEFAULT_PORT),
-                       known_failures=fields.get("known_failures"), placement=placement)
+                       known_failures=fields.get("known_failures"), placement=placement, renderer=fields.get("renderer"))
 
     def to_toml(self, out: ExportContext) -> dict:
         """The env.toml of a folder holding the driver's files, which ``from_toml`` reads back as it."""
@@ -113,6 +114,8 @@ class ComputerDriverEnv(Env):
         if self.known_failures:
             toml["known_failures"] = {key: [failure.model_dump(mode="json", exclude_defaults=True) for failure in failures]
                                       for key, failures in self.known_failures.items()}
+        if self.renderer is not None:
+            toml["renderer"] = self.renderer
         return toml
 
     @classmethod
@@ -123,7 +126,8 @@ class ComputerDriverEnv(Env):
         folder; and ``known_failures``, by OS type, the probe checks it fails there. An install or known failures for
         a distribution, ``<os>/<distribution>``, replace its OS type's there. Raises BundleError listing every
         problem."""
-        fields, refused = ctx.accepted(data, module=str, port=int, placement=str, install=dict, known_failures=dict)
+        fields, refused = ctx.accepted(data, module=str, port=int, placement=str, install=dict, known_failures=dict,
+                                       renderer=str)
         files = ctx.files()
         module, problems = fields.get("module"), []
         if module is None and "module" not in data:

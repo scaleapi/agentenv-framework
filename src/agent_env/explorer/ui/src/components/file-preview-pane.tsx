@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Maximize2, Minimize2, PanelLeft, RotateCw } from 'lucide-react';
-import { BACKEND_URL, apiFetch, objectContentUrl } from './shared';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Download, Maximize2, Minimize2, PanelLeft, RotateCw } from 'lucide-react';
+import { BACKEND_URL, apiFetch, objectContentUrl, objectDownloadUrl, objectPreviewUrl } from './shared';
+import { createPreviewBridgeResponder, type PreviewDraft } from '../lib/preview-bridge';
 import {
   ArtifactDocxPreview,
   ArtifactImagePreview,
@@ -46,6 +47,7 @@ type PaneProps = {
   file: UniverseFile;
   files: UniverseFile[];
   onToggleTree?: () => void;
+  reviewDraft?: PreviewDraft;
 };
 
 const iconButton = 'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--muted-foreground)] hover:bg-[var(--accent)] hover:text-[var(--foreground)]';
@@ -79,14 +81,60 @@ export function FilePreviewPane(props: PaneProps) {
     <div ref={pane} data-file-preview="" className={fullscreen
       ? 'fixed inset-0 z-50 bg-[var(--background)] flex flex-col'
       : 'flex flex-col flex-1 h-full min-w-0 min-h-0'}>
-      <Preview key={reloadKey} {...props} source={source} setSource={setSource} fullscreen={fullscreen}
+      <Preview key={`${reloadKey}:${props.file.objectUrl}`} {...props} source={source} setSource={setSource} fullscreen={fullscreen}
         toggleFullscreen={() => setFullscreen(f => !f)} reload={() => setReloadKey(k => k + 1)} />
     </div>
   );
 }
 
+function HtmlPreview({ file, files, objectUrl, reviewDraft }: PaneProps & { objectUrl: string }) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const draft = useRef(reviewDraft);
+  const [loaded, setLoaded] = useState(false);
+  const pageDir = file.path.slice(0, file.path.lastIndexOf('/') + 1);
+
+  useLayoutEffect(() => {
+    draft.current = reviewDraft;
+  }, [reviewDraft]);
+
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    const respond = createPreviewBridgeResponder({
+      files, pageDir, signal: controller.signal,
+      postMessage: (reply, transfer) => iframeRef.current?.contentWindow?.postMessage(reply, '*', transfer),
+    });
+    const receive = (event: MessageEvent) => {
+      if (event.source && event.source === iframeRef.current?.contentWindow)
+        void respond(event.data, draft.current);
+    };
+    window.addEventListener('message', receive);
+    return () => {
+      controller.abort();
+      window.removeEventListener('message', receive);
+    };
+  }, [files, pageDir]);
+
+  useEffect(() => {
+    if (loaded && draft.current && draft.current.draftRevision !== 0)
+      iframeRef.current?.contentWindow?.postMessage({
+        agentenv: 1, type: 'draftValuesLoaded', values: draft.current.getDraftValues(),
+      }, '*');
+  }, [loaded, reviewDraft?.draftRevision]);
+
+  return (
+    <div className="flex flex-1 min-h-0 flex-col" data-html-preview={file.path}>
+      <div className="flex min-h-7 shrink-0 items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--background-tertiary)] px-3 text-[11px] text-[var(--muted-foreground)]">
+        <AlertTriangle size={13} aria-hidden className="shrink-0 text-amber-600" />
+        <span>Treat the page below as untrusted content; it can run code and read this object&apos;s files.</span>
+      </div>
+      <iframe ref={iframeRef} src={objectPreviewUrl(objectUrl)} title={file.path} sandbox="allow-scripts"
+        referrerPolicy="no-referrer" onLoad={() => setLoaded(true)} className="w-full flex-1 min-h-0 border-0 bg-white" />
+    </div>
+  );
+}
+
 function Preview({
-  file, files, onToggleTree, source, setSource, fullscreen, toggleFullscreen, reload,
+  file, files, reviewDraft, onToggleTree, source, setSource, fullscreen, toggleFullscreen, reload,
 }: PaneProps & {
   source: boolean;
   setSource: (source: boolean) => void;
@@ -191,18 +239,13 @@ function Preview({
           <button type="button" title={fullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen (f)'} className={iconButton} onClick={toggleFullscreen}>
             {fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          {contentUrl && <a href={contentUrl} download={name} className={iconButton} title={`Download ${name}`}><Download size={15} /></a>}
+          {objectUrl && <a href={objectDownloadUrl(objectUrl)} download={name} className={iconButton} title={`Download ${name}`}><Download size={15} /></a>}
         </div>
       </div>
-      {!contentUrl ? (
+      {!contentUrl || !objectUrl ? (
         <p className="p-3 text-xs text-[var(--muted-foreground)]">This file is listed but not stored.</p>
       ) : renderedHtml ? (
-        <div className="flex flex-1 min-h-0 flex-col" data-static-html={file.path}>
-          <div className="shrink-0 h-[28px] bg-[var(--background-tertiary)] border-b border-[var(--border-subtle)] px-3 py-1 text-[11px] text-[var(--muted-foreground)]">
-            Static preview — scripts and network requests are disabled.
-          </div>
-          <iframe src={contentUrl} title={file.path} sandbox="" className="w-full flex-1 min-h-0 border-0 bg-white" />
-        </div>
+        <HtmlPreview file={file} objectUrl={objectUrl} files={files} reviewDraft={reviewDraft} />
       ) : tooLarge ? (
         <p className="p-3 text-xs text-[var(--muted-foreground)]">
           File is {formatBytes(sizeBytes ?? 0)}, too large to preview in the browser. Use Download to save it.

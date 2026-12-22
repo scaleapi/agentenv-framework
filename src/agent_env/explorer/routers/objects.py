@@ -6,13 +6,20 @@ import mimetypes
 import os
 import re
 import tempfile
-from typing import BinaryIO, Optional
+from typing import Annotated, BinaryIO, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from agent_env.config import get_config
+from agent_env.explorer.preview_policy import (
+    MAX_PREVIEW_BYTES,
+    RAW_DOWNLOAD_CSP,
+    is_html_object,
+    is_preview_frame_request,
+    preview_headers,
+)
 
 # Prefix hardcoded (not imported from app) to avoid a router->app import cycle.
 router = APIRouter(prefix="/api/v1/objects", tags=["objects"])
@@ -42,22 +49,66 @@ def _owned_store(object_url: str):
     return store
 
 
-def _content_disposition(filename: str) -> str:
-    """``inline`` with the name for the browser to save under. Header values are Latin-1, so a
-    name that is not plain ASCII goes in RFC 6266's ``filename*`` beside an ASCII fallback."""
-    fallback = "".join(c if " " <= c <= "~" and c not in '"\\' else "_" for c in filename)
-    if fallback == filename:
-        return f'inline; filename="{filename}"'
-    return f"inline; filename=\"{fallback}\"; filename*=UTF-8''{quote(filename, safe='')}"
-
-
-@router.get("/content")
-def object_content(object_url: str = Query(...), range_header: Optional[str] = Header(None, alias="Range")):
-    """Proxy an object-store blob to the browser, resolved through the configured store, or one byte range of it."""
+def _object_with_metadata(object_url: str):
     store = _owned_store(object_url)
     meta = store.get_object_metadata_at(object_url)
     if meta is None:
         raise HTTPException(status_code=404, detail="no object at the given object_url")
+    return store, meta
+
+
+def _content_disposition(filename: str, *, download: bool) -> str:
+    """The name for the browser to save under. Header values are Latin-1, so a
+    name that is not plain ASCII goes in RFC 6266's ``filename*`` beside an ASCII fallback."""
+    fallback = "".join(c if " " <= c <= "~" and c not in '"\\' else "_" for c in filename)
+    disposition = "attachment" if download else "inline"
+    value = f'{disposition}; filename="{fallback}"'
+    if fallback != filename:
+        value += f"; filename*=UTF-8''{quote(filename, safe='')}"
+    return value
+
+
+@router.get("/preview")
+def object_preview(request: Request, object_url: str = Query(...)):
+    """Only the Explorer's file viewer may run a stored page."""
+    ancestors = request.app.state.preview_ancestors
+    if not is_preview_frame_request(request.headers, allow_same_site=bool(ancestors)):
+        raise HTTPException(status_code=403, detail="This file opens only inside the Explorer file viewer.")
+    store, meta = _object_with_metadata(object_url)
+    if not is_html_object(object_url, _content_type(object_url, meta)):
+        raise HTTPException(status_code=400, detail="Only HTML files can be previewed.")
+    return _serve(store, object_url, meta, "text/html; charset=utf-8", preview_headers(ancestors),
+                  max_bytes=MAX_PREVIEW_BYTES)
+
+
+@router.get("/download")
+def object_download(object_url: str = Query(...), range_header: Optional[str] = Header(None, alias="Range")):
+    """Download the original bytes as an attachment, even for a file the viewer can display."""
+    return object_content(object_url, range_header, download=True)
+
+
+@router.get("/content")
+def object_content(object_url: str = Query(...), range_header: Optional[str] = Header(None, alias="Range"),
+                   download: Annotated[bool, Query()] = False):
+    """Proxy an object-store blob to the browser, resolved through the configured store, or one byte range of it."""
+    store, meta = _object_with_metadata(object_url)
+    content_type = _content_type(object_url, meta)
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": _content_disposition(_filename(object_url), download=download),
+    }
+    if download:
+        headers["Content-Security-Policy"] = RAW_DOWNLOAD_CSP
+        headers["Cache-Control"] = "private, no-store"
+    else:
+        headers["Content-Security-Policy"] = _PASSIVE_POLICY if _passive(content_type) else _SANDBOX_POLICY
+    return _serve(store, object_url, meta, content_type, headers, range_header=range_header)
+
+
+def _serve(store, object_url: str, meta, content_type: str, headers: dict[str, str], *,
+           range_header: Optional[str] = None, max_bytes: Optional[int] = None) -> StreamingResponse:
+    if max_bytes is not None and meta.size is not None and meta.size > max_bytes:
+        raise HTTPException(status_code=413, detail="File too large to preview.")
 
     # Stream from a temp file to bound memory on large blobs. It is unlinked once open, so it is gone however the
     # response ends, a client that drops it unread included.
@@ -74,7 +125,7 @@ def object_content(object_url: str = Query(...), range_header: Optional[str] = H
     finally:
         os.unlink(tmp)
     try:
-        return _streamed(fh, object_url, meta, range_header)
+        return _streamed(fh, meta, content_type, headers, range_header, max_bytes)
     except BaseException:
         fh.close()
         raise
@@ -111,9 +162,13 @@ def _byte_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
     return start, end
 
 
-def _streamed(fh: BinaryIO, object_url: str, meta, range_header: Optional[str]) -> StreamingResponse:
-    # A range of an encoded object would count encoded bytes the browser can't decode alone, so it is served whole.
+def _streamed(fh: BinaryIO, meta, content_type: str, headers: dict[str, str],
+              range_header: Optional[str], max_bytes: Optional[int]) -> StreamingResponse:
+    # The metadata can omit the size, or the object can change between lookup and download.
     size = os.fstat(fh.fileno()).st_size
+    if max_bytes is not None and size > max_bytes:
+        raise HTTPException(status_code=413, detail="File too large to preview.")
+    # A range of an encoded object would count encoded bytes the browser can't decode alone, so it is served whole.
     byte_range = None if meta.content_encoding else _byte_range(range_header, size)
     start, end = byte_range or (0, size - 1)
 
@@ -125,22 +180,16 @@ def _streamed(fh: BinaryIO, object_url: str, meta, range_header: Optional[str]) 
                 yield chunk
                 remaining -= len(chunk)
 
-    content_type = _content_type(object_url, meta)
-    headers = {
-        "X-Content-Type-Options": "nosniff",  # untrusted artifact bytes must not sniff-execute
-        "Content-Disposition": _content_disposition(_filename(object_url)),
-    }
-    headers["Content-Security-Policy"] = _PASSIVE_POLICY if _passive(content_type) else _SANDBOX_POLICY
     # Reads return the bytes as stored, so the browser needs the encoding to decode them.
     if meta.content_encoding:
         headers["Content-Encoding"] = meta.content_encoding
-    else:
+    elif max_bytes is None:
         headers["Accept-Ranges"] = "bytes"
     if byte_range:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
         headers["Content-Length"] = str(end - start + 1)
-    elif meta.size is not None:
-        headers["Content-Length"] = str(meta.size)
+    else:
+        headers["Content-Length"] = str(size)
     return StreamingResponse(
         _stream(),
         status_code=206 if byte_range else 200,
@@ -152,10 +201,7 @@ def _streamed(fh: BinaryIO, object_url: str, meta, range_header: Optional[str]) 
 @router.get("/metadata")
 def object_metadata(object_url: str = Query(...)):
     """Size + content-type for an object, without transferring the bytes."""
-    store = _owned_store(object_url)
-    meta = store.get_object_metadata_at(object_url)
-    if meta is None:
-        raise HTTPException(status_code=404, detail="no object at the given object_url")
+    _, meta = _object_with_metadata(object_url)
     return {"size_bytes": meta.size, "content_type": _content_type(object_url, meta)}
 
 

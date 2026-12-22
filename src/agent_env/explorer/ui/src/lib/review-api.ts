@@ -4,7 +4,8 @@
  *
  * Routes: `GET /api/v1/me` (who the caller is), `GET /api/v1/reviews` (filters `state`, `assigned_to_me`, `group`,
  * `instance_id`, paged by `limit` and `offset`), `GET /api/v1/reviews/{instance_id}/{step_id}` (the packet), `POST
- * /api/v1/reviews/{instance_id}/{step_id}/decision`, `GET /api/v1/asks` and `POST /api/v1/asks/{ask_id}/reply`.
+ * /api/v1/reviews/{instance_id}/{step_id}/decision`, `GET` and `PUT` on the review's `/draft`, `GET /api/v1/asks`
+ * and `POST /api/v1/asks/{ask_id}/reply`.
  *
  * The caller's identity is the server's to resolve: a page never sends who it is, and every call is same-origin with
  * the browser's cookies, which is how a hosted explorer knows its signed-in person. No token goes in a URL or in
@@ -121,12 +122,18 @@ export type JsonSchema = {
   description?: string;
   enum?: unknown[];
   default?: unknown;
+  minLength?: number;
   maxLength?: number;
   minimum?: number;
   maximum?: number;
   format?: string;
   items?: JsonSchema;
+  minItems?: number;
+  maxItems?: number;
   properties?: Record<string, JsonSchema>;
+  additionalProperties?: boolean | JsonSchema;
+  minProperties?: number;
+  maxProperties?: number;
   required?: string[];
 };
 
@@ -151,6 +158,19 @@ export type ReviewPacket = ReviewSummary & {
   /** The rounds before this one, newest first. */
   earlier_rounds: EarlierRound[];
 };
+
+export type ReviewDraft = {
+  instance_id: string;
+  step_id: string;
+  reviewer_id: string;
+  values: Record<string, unknown>;
+  comment: string;
+  edits: Record<string, string>;
+  attempt_epoch: number | null;
+  updated_at: string;
+};
+
+type DraftUpdate = Partial<Pick<ReviewDraft, 'values' | 'comment' | 'edits' | 'attempt_epoch'>>;
 
 export type EditedContent = { text: string } | { base64: string };
 
@@ -250,6 +270,8 @@ export interface ReviewApi {
   getMe(): Promise<Me>;
   listReviews(filters: ReviewFilters): Promise<ReviewList>;
   getReview(instanceId: string, stepId: string): Promise<ReviewPacket | null>;
+  getDraft?(instanceId: string, stepId: string): Promise<ReviewDraft | null>;
+  saveDraft?(instanceId: string, stepId: string, draft: DraftUpdate): Promise<ReviewDraft | null>;
   submitDecision(instanceId: string, stepId: string, request: DecisionRequest): Promise<DecisionResult>;
   listAsks(): Promise<Ask[]>;
   replyToAsk(askId: string, text: string): Promise<ReplyResult>;
@@ -382,11 +404,16 @@ export function createHttpReviewApi(
   const enc = encodeURIComponent;
   // Same-origin with the browser's cookies, whatever the fetcher's default.
   const call = (url: string, init: RequestInit = {}) => fetcher(`${base}${url}`, { ...init, credentials: 'same-origin' });
-  const read = async (url: string, what: string): Promise<unknown> => {
-    const res = await call(url);
+  const read = async (url: string, what: string, init?: RequestInit): Promise<unknown> => {
+    const res = await call(url, init);
     if (res.status === 401) throw new SignedOutError(text(detailOf(await body(res)), 'no identity'));
     if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`);
     return body(res);
+  };
+  const draft = async (instanceId: string, stepId: string, init?: RequestInit) => {
+    const url = `/api/v1/reviews/${enc(instanceId)}/${enc(stepId)}/draft`;
+    const result = await read(url, 'review draft', init) as { draft: ReviewDraft | null };
+    return result.draft;
   };
   const post = async (url: string, payload: unknown) => {
     const res = await call(url, {
@@ -425,6 +452,14 @@ export function createHttpReviewApi(
       if (res.status === 401) throw new SignedOutError(text(detailOf(await body(res)), 'no identity'));
       if (!res.ok) throw new Error(`review: HTTP ${res.status}`);
       return (await body(res)) as ReviewPacket;
+    },
+    getDraft: draft,
+    saveDraft(instanceId, stepId, update) {
+      const body = JSON.stringify(update);
+      return draft(instanceId, stepId, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body,
+        keepalive: new TextEncoder().encode(body).length <= 64 * 1024,
+      });
     },
     async submitDecision(instanceId, stepId, request) {
       try {

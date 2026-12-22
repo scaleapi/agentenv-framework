@@ -385,17 +385,22 @@ class LoadFileArtifactUniverseResult:
 
 
 class Env(ABC):
-    """Base class for all envs."""
+    """Base class for all envs.
+
+    A renderer names a file in the environment's data or a stored HTML or view artifact.
+    """
 
     description: ClassVar[str]
     type: ClassVar[str] = "env"
     toml_refs: ClassVar[tuple[EntityRef, ...]] = ()
     env_provider_types: ClassVar[tuple[str, ...]] = ()
 
-    def __init__(self, id: str, version: Optional[int], metadata: Optional[dict[str, Any]] = None):
+    def __init__(self, id: str, version: Optional[int], metadata: Optional[dict[str, Any]] = None, *,
+                 renderer: Optional[str] = None):
         self.id: str = id
         self.version: Optional[int] = version
         self.metadata: dict[str, Any] = metadata or {}
+        self.renderer = renderer
         self._instance_id: Optional[str] = None
 
     @classmethod
@@ -500,7 +505,10 @@ class Env(ABC):
                 metadata = Env.get(self.stored_id, self.version).metadata
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "type": self.type, "version": self.version, "metadata": self.metadata}
+        data = {"id": self.id, "type": self.type, "version": self.version, "metadata": self.metadata}
+        if self.renderer is not None:
+            data["renderer"] = self.renderer
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Env":
@@ -514,10 +522,13 @@ class Env(ABC):
         return get_env_store().put_document(cls.from_dict({**data, "id": ctx.id, "version": None}))
 
     def provider_toml(self, out: ExportContext, env_provider_type: str) -> dict:
-        """The env.toml keys every env type writes: its provider, unless it's the gateway a toml defaults to."""
+        """The optional renderer and any provider other than the default gateway."""
         if self.metadata:
             out.left_out("metadata", "an env.toml carries no metadata")
-        return {} if env_provider_type == "gateway" else {"env_provider_type": env_provider_type}
+        toml = {} if env_provider_type == "gateway" else {"env_provider_type": env_provider_type}
+        if self.renderer is not None:
+            toml["renderer"] = self.renderer
+        return toml
 
     async def deploy(self, **kwargs) -> DeployedEnv:
         raise NotImplementedError(f"{type(self).__name__} must implement deploy()")

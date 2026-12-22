@@ -225,16 +225,18 @@ def test_an_environment_universe_lists_every_file_of_its_environments_and_its_me
     body = client.get("/api/v1/artifacts/world").json()
 
     assert body["services"] == [
-        {"service_name": "db", "artifact_id": "db", "version": 1, "files": [
-            {"filename": "db.json", "artifact_id": "db-file", "version": 1, "content_type": "application/json",
-             "object_url": "file:///objects/db-file/v1/db.json"},
-        ]},
-        {"service_name": "site", "artifact_id": "site", "version": 1, "files": [
-            {"filename": "index.html", "artifact_id": "site-index", "version": 1, "content_type": "text/html",
-             "object_url": "file:///objects/site-index/v1/index.html"},
-            {"filename": "static/logo.png", "artifact_id": "site-logo", "version": 1, "content_type": "image/png",
-             "object_url": "file:///objects/site-logo/v1/logo.png"},
-        ]},
+        {"service_name": "db", "environment_name": "db", "environment_ref": None, "artifact_id": "db", "version": 1,
+         "files": [
+             {"filename": "db.json", "artifact_id": "db-file", "version": 1, "content_type": "application/json",
+              "object_url": "file:///objects/db-file/v1/db.json"},
+         ], "renderer": None},
+        {"service_name": "site", "environment_name": "site", "environment_ref": None, "artifact_id": "site",
+         "version": 1, "files": [
+             {"filename": "index.html", "artifact_id": "site-index", "version": 1, "content_type": "text/html",
+              "object_url": "file:///objects/site-index/v1/index.html"},
+             {"filename": "static/logo.png", "artifact_id": "site-logo", "version": 1, "content_type": "image/png",
+              "object_url": "file:///objects/site-logo/v1/logo.png"},
+         ], "renderer": None},
     ]
     assert body["metadata_files"] == [
         {"key": "notes", "filename": "README.md", "artifact_id": "readme", "version": 1,
@@ -257,10 +259,13 @@ def test_an_unpinned_environment_universe_lists_its_files_at_their_latest_versio
 
     body = client.get("/api/v1/artifacts/world").json()
 
-    assert body["services"] == [{"service_name": "db", "artifact_id": "db", "version": None, "files": [
-        {"filename": "db.json", "artifact_id": "db-file", "version": None, "content_type": "application/json",
-         "object_url": "s3://bucket/db-file/v2/db.json"},
-    ]}]
+    assert body["services"] == [
+        {"service_name": "db", "environment_name": "db", "environment_ref": None, "artifact_id": "db", "version": None,
+         "files": [
+             {"filename": "db.json", "artifact_id": "db-file", "version": None, "content_type": "application/json",
+              "object_url": "s3://bucket/db-file/v2/db.json"},
+         ], "renderer": None},
+    ]
     assert body["metadata_files"] == [
         {"key": "notes", "filename": "README.md", "artifact_id": "readme", "version": None,
          "content_type": "text/markdown", "object_url": "file:///objects/readme/v1/README.md"},

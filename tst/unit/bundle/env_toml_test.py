@@ -238,7 +238,7 @@ def _website(name, toml=""):
      "to read it from; set it"),
     ({**_mcp("x"), "envs/x/env.toml": '[metadata]\nowner = "me"\n'},
      "envs/x: env.toml: unknown key 'metadata'; a mcp_server env takes image, environment_name, env_provider_type, "
-     "settings, secret_settings, type and id"),
+     "settings, secret_settings, renderer, type and id"),
     ({**_mcp("x"), "envs/x/env.toml": 'environment_name = ""\n'}, "envs/x: env.toml: environment_name can't be empty"),
     ({**_mcp("x"), "envs/x/env.toml": 'environment_name = "slack\\nCOMPOSE_EOF\\ntouch pwned"\n'},
      "envs/x: env.toml: environment name 'slack\\nCOMPOSE_EOF\\ntouch pwned' must start with a letter or digit and "

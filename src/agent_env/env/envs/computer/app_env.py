@@ -45,8 +45,9 @@ class ComputerAppEnv(ComputerEnv):
     def __init__(self, id: str, version: Optional[int], environment_name: str, module: str, files: FileArtifactUniverse,
                  declaration: AppDeclaration, computer: Optional[ComputerArtifact] = None,
                  driver: Optional[ComputerDriverEnv] = None, build_settings: Optional[dict[str, Any]] = None,
-                 settings: Optional[dict[str, Any]] = None, metadata: Optional[dict[str, Any]] = None):
-        super().__init__(id, version, environment_name, computer, driver, metadata=metadata)
+                 settings: Optional[dict[str, Any]] = None, metadata: Optional[dict[str, Any]] = None, *,
+                 renderer: Optional[str] = None):
+        super().__init__(id, version, environment_name, computer, driver, metadata=metadata, renderer=renderer)
         self.module = module
         self.files = files
         self.declaration = declaration
@@ -109,21 +110,21 @@ class ComputerAppEnv(ComputerEnv):
                    module=data["module"], files=Artifact.get(data["files"]["id"], version=data["files"]["version"]),
                    declaration=AppDeclaration.model_validate(data["declaration"]), computer=computer, driver=driver,
                    build_settings=data.get("build_settings"), settings=data.get("settings"),
-                   metadata=data.get("metadata") or {})
+                   metadata=data.get("metadata") or {}, renderer=data.get("renderer"))
 
     @classmethod
     def put(cls, *, id: str, environment_name: str, module: str, files: FileArtifactUniverse,
             declaration: AppDeclaration, computer: Optional[ComputerArtifact] = None,
             driver: Optional[ComputerDriverEnv] = None, build_settings: Optional[dict[str, Any]] = None,
             settings: Optional[dict[str, Any]] = None, compose: bool = True,
-            composing: Composing = Composing()) -> Self:
+            composing: Composing = Composing(), renderer: Optional[str] = None) -> Self:
         """Write the app once what it declares, ``build_settings``, its build settings' values, and ``settings``,
         defaults for some of its settings, check out, and with a computer and a driver, once it fits them (gate 1); then
         compose it with them as ``composing`` says unless ``compose`` is False. Refused, naming every problem, before
         anything is stored."""
         app = cls(id=id, version=None, environment_name=environment_name, module=module, files=files,
                   declaration=declaration, computer=computer, driver=driver, build_settings=build_settings,
-                  settings=settings)
+                  settings=settings, renderer=renderer)
         os_type = platform_of(computer.os) if computer is not None else None
         _, problems = _installs(declaration)
         problems += unsupported(declaration.os, declaration.supports, "install")
@@ -168,7 +169,7 @@ class ComputerAppEnv(ComputerEnv):
             return cls.put(id=ctx.id, environment_name=fields["environment_name"], module=fields["module"],
                            files=universe, declaration=declaration, computer=computer, driver=driver,
                            build_settings=fields.get("build_settings"), settings=fields.get("settings"),
-                           composing=ctx.composing, compose=ctx.compose)
+                           composing=ctx.composing, compose=ctx.compose, renderer=fields.get("renderer"))
         except ValueError as e:
             ctx.refuse([str(e)])
 
@@ -182,6 +183,8 @@ class ComputerAppEnv(ComputerEnv):
             toml["build_settings"] = dict(self.build_settings)
         if self.settings:
             toml["settings"] = dict(self.settings)
+        if self.renderer is not None:
+            toml["renderer"] = self.renderer
         return toml
 
     @classmethod
@@ -191,7 +194,7 @@ class ComputerAppEnv(ComputerEnv):
         alone on; ``build_settings``, the values of its build settings; and ``settings``, defaults for some of its
         settings that a deploy's ``env_params`` override field by field. Raises BundleError listing every problem."""
         fields, refused = ctx.accepted(data, environment_name=str, module=str, computer=object, driver=object,
-                                       build_settings=dict, settings=dict)
+                                       build_settings=dict, settings=dict, renderer=str)
         files, module, problems = ctx.files(), fields.get("module"), []
         if module is None and "module" not in data:
             problems.append('module is required: the app\'s file and class, such as "app.py:MailApp"')

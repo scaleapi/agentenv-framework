@@ -1,7 +1,7 @@
 import { useState, type DragEvent } from 'react';
 import Link from 'next/link';
 import { GripVertical } from 'lucide-react';
-import { Catalog, CopyChip, pill } from './shared';
+import { Catalog, CopyChip, pill, universeThumbnailUrl } from './shared';
 import {
   ALL_UNIVERSE_QUERY_TYPES,
   normalizeUniverseType,
@@ -116,11 +116,13 @@ export function UniverseCard({
   const metadata = record(item.metadata);
   const id = String(item.id);
   const title = displayUniverseName(item);
-  const files = Object.keys(record(item.file_artifact_refs ?? item.file_artifact_ids)).filter(
-    path => !path.startsWith('view/'),
-  );
-  const services = item.service_artifact_refs ?? item.service_artifact_ids;
-  const count = Array.isArray(services) ? services.length : 0;
+  const refs = item.file_artifact_refs ?? item.file_artifact_ids;
+  const files = (refs == null && Array.isArray(item.files)
+    ? item.files.map(f => firstText(record(f).filename))
+    : Object.keys(record(refs))
+  ).filter(path => path && !path.startsWith('view/'));
+  const services = item.service_artifact_refs ?? item.service_artifact_ids ?? item.services;
+  const count = Array.isArray(services) ? services.length : Object.keys(record(services)).length;
   const summary =
     item.type === 'view'
       ? 'View'
@@ -135,9 +137,10 @@ export function UniverseCard({
     record(metadata.lineage).seed_ref,
     record(item.mirror_metadata).repo,
     files[0],
-  );
+  ).split(/[\r\n]/, 1)[0];
+  const thumbnail = universeThumbnailUrl(id, item.version == null ? null : Number(item.version));
   const linkClass =
-    'min-w-0 truncate text-left text-sm font-medium after:absolute after:inset-0 hover:underline';
+    'min-w-0 truncate text-left text-[13px] font-medium after:absolute after:inset-0 hover:underline';
   return (
     <article
       draggable="true"
@@ -145,6 +148,11 @@ export function UniverseCard({
       title="Drag into chat or click Copy ref"
       className={`relative flex min-w-0 cursor-grab flex-col gap-2 rounded-lg border p-4 hover:bg-neutral-50 ${selected ? 'border-neutral-800 bg-neutral-50' : 'border-neutral-200'}`}
     >
+      <div className="aspect-video w-full overflow-hidden rounded-md border border-neutral-200/80 bg-neutral-50">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img key={thumbnail} src={thumbnail} alt="" loading="lazy" draggable={false}
+          className="h-full w-full object-cover object-top" onError={e => { e.currentTarget.hidden = true; }} />
+      </div>
       <div className="flex items-center gap-2">
         <GripVertical size={15} className="relative z-10 -ml-1 shrink-0 text-neutral-400" />
         {selected === undefined ? (
@@ -166,12 +174,10 @@ export function UniverseCard({
             {title}
           </button>
         )}
+        <span className="ml-auto shrink-0 text-xs text-neutral-500">{summary}</span>
         <span className={pill}>v{String(item.version)}</span>
       </div>
-      <div className="truncate text-xs text-neutral-600">
-        {summary}
-        {description && ` · ${description}`}
-      </div>
+      {description && <p className="line-clamp-2 text-xs leading-5 text-neutral-600">{description}</p>}
       <div className="relative mt-auto flex items-center justify-between gap-2">
         <CopyChip id={id} />
         <CopyChip id={id} item={item} />

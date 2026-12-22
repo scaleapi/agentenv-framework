@@ -41,7 +41,7 @@ class EnvironmentUniverseArtifact(Universe, SeedsEnvironments):
 
     # An artifact.toml may name environment artifacts to add to the ones its folder holds (see from_toml). The stored
     # document's own names aren't taken, nor is metadata, which a metadata/<key>/ folder holds.
-    toml_keys: ClassVar[dict[str, type]] = {"environment_artifacts": list}
+    toml_keys: ClassVar[dict[str, type]] = {"environment_artifacts": list, "description": str}
     toml_refs: ClassVar[tuple[EntityRef, ...]] = (
         EntityRef.artifact("environment_artifacts[]", artifact_type="environment"),)
     toml_stored_names: ClassVar[dict[str, str]] = {
@@ -126,6 +126,7 @@ class EnvironmentUniverseArtifact(Universe, SeedsEnvironments):
         *,
         environment_artifacts: list[EnvironmentArtifact],
         metadata: Optional[dict[str, FileArtifact]] = None,
+        description: Optional[str] = None,
     ) -> EnvironmentUniverseArtifact:
         from agent_env.artifact.store import get_artifact_store
 
@@ -133,6 +134,7 @@ class EnvironmentUniverseArtifact(Universe, SeedsEnvironments):
             raise ValueError("environment_artifacts must be non-empty")
         instance = cls(
             id=id,
+            description=description,
             environment_artifact_refs=[ea.as_ref() for ea in environment_artifacts],
             metadata_refs=(
                 {k: fa.as_ref() for k, fa in metadata.items()} if metadata else None
@@ -176,11 +178,19 @@ class EnvironmentUniverseArtifact(Universe, SeedsEnvironments):
         metadata = {laid.name: FileArtifact.put_attempt(laid.file_id, description=laid.filename,
                                                         file_path=str(laid.path), filename=laid.filename)
                     for laid in layout.metadata}
-        return cls.put(ctx.id, environment_artifacts=environments + named, metadata=metadata or None)
+        return cls.put(ctx.id, environment_artifacts=environments + named, metadata=metadata or None,
+                       description=fields.get("description"))
 
     def to_toml(self, out: ExportContext) -> dict:
-        """The artifact.toml of a folder laid out as ``environment-universe get --output-dir`` writes one."""
-        for environment in self.get_environment_artifacts():
+        """A folder's inline files carry no environment pins. Name the children in order if any need a pin."""
+        toml: dict[str, Any] = {"type": self.type}
+        if self.description is not None:
+            toml["description"] = self.description
+        environments = self.get_environment_artifacts()
+        if any(env.environment_ref is not None for env in environments):
+            toml["environment_artifacts"] = [out.ref(env) for env in environments]
+            environments = []
+        for environment in environments:
             name = environment.environment_name
             if name.split("/", 1)[0] == METADATA:
                 raise Unwritable(f"its environment {name!r} would read back as metadata, from its {METADATA}/ folder")
@@ -191,7 +201,7 @@ class EnvironmentUniverseArtifact(Universe, SeedsEnvironments):
             out.file(environment_path(Path(), name, file.filename).as_posix(), file.object_url)
         for key, file in (self.get_metadata() or {}).items():
             out.file(metadata_path(Path(), key, file.filename).as_posix(), file.object_url)
-        return {"type": self.type}
+        return toml
 
     @classmethod
     def written_besides(cls, ctx: AuthoringContext) -> tuple[FolderChild, ...]:

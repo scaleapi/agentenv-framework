@@ -45,8 +45,10 @@ class ServiceDBEnv(Env):
         db_mcp_docker_image_artifact: DockerImageArtifact,
         version: Optional[int] = None,
         metadata: Optional[dict[str, str]] = None,
+        *,
+        renderer: Optional[str] = None,
     ):
-        super().__init__(id, version, metadata=metadata)
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         self.db_docker_image_artifact = db_docker_image_artifact
         self.db_web_docker_image_artifact = db_web_docker_image_artifact
         self.db_mcp_docker_image_artifact = db_mcp_docker_image_artifact
@@ -97,4 +99,5 @@ class ServiceDBEnv(Env):
             db_mcp_docker_image_artifact=db_mcp_docker_image_artifact,
             version=data.get("version"),
             metadata=data.get("metadata", {}),
+            renderer=data.get("renderer"),
         )

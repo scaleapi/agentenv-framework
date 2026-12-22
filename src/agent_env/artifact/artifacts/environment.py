@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional
 
-from pydantic import ConfigDict, Field, model_serializer
+from pydantic import ConfigDict, Field, ValidationError, model_serializer
 
 from agent_env.artifact.artifact import Artifact
 from agent_env.artifact.artifacts.file import FileArtifact
@@ -44,13 +44,17 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
     # An artifact.toml names the environment and either the artifact to wrap (file) or nothing, to wrap the folder's
     # one file, whose description it may set, or keep its several. The stored document's own names for these aren't
     # taken.
-    toml_keys: ClassVar[dict[str, type]] = {"environment_name": str, "file": object, "description": str}
+    toml_keys: ClassVar[dict[str, type]] = {"environment_name": str, "file": object, "description": str,
+                                            "environment_ref": dict}
     toml_refs: ClassVar[tuple[EntityRef, ...]] = (EntityRef.artifact("file", artifact_type="file"),)
     toml_stored_names: ClassVar[dict[str, str]] = {"service_name": "environment_name", "file_artifact_id": "file",
                                                    "file_artifact_ref": "file"}
 
     type: Literal["environment"] = "environment"
     environment_name: str = Field(alias="service_name", description="Name of the environment this artifact belongs to")
+    environment_ref: Optional[ArtifactRef] = Field(
+        default=None, description="The environment and version that render these files",
+    )
     file_artifact_ref: Optional[ArtifactRef] = Field(
         default=None,
         description="Pinned (id, version) ref to the wrapped FileArtifact",
@@ -73,6 +77,8 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
         # `@model_serializer(mode="wrap")` is the only hook invoked by both
         # `model_dump` and the Rust-implemented `model_dump_json`.
         data = handler(self)
+        if self.environment_ref is None:
+            data.pop("environment_ref", None)
         if "legacy_file_artifact_id" in data:
             data["file_artifact_id"] = data.pop("legacy_file_artifact_id")
         if self.file_artifact_ref is not None or self.file_artifact_refs is not None:  # new doc
@@ -95,6 +101,7 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
         id: str,
         *,
         environment_name: Optional[str] = None,
+        environment_ref: Optional[ArtifactRef | dict[str, Any] | Any] = None,
         file_artifact: Optional[FileArtifact] = None,
         file_artifacts: Optional[dict[str, FileArtifact]] = None,
     ) -> EnvironmentArtifact:
@@ -113,8 +120,11 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
                 validate_file_path(path)
             if len(file_artifacts) == 1 and (path := next(iter(file_artifacts))) == file_artifacts[path].filename:
                 file_artifact, file_artifacts = file_artifacts[path], None
+        if environment_ref is not None:
+            environment_ref = ArtifactRef.model_validate(environment_ref, from_attributes=True)
         instance = cls(
             id=id,
+            environment_ref=environment_ref,
             environment_name=environment_name,
             file_artifact_ref=file_artifact.as_ref() if file_artifact is not None else None,
             file_artifact_refs=({path: file.as_ref() for path, file in file_artifacts.items()}
@@ -134,6 +144,7 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
         ``<id>__file`` with ``description`` defaulting to its name; or over its several files by path, each written
         under the id a file universe's is (``derive_path_id``)."""
         fields = cls.accept_toml(data, ctx)
+        environment_ref = fields.get("environment_ref")
         if "file" in fields:
             file = ctx.artifact(fields["file"], FileArtifact)
         elif len(files := ctx.files()) == 1:
@@ -141,27 +152,33 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
             file = FileArtifact.put_attempt(cls.derived_file_id(ctx.id), file_path=str(path), filename=filename,
                                             description=fields.get("description", filename))
         else:
-            return cls.put(ctx.id, environment_name=fields["environment_name"], file_artifacts={
-                path: FileArtifact.put_attempt(derive_path_id(ctx.id, path), file_path=str(local),
-                                               filename=PurePosixPath(path).name, description=path)
-                for path, local in files.items()})
-        return cls.put(ctx.id, environment_name=fields["environment_name"], file_artifact=file)
+            return cls.put(ctx.id, environment_name=fields["environment_name"], environment_ref=environment_ref,
+                           file_artifacts={
+                               path: FileArtifact.put_attempt(derive_path_id(ctx.id, path), file_path=str(local),
+                                                              filename=PurePosixPath(path).name, description=path)
+                               for path, local in files.items()})
+        return cls.put(ctx.id, environment_name=fields["environment_name"], environment_ref=environment_ref,
+                       file_artifact=file)
 
     def to_toml(self, out: ExportContext) -> dict:
         """The artifact.toml of a folder holding the environment's files at their paths, which ``from_toml`` reads back
         as this. One file kept at a path other than its filename is refused: a folder's one file reads back at its
         filename."""
+        toml = {"type": self.type, "environment_name": self.environment_name}
+        if self.environment_ref is not None:
+            toml["environment_ref"] = self.environment_ref.model_dump()
         if self.file_artifact_refs is not None:
             if len(self.file_artifact_refs) == 1:
                 raise Unwritable(f"its one file is kept at {next(iter(self.file_artifact_refs))!r}, not at its filename, "
                                  "and a folder's one file reads back kept at its filename")
             for path, file in self.get_file_artifacts().items():
                 out.file(path, file.object_url)
-            return {"type": self.type, "environment_name": self.environment_name}
+            return toml
         file = self.get_file_artifact()
         out.file(file.filename, file.object_url)
-        described = {} if file.description == file.filename else {"description": file.description}
-        return {"type": self.type, "environment_name": self.environment_name, **described}
+        if file.description != file.filename:
+            toml["description"] = file.description
+        return toml
 
     @classmethod
     def accept_toml(cls, data: dict, ctx: AuthoringContext) -> dict:
@@ -184,6 +201,11 @@ class EnvironmentArtifact(Artifact, SeedsEnvironments):
         problems += renamed
         fields, more = ctx.accepted(data, **cls.toml_keys)
         problems += more
+        if "environment_ref" in fields:
+            try:
+                ArtifactRef.model_validate(fields["environment_ref"])
+            except ValidationError:
+                problems.append(ctx.config_problem("environment_ref needs an id and a positive version"))
         if "environment_name" not in data:
             problems.append(ctx.config_problem("environment_name is required: the environment the file seeds"))
         elif fields.get("environment_name") == "":

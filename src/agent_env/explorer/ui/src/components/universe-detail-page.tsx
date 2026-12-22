@@ -11,11 +11,16 @@ import {
   formatCellValue,
 } from './shared';
 import { UniverseFilesView } from './universe-files-view';
+import { FilePreviewPane } from './file-preview-pane';
 import { ViewHost } from './view-host/view-host';
 import { useStoredView } from './view-host/stored-view';
-import { universeFiles } from '../lib/universe-files';
+import { universeFiles, universeServices, type UniverseFile } from '../lib/universe-files';
+import { isEnvironmentUniverseType } from '../lib/universe-types';
+import { preferredFile } from '../lib/file-kinds';
 import { safeHref } from '../lib/safe-url';
 import { displayUniverseName, firstText, record } from '../lib/display-name';
+
+type Tab = 'view' | 'files' | number;
 
 type Props = {
   universeId: string;
@@ -28,7 +33,7 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
   const [artifact, setArtifact] = useState<Record<string, unknown> | null>(null);
   const [versions, setVersions] = useState<number[]>([]);
   const [error, setError] = useState('');
-  const [filesTab, setFilesTab] = useState(false);
+  const [selection, setSelection] = useState<Tab | null>(null);
   const base = `${BACKEND_URL}/api/v1/artifacts/${encodeURIComponent(universeId)}`;
   useEffect(() => {
     const controller = new AbortController();
@@ -44,7 +49,7 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
     const controller = new AbortController();
     setArtifact(null);
     setError('');
-    setFilesTab(false);
+    setSelection(null);
     apiFetch(base + (initialVersion != null ? `?version=${initialVersion}` : ''), {
       signal: controller.signal,
     })
@@ -53,12 +58,7 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
         return res.json();
       })
       .then(data => {
-        if (!controller.signal.aborted) {
-          setArtifact(data);
-          const loadedFiles = universeFiles(data);
-          const hasHtml = loadedFiles.some(f => /\.html?$/i.test(f.path));
-          setFilesTab(hasHtml);
-        }
+        if (!controller.signal.aborted) setArtifact(data);
       })
       .catch(e => {
         if (!controller.signal.aborted) setError(e.message);
@@ -67,12 +67,22 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
   }, [base, initialVersion]);
 
   const files = useMemo(() => (artifact ? universeFiles(artifact) : []), [artifact]);
-  const scope = useMemo(() => ({ files }), [files]);
+  const services = useMemo(() => artifact ? universeServices(artifact) : [], [artifact]);
   const version = Number(artifact?.version);
   const viewRef = firstText(artifact?.view);
-  const view = useStoredView(viewRef || null);
   const metadata = record(artifact?.metadata);
-  const services = Array.isArray(artifact?.services) ? artifact.services.map(record) : [];
+  const firstRenderer = services.findIndex(service => service.renderer);
+  const compose = isEnvironmentUniverseType(artifact?.type) && firstRenderer >= 0;
+  const tabs: { key: Tab; label: string }[] = [];
+  if (viewRef) tabs.push({ key: 'view', label: 'View' });
+  if (compose) services.forEach((service, key) => tabs.push({ key, label: service.displayName }));
+  tabs.push({ key: 'files', label: 'Files' });
+  const hasHtml = files.some(f => /\.html?$/i.test(f.path));
+  const tab = selection ?? (viewRef && !hasHtml ? 'view' : compose ? firstRenderer : 'files');
+  const child = typeof tab === 'number' ? services[tab] : undefined;
+  const renderer = child?.renderer;
+  const activeView = tab === 'view' ? viewRef : renderer?.kind === 'view' ? renderer.ref : null;
+  const preview = preferredFile(files.filter(f => f.objectUrl).map(f => f.path));
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className={breadcrumb}>
@@ -87,7 +97,7 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
         {artifact && (
           <>
             <h1
-              className="min-w-0 truncate text-sm font-medium text-neutral-900"
+              className="min-w-0 truncate text-[13px] font-medium text-neutral-900"
               title={displayUniverseName(artifact)}
             >
               {displayUniverseName(artifact)}
@@ -109,17 +119,18 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
             <div className="hidden min-w-0 md:flex">
               <CopyChip id={universeId} />
             </div>
-            <div className="ml-auto flex shrink-0 items-center gap-2">
-              {viewRef && (
-                <div className="flex rounded-md bg-neutral-100 p-0.5 text-xs">
-                  {['View', 'Files'].map(tab => (
+            <div className="ml-auto flex min-w-0 items-center gap-2">
+              {tabs.length > 1 && (
+                <div role="group" aria-label="Universe views" className="flex overflow-x-auto rounded-md bg-neutral-100 p-0.5 text-[13px]">
+                  {tabs.map(({ key, label }) => (
                     <button
-                      key={tab}
-                      aria-pressed={filesTab === (tab === 'Files')}
-                      onClick={() => setFilesTab(tab === 'Files')}
-                      className="rounded px-2 py-1 aria-pressed:bg-white aria-pressed:text-neutral-900 aria-pressed:shadow-sm"
+                      key={key}
+                      type="button"
+                      aria-pressed={tab === key}
+                      onClick={() => setSelection(key)}
+                      className="shrink-0 rounded px-2 py-1 hover:text-neutral-900 aria-pressed:bg-white aria-pressed:text-neutral-900 aria-pressed:shadow-sm"
                     >
-                      {tab}
+                      {label}
                     </button>
                   ))}
                 </div>
@@ -140,8 +151,8 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
                     <section className="mb-4 text-sm">
                       <h2 className="font-medium">Services</h2>
                       {services.map(s => (
-                        <div key={String(s.artifact_id)}>
-                          {firstText(s.service_name, s.artifact_id)} · {String(s.artifact_id)}{' '}
+                        <div key={s.serviceName}>
+                          {s.serviceName} · {s.artifactId}{' '}
                           {s.version != null && `v${s.version}`}
                         </div>
                       ))}
@@ -157,34 +168,40 @@ export function UniverseDetailPage({ universeId, initialVersion, onVersionChange
       {!artifact ? (
         <p className="p-4 text-sm">{error || 'Loading…'}</p>
       ) : (
-        <div key={version} className="flex min-h-0 flex-1 flex-col overflow-auto">
-          {viewRef && !filesTab ? (
-            !view || view.state === 'loading' ? (
-              <p className="p-4 text-sm">Loading view…</p>
-            ) : view.state === 'error' ? (
-              <p role="alert" className="p-4 text-sm">
-                {view.error}. Open Files to browse this Universe.
-              </p>
-            ) : (
-              <ViewHost
-                document={view.document}
-                identity={view.identity}
-                mode="object"
-                scope={scope}
-                context={{ kind: 'universe', id: universeId, version }}
-              />
-            )
+        <div key={`${universeId}:${version}:${tab}`} className="flex min-h-0 flex-1 flex-col overflow-auto">
+          {activeView ? (
+            <UniverseView viewRef={activeView} files={child?.files ?? files}
+              id={child?.artifactId ?? universeId} version={child ? child.version : version} />
+          ) : child && renderer?.kind === 'html' ? (
+            <FilePreviewPane files={child.files}
+              file={{ path: renderer.filename?.split('/').pop() || 'index.html', objectUrl: renderer.objectUrl, contentType: 'text/html' }} />
           ) : artifact.type === 'coding_task_harbor' ? (
             <div className="p-5">
               <CodingTaskHarborDetails artifact={artifact} />
             </div>
           ) : (
-            <UniverseFilesView files={files} />
+            <UniverseFilesView files={child?.files ?? files}
+              initialTreeOpen={artifact.type !== 'file_artifact_universe' || !/^index\.html$/i.test(preview ?? '')} />
           )}
         </div>
       )}
     </div>
   );
+}
+
+function UniverseView({ viewRef, files, id, version }: {
+  viewRef: string;
+  files: UniverseFile[];
+  id: string;
+  version: number | null;
+}) {
+  const view = useStoredView(viewRef);
+  const scope = useMemo(() => ({ files }), [files]);
+  if (!view || view.state === 'loading') return <p className="p-4 text-sm">Loading view…</p>;
+  if (view.state === 'error')
+    return <p role="alert" className="p-4 text-sm">{view.error}. Open Files to browse this Universe.</p>;
+  return <ViewHost document={view.document} identity={view.identity} mode="object"
+    scope={scope} context={{ kind: 'universe', id, version }} />;
 }
 
 function CodingTaskHarborDetails({ artifact }: { artifact: Record<string, unknown> }) {

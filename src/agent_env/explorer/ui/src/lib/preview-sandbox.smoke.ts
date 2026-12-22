@@ -7,8 +7,7 @@
  * container and does not fire inside the sandboxed frame. The `<img>` is still created
  * either way — what the sandbox removes is execution, not the markup.
  *
- * This file guards ONE failure mode: someone adding `allow-scripts`, which together
- * with `allow-same-origin` lets framed content remove its own sandbox.
+ * Only the HTML preview can run scripts. Its opaque origin keeps it separate from the host.
  *
  * It does NOT guard the containment as a whole, and should not be read as doing so.
  * docx-preview and pptx-preview both parse attacker-controlled markup in the host
@@ -74,19 +73,23 @@ assert(
 );
 
 assert(frames.length >= 4, `found ${frames.length} preview frames (>= 4)`);
+const pane = path.join('components', 'file-preview-pane.tsx');
+assert(frames.filter(frame => frame.file === pane).length === 1, 'the file pane has one HTML preview iframe');
 
 for (const { file, tag } of frames) {
   const value = sandboxOf(tag);
   const label = `${file} ${(tag.match(/title="([^"]*)"/)?.[1] ?? 'untitled').trim()}`;
-  assert(value !== null, `<iframe "${label}"> carries a sandbox attribute`);
-  assert(
-    value === null || !value.includes('allow-scripts'),
-    `<iframe "${label}"> sandbox="${value}" does not grant allow-scripts`,
-  );
-  assert(
-    value === null || ['', 'allow-same-origin', 'allow-popups'].includes(value),
-    `<iframe "${label}"> sandbox="${value}" is an expected value`,
-  );
+  assert(value !== null && !/\{\s*\.\.\./.test(tag), `${label} has a literal sandbox without overrides`);
+  assert(!(value?.includes('allow-scripts') && value.includes('allow-same-origin')),
+    `${label} never grants scripts and same origin together`);
+  if (file === pane) {
+    assert(value === 'allow-scripts', 'the HTML preview grants only scripts');
+    assert(/\sreferrerPolicy="no-referrer"/.test(tag), 'the HTML preview omits the referrer');
+    assert(/\ssrc=\{objectPreviewUrl\(objectUrl\)\}/.test(tag), 'the HTML preview loads the preview endpoint');
+  } else {
+    assert(value !== null && ['', 'allow-same-origin', 'allow-popups'].includes(value),
+      `${label} has an expected scriptless sandbox`);
+  }
 }
 
 // Only the view host starts a Worker, and only the view runtime, which the explorer serves under a policy of its own

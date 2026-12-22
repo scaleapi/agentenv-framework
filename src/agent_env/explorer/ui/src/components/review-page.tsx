@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Popover } from '@radix-ui/themes';
-import { ChevronDown, PanelRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, PanelRight } from 'lucide-react';
 import {
   createHttpReviewApi,
   isSignedOut,
@@ -44,7 +44,9 @@ import { IdentityBadge, SignedOut } from './review-identity';
 import { UniverseFilesView } from './universe-files-view';
 import { fetchFileView } from './view-host/file-view';
 import { fetchStoredView, useStoredView, type StoredView } from './view-host/stored-view';
-import { DecisionSummary, ViewHost } from './view-host/view-host';
+import { coerceValues, useReviewDraft } from '../hooks/useReviewDraft';
+import { validateFormValues } from '../lib/review-schema-validate';
+import { ViewHost } from './view-host/view-host';
 
 const POLL_MS = 5000;
 const defaultApi = createHttpReviewApi();
@@ -66,20 +68,21 @@ export function ReviewPage({
   const [me, setMe] = useState<Me | null>(null);
   const [signedOut, setSignedOut] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [decisionId] = useState(newDecisionId);
-  const [status, setStatus] = useState<FormStatus>({ kind: 'open' });
-  const [sent, setSent] = useState<DecisionRequest | null>(null);
-  const [view, setView] = useState<StoredView | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [seenAtOpen, setSeenAtOpen] = useState<string | null | undefined>(undefined);
-  const [railOpen, setRailOpen] = useState(true);
-  const [plugin, setPlugin] = useState(false);
-
   const refresh = useCallback(async () => {
     try {
       const fresh = await api.getReview(instanceId, stepId);
       setSeenAtOpen(prev => (prev === undefined ? decisionKey(fresh?.decision) : prev));
-      setPacket(fresh);
+      setPacket(previous => {
+        if (!fresh || !previous) return fresh;
+        // A poll with the same files must preserve the current document's read budget.
+        return {
+          ...fresh,
+          files: JSON.stringify(previous.files) === JSON.stringify(fresh.files) ? previous.files : fresh.files,
+          form_schema: JSON.stringify(previous.form_schema) === JSON.stringify(fresh.form_schema) ? previous.form_schema : fresh.form_schema,
+        };
+      });
       setLoadError(null);
       setSignedOut(false);
     } catch (e) {
@@ -106,32 +109,6 @@ export function ReviewPage({
     return () => clearInterval(timer);
   }, [refresh]);
 
-  const scope = useMemo(() => {
-    const files: UniverseFile[] = (packet?.files ?? []).map(f => ({ path: f.path, objectUrl: f.object_url, contentType: f.content_type }));
-    return { files, ...earlierVersions(packet?.files ?? []) };
-  }, [packet?.files]);
-
-  const universes = useMemo(() => collectedUniverses(packet?.files ?? []), [packet?.files]);
-  const hasHtml = useMemo(() => staticHtml(packet?.files ?? []).some(f => !f.path.startsWith('view/')), [packet?.files]);
-  const form = useMemo(() => reviewFields(packet?.form_schema ?? null), [packet?.form_schema]);
-  const hasSchema = form.fields.length + form.skipped.length > 0;
-  const useCustom = packet?.view && packet.view !== REVIEW_DEFAULT_VIEW && (!hasHtml || !hasSchema || form.skipped.length > 0);
-  const viewRef = useCustom ? packet.view : null;
-  const filesKey = JSON.stringify(scope.files.map(f => [f.path, f.objectUrl]));
-  useEffect(() => {
-    if (packet === undefined || packet === null || !viewRef) return;
-    let cancelled = false;
-    setView({ state: 'loading' });
-    const path = viewPath(packet);
-    (path ? fetchFileView(path, scope.files) : fetchStoredView(viewRef))
-      .then(v => !cancelled && setView(v))
-      .catch(e => !cancelled && setView({ state: 'error', error: e instanceof Error ? e.message : String(e) }));
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [packet === undefined || packet === null, viewRef, filesKey]);
-
   if (signedOut)
     return (
       <div className="p-4 flex flex-col gap-4" data-page="review">
@@ -151,6 +128,56 @@ export function ReviewPage({
       </div>
     );
 
+  return (
+    <ReviewAttempt key={JSON.stringify([instanceId, stepId, packet.attempt_epoch])} packet={packet} api={api} me={me} now={now}
+      seenAtOpen={seenAtOpen ?? null} onBack={onBack} refresh={refresh} onSignedOut={() => setSignedOut(true)} />
+  );
+}
+
+function ReviewAttempt({ packet, api, me, now, seenAtOpen, onBack, refresh, onSignedOut }: {
+  packet: ReviewPacket;
+  api: ReviewApi;
+  me: Me | null;
+  now: number;
+  seenAtOpen: string | null;
+  onBack: () => void;
+  refresh: () => Promise<void>;
+  onSignedOut: () => void;
+}) {
+  const { instance_id: instanceId, step_id: stepId } = packet;
+  const [decisionId] = useState(newDecisionId);
+  const [status, setStatus] = useState<FormStatus>({ kind: 'open' });
+  const [sent, setSent] = useState<DecisionRequest | null>(null);
+  const [view, setView] = useState<StoredView | null>(null);
+  const [railOpen, setRailOpen] = useState(true);
+  const [plugin, setPlugin] = useState(false);
+
+  const scope = useMemo(() => {
+    const files: UniverseFile[] = (packet.files ?? []).map(f => ({ path: f.path, objectUrl: f.object_url, contentType: f.content_type }));
+    return { files, ...earlierVersions(packet.files ?? []) };
+  }, [packet.files]);
+
+  const universes = useMemo(() => collectedUniverses(packet.files ?? []), [packet.files]);
+  const hasHtml = useMemo(() => staticHtml(packet.files ?? []).some(f => !f.path.startsWith('view/')), [packet.files]);
+  const form = useMemo(() => reviewFields(packet.form_schema ?? null), [packet.form_schema]);
+  const hasSchema = form.fields.length + form.skipped.length > 0;
+  const useCustom = packet.view && packet.view !== REVIEW_DEFAULT_VIEW && (!hasHtml || !hasSchema || form.skipped.length > 0);
+  const viewRef = useCustom ? packet.view : null;
+  const filesKey = JSON.stringify(scope.files.map(f => [f.path, f.objectUrl]));
+  useEffect(() => {
+    if (!viewRef) return;
+    let cancelled = false;
+    setView({ state: 'loading' });
+    const path = viewPath(packet);
+    (path ? fetchFileView(path, scope.files) : fetchStoredView(viewRef))
+      .then(v => !cancelled && setView(v))
+      .catch(e => !cancelled && setView({ state: 'error', error: e instanceof Error ? e.message : String(e) }));
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewRef, filesKey]);
+
   const recorded = status.kind === 'recorded' ? status.decision : packet.decision?.decision_id === decisionId ? packet.decision : null;
   const heldByChange = recorded ? null : heldByPacket(packet, decisionId, seenAtOpen ?? null, me);
   const theirs = !recorded && packet.decision && packet.decision.decision_id !== decisionId ? packet.decision : null;
@@ -164,30 +191,35 @@ export function ReviewPage({
           ? 'Recording…'
           : null;
 
-  const schema = packet.form_schema?.properties ?? {};
+  const editor = useReviewDraft(api, packet, form.initialValues, packet.state === 'awaiting' && !submitHeld);
 
   const send = async (request: DecisionRequest) => {
     setStatus({ kind: 'submitting' });
     setSent(request);
+    await editor.flush();
     const result = await api.submitDecision(instanceId, stepId, request);
     const next = statusAfter(result, me);
-    if (next.kind === 'signed_out') setSignedOut(true);
+    if (next.kind === 'signed_out') onSignedOut();
     setStatus(next);
     void refresh();
   };
 
-  const submit = (draft: DecisionDraft, decisionView: DecisionView) => {
+  const requestFor = (draft: DecisionDraft, decisionView: DecisionView): DecisionRequest => ({
+    decision_id: decisionId,
+    verdict: draft.verdict,
+    comment: draft.comment,
+    values: coerceValues(packet.form_schema, draft.values),
+    edits: Object.fromEntries(Object.entries(draft.edits).map(([path, text]) => [path, { text }])),
+    via: 'page',
+    attempt_epoch: packet.attempt_epoch,
+    decision_view: decisionView,
+  });
+
+  const submit = (request: DecisionRequest) => {
     if (submitHeld) return;
-    void send({
-      decision_id: decisionId,
-      verdict: draft.verdict,
-      comment: draft.comment,
-      values: Object.fromEntries(Object.entries(draft.values).map(([k, v]) => [k, coerceValue(schema[k], v)])),
-      edits: Object.fromEntries(Object.entries(draft.edits).map(([path, text]) => [path, { text }])),
-      via: 'page',
-      attempt_epoch: packet.attempt_epoch,
-      decision_view: decisionView,
-    });
+    const problems = validateFormValues(packet.form_schema, request.values);
+    if (problems.length) return setStatus({ kind: 'invalid', problems });
+    void send(request);
   };
 
   const round = roundOf(packet);
@@ -235,10 +267,10 @@ export function ReviewPage({
     return (
       <div className="flex flex-col h-full min-h-0" data-page="review">
         <header className="h-11 min-h-[44px] shrink-0 border-b border-[var(--border-subtle)] px-4 flex items-center justify-between gap-3" data-review-header="">
-          <div className="flex items-center min-w-0 gap-2 text-sm">
+          <div className="flex items-center min-w-0 gap-2 text-[13px]">
             <BackLink onBack={onBack} />
             <span className="text-[var(--muted-foreground)]">/</span>
-            <h1 className="text-sm font-medium truncate">{packet.label ?? packet.step_id}</h1>
+            <h1 className="font-medium truncate">{packet.label ?? packet.step_id}</h1>
             <span className={badge} data-round={round}>Round {round}</span>
             {packet.state === 'awaiting' && !packet.sandboxes?.length && (
               <span className={badge} data-run-state="">Paused · 0 sandboxes</span>
@@ -263,7 +295,8 @@ export function ReviewPage({
                 <div className="flex-1 overflow-auto">{custom}</div>
               ) : scope.files.length ? (
                 <UniverseFilesView files={scope.files} previous={scope.previous.length || round > 1 ? scope.previous : undefined}
-                  edited={scope.edited} initialTreeOpen={!hasHtml} />
+                  edited={scope.edited} initialTreeOpen={!hasHtml}
+                  reviewDraft={ready && !summary && hasHtml && !showPlugin ? editor.preview : undefined} />
               ) : (
                 <pre className="overflow-auto p-4 whitespace-pre-wrap text-sm">
                   {packet.upstream?.response != null ? String(packet.upstream.response)
@@ -279,13 +312,14 @@ export function ReviewPage({
           </div>
           <aside aria-label="Review Decision" className={`w-[356px] max-w-full shrink-0 border-l border-[var(--border-subtle)] bg-[var(--background)] flex-col min-h-0 ${railOpen ? 'flex' : 'hidden'}`}>
             <div className="px-4 py-3 border-b border-[var(--border-subtle)] shrink-0">
-              <h2 className="text-sm font-semibold">Review Decision</h2>
+              <h2 className="text-[13px] font-semibold">Review Decision</h2>
               {packet.instructions && <p className="mt-1 text-xs leading-5 whitespace-pre-wrap max-h-[18vh] overflow-y-auto text-[var(--muted-foreground)]" data-instructions="">{packet.instructions}</p>}
             </div>
-            <ReviewRail key={packet.attempt_epoch} packet={packet} files={scope.files} form={form}
+            <ReviewRail packet={packet} files={scope.files} form={form} editor={editor} interactive={hasHtml}
               held={submitHeld} status={status.kind} notices={notices} summary={summary} ready={ready}
               custom={customRail || (!ready && hasHtml) ? custom : null}
-              submit={draft => submit(draft, { ref: REVIEW_DEFAULT_VIEW, id: REVIEW_DEFAULT_VIEW, source: 'built-in' })} />
+              requestFor={draft => requestFor(draft, { ref: REVIEW_DEFAULT_VIEW, id: REVIEW_DEFAULT_VIEW, source: 'built-in' })}
+              submit={submit} />
           </aside>
         </div>
       </div>
@@ -303,7 +337,7 @@ export function ReviewPage({
     <ViewHost compact key={`${view.identity.ref}@${view.identity.version ?? ''}:${packet.attempt_epoch}`}
       document={view.document} identity={view.identity} mode="review" scope={scope} verdicts={packet.verdicts}
       context={{ kind: 'review', instance_id: packet.instance_id, step_id: packet.step_id, label: packet.label, round }}
-      submitHeld={submitHeld} onSubmit={draft => submit(draft, view.identity)} renderReview={workspace} />
+      submitHeld={submitHeld} onSubmit={draft => submit(requestFor(draft, view.identity))} renderReview={workspace} />
   );
 }
 
@@ -385,7 +419,17 @@ function ObjectViewPanel({ universe }: { universe: CollectedUniverse }) {
 
 const inputStyle = 'w-full px-2.5 py-2 rounded-md border border-[var(--border)] bg-[var(--background)] text-xs leading-5 focus:outline-none focus:ring-1 focus:ring-[var(--foreground)]';
 
-function ReviewRail({ packet, files, form, held, status, notices, summary, ready, custom, submit }: {
+function summarizeValues(values: Record<string, unknown>, keys = Object.keys(values)) {
+  return keys.map(key => {
+    const value = values[key];
+    if (Array.isArray(value)) return `${value.length} ${key}`;
+    if (value && typeof value === 'object') return `${Object.keys(value).length} ${key}`;
+    if (value === undefined) return `0 ${key}`;
+    return `${key}=${String(value).slice(0, 40)}`;
+  }).join(' · ');
+}
+
+function ReviewRail({ packet, files, form, held, status, notices, summary, ready, custom, editor, interactive, requestFor, submit }: {
   packet: ReviewPacket;
   files: UniverseFile[];
   form: ReturnType<typeof reviewFields>;
@@ -395,50 +439,63 @@ function ReviewRail({ packet, files, form, held, status, notices, summary, ready
   summary: ReactNode;
   ready: boolean;
   custom: ReactNode;
-  submit: (draft: DecisionDraft) => void;
+  interactive: boolean;
+  editor: ReturnType<typeof useReviewDraft>;
+  requestFor: (draft: DecisionDraft) => DecisionRequest;
+  submit: (request: DecisionRequest) => void;
 }) {
-  const [values, setValues] = useState(form.initialValues);
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const [comment, setComment] = useState('');
+  const { draft, update } = editor;
+  const { values, edits, comment } = draft;
+  const [expanded, setExpanded] = useState(false);
   const body = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (status === 'recorded' || status === 'invalid' || status === 'failed' || (held && status !== 'submitting'))
       body.current?.scrollTo(0, 0);
   }, [held, status]);
   const builtIn = ready && !summary;
-  const draft = { values, comment, edits };
+  const errors = useMemo(() => validateFormValues(packet.form_schema, values), [packet.form_schema, values]);
+  const disabled = held ?? (editor.loading ? 'Loading draft…' : errors[0]);
+  const requests = builtIn ? packet.verdicts.map(verdict => requestFor({ ...draft, verdict })) : [];
+  const recording = [
+    summarizeValues(values),
+    comment && 'comment',
+    Object.keys(edits).length > 0 && `${Object.keys(edits).length} edited`,
+  ].filter(Boolean).join(' · ') || 'Verdict only';
   return (
     <>
       <div ref={body} className="flex-1 min-h-0 overflow-y-auto px-4 py-3 flex flex-col gap-4">
         {notices}
         {custom}
         {builtIn && (
-          <fieldset disabled={!!held} className="flex flex-col gap-4 min-w-0" data-view-host="" data-view-state="drawn">
+          <fieldset disabled={!!held || editor.loading} className="flex flex-col gap-4 min-w-0" data-view-host="" data-view-state="drawn">
             <span className="sr-only" data-view-identity="">{REVIEW_DEFAULT_VIEW}</span>
-            {form.skipped.length > 0 && (
-              <p className="text-xs text-amber-700">Unsupported fields: {form.skipped.join(', ')}</p>
-            )}
+            {form.skipped.length > 0 && (interactive ? (
+              <div className="text-xs leading-5 text-neutral-500">
+                <p>Managed by interactive view</p>
+                <p className="break-words text-neutral-700">{summarizeValues(values, form.skipped)}</p>
+              </div>
+            ) : <p className="text-xs text-amber-700">Unsupported fields: {form.skipped.join(', ')}</p>)}
             {form.fields.map(field => {
               const schema = packet.form_schema!.properties![field.name]!;
               return (
                 <Question key={field.name} field={field} schema={schema} value={values[field.name]}
                   required={!!packet.form_schema?.required?.includes(field.name)}
-                  onChange={v => setValues(prev => ({ ...prev, [field.name]: coerceValue(schema, v) }))} />
+                  onChange={v => update({ values: { [field.name]: coerceValue(schema, v) } })} />
               );
             })}
             {editablePaths(packet).map(path => {
               const url = files.find(f => f.path === path)?.objectUrl;
               return <InlineEditor key={`${path}:${url}`} path={path} objectUrl={url} edit={edits[path]}
-                onEdit={text => setEdits(prev => {
-                  const next = { ...prev };
+                onEdit={text => {
+                  const next = { ...edits };
                   if (text === undefined) delete next[path];
                   else next[path] = text;
-                  return next;
-                })} />;
+                  update({ edits: next });
+                }} />;
             })}
             <label className="flex flex-col gap-1.5 text-xs font-medium">
               Comment
-              <textarea rows={3} value={comment} onChange={e => setComment(e.target.value)} className={`${inputStyle} font-normal`}
+              <textarea rows={3} value={comment} onChange={e => update({ comment: e.target.value })} className={`${inputStyle} font-normal`}
                 placeholder="Add a note for the run record (optional)" />
             </label>
           </fieldset>
@@ -446,23 +503,50 @@ function ReviewRail({ packet, files, form, held, status, notices, summary, ready
       </div>
       {ready && (
         <footer className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--background-tertiary)] px-4 py-3 flex flex-col gap-2.5">
-          {summary ?? <DecisionSummary draft={draft} verdicts={packet.verdicts} showVerdicts />}
+          {summary}
+          {builtIn && !held && editor.status && (
+            <span role="status" className="text-[11px] text-neutral-500">{editor.status}</span>
+          )}
+          {builtIn && !held && !editor.loading && errors.length > 0 && (
+            <p className="line-clamp-2 text-xs leading-4 text-amber-800 break-words" role="status">{errors[0]}</p>
+          )}
+          {builtIn && (
+            <details data-recording-summary="" className="group min-w-0 text-xs text-neutral-600"
+              onToggle={event => setExpanded(event.currentTarget.open)}>
+              <summary className="flex cursor-pointer items-center gap-1 hover:text-neutral-900">
+                <ChevronRight size={13} className="shrink-0 group-open:rotate-90" />
+                <span className="truncate">Recording: {recording}</span>
+              </summary>
+              {expanded && <div className="mt-2 max-h-[28vh] overflow-auto">
+                {requests.map(request => (
+                  <div key={request.verdict}>
+                    {requests.length > 1 && <p className="py-1 font-medium">{verdictTitle(request.verdict)}</p>}
+                    <pre className="whitespace-pre-wrap break-all font-mono text-[11px]">{JSON.stringify(request, null, 2)}</pre>
+                  </div>
+                ))}
+              </div>}
+            </details>
+          )}
           {builtIn && (
             <div className="flex flex-wrap gap-2">
-              {packet.verdicts.map(verdict => (
-                <button key={verdict} type="button" disabled={!!held} data-submit={verdict} title={held ?? 'Records ' + verdict}
-                  onClick={event => {
-                    if (!event.nativeEvent.isTrusted) return;
-                    submit({ ...draft, verdict });
-                  }}
-                  className={`flex-1 rounded-md border px-3 py-2 font-medium text-xs disabled:cursor-not-allowed disabled:opacity-50 ${
-                    verdict === 'approve' ? 'border-emerald-800 bg-emerald-800 text-white hover:bg-emerald-900'
-                      : verdict === 'reject' ? 'border-rose-200 bg-[var(--background)] text-rose-700 hover:bg-rose-50'
-                      : 'border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)]'
-                  }`}>
-                  {verdictTitle(verdict)}
-                </button>
-              ))}
+              {requests.map(request => {
+                const { verdict } = request;
+                const primary = verdict === 'approve' || (packet.verdicts.length === 1 && verdict !== 'reject');
+                return (
+                  <button key={verdict} type="button" disabled={!!disabled} data-submit={verdict} title={disabled ?? 'Records ' + verdict}
+                    onClick={event => {
+                      if (!event.nativeEvent.isTrusted) return;
+                      submit(request);
+                    }}
+                    className={`flex-1 rounded-md border px-3 py-2 font-medium text-xs disabled:cursor-not-allowed disabled:opacity-50 ${
+                      primary ? 'border-emerald-800 bg-emerald-800 text-white hover:bg-emerald-900'
+                        : verdict === 'reject' ? 'border-rose-200 bg-[var(--background)] text-rose-700 hover:bg-rose-50'
+                        : 'border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)]'
+                    }`}>
+                    {verdictTitle(verdict)}
+                  </button>
+                );
+              })}
             </div>
           )}
         </footer>
@@ -479,11 +563,11 @@ function Question({ field, schema, value, required, onChange }: {
   onChange: (value: unknown) => void;
 }) {
   const { name, label } = field;
-  const text = value == null ? '' : String(value);
+  const text = value == null || typeof value === 'object' ? '' : String(value);
   const title = <span className="font-medium">{label}{required && ' *'}</span>;
   const description = schema.description && <span className="text-[var(--muted-foreground)] leading-4">{schema.description}</span>;
   if (field.type === 'choice') {
-    const selected = Array.isArray(value) ? value.map(String) : [];
+    const selected = Array.isArray(value) ? value.filter(v => typeof v !== 'object').map(String) : [];
     return (
       <fieldset className="text-xs min-w-0">
         <legend className="mb-1">{title}</legend>

@@ -19,6 +19,8 @@ class Universe(Artifact):
     of references (IDs) to other artifacts.
     """
 
+    description: Optional[str] = Field(default=None, exclude_if=lambda d: d is None,
+                                       description="A short summary of this universe")
     view: Optional[str] = Field(default=None, exclude_if=lambda view: view is None, description=(
         "The view that draws this universe, as written: a view's id, latest when read, or 'id:version'"))
 

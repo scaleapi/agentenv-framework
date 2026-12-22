@@ -21,6 +21,19 @@ export function objectContentUrl(objectUrl: string): string {
   return `${BACKEND_URL}/api/v1/objects/content?object_url=${encodeURIComponent(objectUrl)}`;
 }
 
+export function objectPreviewUrl(objectUrl: string): string {
+  return `${BACKEND_URL}/api/v1/objects/preview?object_url=${encodeURIComponent(objectUrl)}`;
+}
+
+export function objectDownloadUrl(objectUrl: string): string {
+  return `${BACKEND_URL}/api/v1/objects/download?object_url=${encodeURIComponent(objectUrl)}`;
+}
+
+export function universeThumbnailUrl(id: string, version?: number | null): string {
+  const base = `${BACKEND_URL}/api/v1/artifacts/${encodeURIComponent(id)}`;
+  return version != null ? `${base}/versions/${version}/thumbnail` : `${base}/thumbnail`;
+}
+
 export const SECTION_HEADER_CLASS =
   'text-sm font-semibold uppercase tracking-wider text-[var(--muted-foreground)]';
 

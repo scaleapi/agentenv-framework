@@ -50,12 +50,13 @@ class MCPServerEnv(Env):
     description = "An MCP server, deployed through the environment provider its env_provider_type names"
     toml_refs: ClassVar[tuple[EntityRef, ...]] = (EntityRef.artifact("image", artifact_type="docker_image"),)
     toml_keys: ClassVar[dict[str, type]] = {"image": object, "environment_name": str, "env_provider_type": str,
-                                            "settings": object, "secret_settings": object}
+                                            "settings": object, "secret_settings": object, "renderer": str}
     _MCP_MAX_RETRIES: ClassVar[int] = 5
 
     def __init__(self, id: str, version: Optional[int], docker_image_artifact: DockerImageArtifact, environment_name: Optional[str] = None, *, metadata: Optional[dict[str, str]] = None, env_provider_type: str = "gateway",
-                 settings: Optional[dict[str, Any]] = None, secret_settings: Optional[list[str]] = None):
-        super().__init__(id, version, metadata=metadata)
+                 settings: Optional[dict[str, Any]] = None, secret_settings: Optional[list[str]] = None,
+                 renderer: Optional[str] = None):
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         if not environment_name:
             raise ValueError("environment_name cannot be empty")
         if not env_provider_type:
@@ -101,6 +102,7 @@ class MCPServerEnv(Env):
             docker_image_artifact=docker_image_artifact,
             environment_name=data["environment_name"] if "environment_name" in data else data["service_name"],
             metadata=data.get("metadata", {}),
+            renderer=data.get("renderer"),
             env_provider_type=data.get("env_provider_type", "gateway"),
             settings=data.get("settings") or {},
             secret_settings=data.get("secret_settings") or [],
@@ -113,7 +115,8 @@ class MCPServerEnv(Env):
         fields = cls.accept_toml(data, ctx)
         return cls.put(id=ctx.id, docker_image_artifact=ctx.artifact(fields["image"], DockerImageArtifact),
                        environment_name=fields["environment_name"], env_provider_type=fields["env_provider_type"],
-                       settings=fields.get("settings") or {}, secret_settings=fields.get("secret_settings") or [])
+                       settings=fields.get("settings") or {}, secret_settings=fields.get("secret_settings") or [],
+                       renderer=fields.get("renderer"))
 
     def to_toml(self, out: ExportContext) -> dict:
         """The env.toml of a folder this env is built from, which ``from_toml`` reads back as it."""

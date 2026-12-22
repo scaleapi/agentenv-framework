@@ -31,6 +31,7 @@ from agent_env.store.ids import derive_id, derive_path_id
 from agent_env.utils.paths import validate_relative_filename
 
 REVIEWS_COLLECTION = "task_reviews"
+REVIEW_DRAFTS_COLLECTION = "task_review_drafts"
 
 AWAITING = "awaiting"
 CONTINUE = "continue"
@@ -140,6 +141,10 @@ class ReviewStore:
             store.ensure_index(
                 REVIEWS_COLLECTION, ["expires_at"], ttl_seconds=0
             )
+            store.ensure_index(
+                REVIEW_DRAFTS_COLLECTION, ["instance_id", "step_id", "reviewer_id"], unique=True
+            )
+            store.ensure_index(REVIEW_DRAFTS_COLLECTION, ["expires_at"], ttl_seconds=0)
             self._indexed.add(store)
         return store
 
@@ -209,10 +214,14 @@ class ReviewStore:
             fields["rounds"] = [*(current.get("rounds") or []), prior]
             return UpdateSpec(set=fields, unset=set(prior) - fields.keys())
 
-        return compare_and_swap(
+        updated = compare_and_swap(
             self._doc_store, REVIEWS_COLLECTION, Filter.of(instance_id=instance_id, step_id=step_id),
             ask_again, counter_field="rev",
-        ) or self.get(instance_id, step_id)
+        )
+        if updated is not None:
+            self.clear_drafts(instance_id, step_id)
+            return updated
+        return self.get(instance_id, step_id)
 
     def get(self, instance_id: str, step_id: str) -> Optional[dict[str, Any]]:
         record = self._doc_store.find_one(
@@ -221,6 +230,76 @@ class ReviewStore:
         if record and record.get("state") == "cancelled":
             record["state"] = CANCELED
         return record
+
+    def save_draft(
+        self,
+        instance_id: str,
+        step_id: str,
+        reviewer_id: str,
+        *,
+        values: Optional[dict[str, Any]] = None,
+        comment: Optional[str] = None,
+        edits: Optional[Mapping[str, str]] = None,
+        attempt_epoch: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Replace a reviewer's work in progress. Only a submitted decision has to satisfy the form schema."""
+        record = self.get(instance_id, step_id)
+        if record is None:
+            return None
+        errors = []
+        if not isinstance(reviewer_id, str) or not reviewer_id.strip():
+            errors.append("reviewer_id must be a non-empty string")
+        if values is not None and not isinstance(values, dict):
+            errors.append("values must be an object")
+        if comment is not None and not isinstance(comment, str):
+            errors.append("comment must be a string")
+        if edits is not None:
+            if not isinstance(edits, Mapping):
+                errors.append("edits must map file paths to text")
+            else:
+                errors.extend(_edit_path_errors(edits))
+                errors.extend(f"edit {path!r}: content must be text"
+                              for path, text in edits.items() if not isinstance(text, str))
+        if errors:
+            raise InvalidDecisionError(errors)
+
+        key = {"instance_id": instance_id, "step_id": step_id, "reviewer_id": reviewer_id}
+        updated_at = self._now()
+        draft = {
+            **key,
+            "values": values or {},
+            "comment": comment or "",
+            "edits": dict(edits or {}),
+            "attempt_epoch": attempt_epoch if attempt_epoch is not None else record.get("attempt_epoch"),
+            "updated_at": updated_at,
+            "expires_at": datetime.fromisoformat(updated_at) + _TTL,
+        }
+        self._doc_store.replace(REVIEW_DRAFTS_COLLECTION, Filter.of(**key), draft, upsert=True)
+        return draft
+
+    def get_draft(self, instance_id: str, step_id: str, reviewer_id: str) -> Optional[dict[str, Any]]:
+        """Return only the reviewer's draft for the current, open attempt."""
+        record = self.get(instance_id, step_id)
+        if record is None or record.get("state") != AWAITING:
+            return None
+        key = Filter.of(instance_id=instance_id, step_id=step_id, reviewer_id=reviewer_id)
+        draft = self._doc_store.find_one(REVIEW_DRAFTS_COLLECTION, key)
+        if draft is None or _stale_attempt(record, draft.get("attempt_epoch")):
+            return None
+        return {field: draft[field] for field in (
+            "instance_id", "step_id", "reviewer_id", "values", "comment", "edits", "attempt_epoch", "updated_at",
+        )}
+
+    def clear_drafts(self, instance_id: str, step_id: str, reviewer_id: Optional[str] = None) -> int:
+        """Remove one reviewer's draft or every draft for this review. Each store delete removes one match."""
+        key = Filter.of(instance_id=instance_id, step_id=step_id)
+        store = self._doc_store
+        if reviewer_id is not None:
+            return store.delete(REVIEW_DRAFTS_COLLECTION, key.where("reviewer_id", Eq(reviewer_id)))
+        count = 0
+        while store.delete(REVIEW_DRAFTS_COLLECTION, key):
+            count += 1
+        return count
 
     def set_decision(
         self,
@@ -283,6 +362,7 @@ class ReviewStore:
             fields.update(_store_edits(instance_id, step_id, edits))
         updated = self._close(record, fields)
         if updated is not None:
+            self.clear_drafts(instance_id, step_id)
             return DecisionResult(DecisionOutcome.RECORDED, updated)
         # Another write landed between the read and the update: say what it left.
         record = self.get(instance_id, step_id)
@@ -311,8 +391,7 @@ class ReviewStore:
         """The answer for a review a decision can't be recorded on, as it stands; None when it awaits one."""
         if record is None:
             return DecisionResult(DecisionOutcome.NOT_WAITING, None)
-        if attempt_epoch is not None and record.get("attempt_epoch") is not None \
-                and record["attempt_epoch"] != attempt_epoch:
+        if _stale_attempt(record, attempt_epoch):
             return DecisionResult(DecisionOutcome.STALE, record)
         if record.get("state") in _DECISIONS:
             repeated = (decision_id is not None and record.get("decision_id") == decision_id
@@ -334,11 +413,7 @@ class ReviewStore:
             validator = jsonschema.validators.validator_for(record["form_schema"])(record["form_schema"])
             errors += [f"values{''.join(f'[{p!r}]' for p in e.absolute_path)}: {e.message}"
                        for e in sorted(validator.iter_errors(values or {}), key=lambda e: list(e.absolute_path))]
-        for path in edits or {}:
-            try:
-                validate_relative_filename(path)
-            except ValueError as e:
-                errors.append(f"edit {path!r}: {e}")
+        errors.extend(_edit_path_errors(edits or {}))
         if errors:
             raise InvalidDecisionError(errors)
 
@@ -406,6 +481,17 @@ class ReviewStore:
                 or wanted & set(r.get("assigned_groups") or [])]
 
 
+def _edit_path_errors(paths: Iterable[str]) -> Iterable[str]:
+    for path in paths:
+        if not isinstance(path, str):
+            yield f"edit {path!r}: path must be a string"
+            continue
+        try:
+            validate_relative_filename(path)
+        except ValueError as e:
+            yield f"edit {path!r}: {e}"
+
+
 def _decision_view_errors(view: Optional[Mapping[str, Any]]) -> list[str]:
     """What is wrong with a decision's ``decision_view``: none for None or for an object of a non-empty ``ref``, a
     ``source`` among ``DECISION_VIEW_SOURCES`` and, when given, a string ``id`` and an integer ``version``."""
@@ -423,6 +509,11 @@ def _decision_view_errors(view: Optional[Mapping[str, Any]]) -> list[str]:
     if isinstance(view.get("source"), str) and view["source"] and view["source"] not in DECISION_VIEW_SOURCES:
         errors.append(f"decision_view.source must be one of {list(DECISION_VIEW_SOURCES)}, got {view['source']!r}")
     return errors
+
+
+def _stale_attempt(record: Mapping[str, Any], attempt_epoch: Optional[int]) -> bool:
+    return attempt_epoch is not None and record.get("attempt_epoch") is not None \
+        and record["attempt_epoch"] != attempt_epoch
 
 
 def _older_attempt(record: Mapping[str, Any], attempt_epoch: Optional[int]) -> bool:

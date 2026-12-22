@@ -139,11 +139,12 @@ class MultiEnv(Env):
                                                   EntityRef.env("computer_envs[]", env_type=COMPUTER_ENV_TYPE),
                                                   EntityRef.env("browser_envs[]"))
     toml_keys: ClassVar[dict[str, type]] = {"mcp_server_envs": list, "website_envs": list, "computer_envs": list,
-                                            "browser_envs": list, "name": str, "env_provider_type": str}
+                                            "browser_envs": list, "name": str, "env_provider_type": str, "renderer": str}
 
     def __init__(self, id: str, version: Optional[int], mcp_server_envs: list[MCPServerEnv], website_envs: list[WebsiteEnv] | None = None, metadata: Optional[dict[str, str]] = None, name: Optional[str] = None, env_provider_type: str = "gateway",
-                 computer_envs: list[ComputerEnv] | None = None, browser_envs: list[Env] | None = None):
-        super().__init__(id, version, metadata=metadata)
+                 computer_envs: list[ComputerEnv] | None = None, browser_envs: list[Env] | None = None, *,
+                 renderer: Optional[str] = None):
+        super().__init__(id, version, metadata=metadata, renderer=renderer)
         if name is not None and (not name or any(ch.isspace() for ch in name)):
             raise ValueError("name must be non-empty with no whitespace")
         if not env_provider_type:
@@ -247,7 +248,7 @@ class MultiEnv(Env):
                         if data.get("browser_envs") is not None else None)
         return cls(id=data["id"], version=data.get("version"), mcp_server_envs=mcp_server_envs, website_envs=website_envs, metadata=data.get("metadata", {}),
                    name=data.get("name"), env_provider_type=data.get("env_provider_type", "gateway"),
-                   computer_envs=computer_envs, browser_envs=browser_envs)
+                   computer_envs=computer_envs, browser_envs=browser_envs, renderer=data.get("renderer"))
 
     @classmethod
     def from_toml(cls, data: dict, ctx: AuthoringContext) -> MultiEnv:
@@ -261,7 +262,7 @@ class MultiEnv(Env):
                    computer_envs=[ctx.env(ref, computer) for ref in fields.get("computer_envs", [])],
                    browser_envs=([ctx.env(ref) for ref in fields["browser_envs"]] if "browser_envs" in fields
                                  else None),
-                   name=fields.get("name"), env_provider_type=fields["env_provider_type"])
+                   name=fields.get("name"), env_provider_type=fields["env_provider_type"], renderer=fields.get("renderer"))
         try:
             refusal = cls(id=ctx.id, version=None, **env).save_refusal()
         except ValueError as e:
