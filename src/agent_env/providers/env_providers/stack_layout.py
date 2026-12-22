@@ -18,6 +18,8 @@ SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
 #: Where a box keeps one directory per slot ever claimed (``claim_dir``).
 CLAIMED_SLOTS_DIR = "/var/lib/agentenv-slots/claimed"
 MAX_PORT = 65535
+_STOP_WAIT_S = 10
+_STOP_POLL_S = 0.2
 _COMPOSE_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SHELL_SAFE_PATH = re.compile(r"/[A-Za-z0-9/_.-]*")
 _DEFAULT_IMPLICIT_PROJECT = posixpath.basename(GATEWAY_APP_DIR)
@@ -181,7 +183,12 @@ class StackLayout:
         is and succeeds, as that claim was only granted once ``claim``'s stack was gone. It holds the slot's teardown
         lock (``claim_lock``) from before that check until it exits, as ``claim_slot`` does around a claim, so a
         repeated teardown of ``claim`` (a retry while the first still runs) waits for the first to finish rather than
-        ending a stack claimed after it, and no claim is granted partway through."""
+        ending a stack claimed after it, and no claim is granted partway through.
+
+        Before it lists anything it kills every process working in ``app_dir``, such as a ``compose up`` of this slot
+        whose caller was cancelled while the command ran on, and waits up to ``_STOP_WAIT_S`` for them to end, so no
+        container is created after the list. A ``compose up`` that reaches the box later can't start, as ``app_dir``
+        is gone by then."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
@@ -204,6 +211,8 @@ class StackLayout:
         return "\n".join([
             "set -eu",
             *held,
+            "cd /",
+            *self._stop_script(),
             f"containers=$(docker ps -aq --filter {label})",
             '[ -z "$containers" ] || docker rm -f -v $containers >/dev/null',
             f"volumes=$(docker volume ls -q --filter {label})",
@@ -220,6 +229,25 @@ class StackLayout:
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
             f"rm -rf {lease}",
         ])
+
+    def _stop_script(self) -> list[str]:
+        """Shell lines that kill every process, other than the script's own shell, whose working dir is ``app_dir``
+        or below it, then wait for them to end. A process that ended has no working dir to read."""
+        app_dir = shlex.quote(self.app_dir)
+        polls = int(_STOP_WAIT_S / _STOP_POLL_S)
+        return [
+            'working() { for proc in /proc/[0-9]*; do',
+            '  [ "${proc#/proc/}" != "$$" ] || continue',
+            '  cwd=$(readlink "$proc/cwd" 2>/dev/null) || continue',
+            f'  case "$cwd" in {app_dir} | {app_dir}/*) printf "%s " "${{proc#/proc/}}";; esac',
+            'done; }',
+            'pids=$(working)',
+            'if [ -n "$pids" ]; then',
+            '  kill -9 $pids 2>/dev/null || true',
+            f'  for _ in $(seq {polls}); do [ -n "$(working)" ] || break; sleep {_STOP_POLL_S}; done',
+            '  if [ -n "$(working)" ]; then echo "processes in the slot dir did not end: $(working)"; exit 1; fi',
+            'fi',
+        ]
 
     @property
     def claim_lock(self) -> str:

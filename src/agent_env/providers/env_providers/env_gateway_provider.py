@@ -137,6 +137,7 @@ _LOG_TAIL_LINES = 30
 _LOG_LINE_CHARS = 300
 # Gathering it may stall with the connection; past this, the deploy raises the error it had.
 _DOWN_SERVICES_TIMEOUT_S = 60.0
+_DOOR_PROBE_TIMEOUT_S = 5
 
 # MCP server health-check budget. Some servers wait on an upstream before they bind; a server
 # that is up passes its first probe, so the long start period only delays failing a broken one.
@@ -181,7 +182,8 @@ async def _check_slot_caps(sandbox: VmSandbox, layout: StackLayout, *, cpu: floa
 async def _refuse_open_door(sandbox: VmSandbox, port: int) -> None:
     """Raise unless the door on ``port`` answers a request without the slot's token with 401."""
     _, status, stderr = await sandbox.exec_with_output(
-        "curl", "-s", "--max-time", "5", "-o", "/dev/null", "-w", "%{http_code}", f"http://localhost:{port}{WELL_KNOWN_PATH}")
+        "curl", "-s", "--max-time", str(_DOOR_PROBE_TIMEOUT_S), "-o", "/dev/null", "-w", "%{http_code}",
+        f"http://localhost:{port}{WELL_KNOWN_PATH}")
     if status.strip() != "401":
         raise RuntimeError(f"The door of {sandbox.sandbox_id} on port {port} answered a request without its token with "
                            f"{status.strip() or stderr.strip()!r}, not 401")

@@ -848,3 +848,27 @@ async def test_a_claim_whose_owner_cant_be_recorded_is_refused_as_that_not_as_an
         await claim_slot(box, SLOT_1, "booking-1", new_claim())
 
     assert not isinstance(refused.value, SlotContended)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="the teardown finds the slot's processes through /proc")
+@pytest.mark.asyncio
+async def test_a_teardown_kills_a_compose_up_of_the_slot_still_running_on_the_box(tmp_path):
+    box = _LocalBox(tmp_path)
+    claim = await claim_slot(box, SLOT_1, "booking-1", new_claim())
+    app_dir = tmp_path / SLOT_1.app_dir.lstrip("/")
+    app_dir.mkdir(parents=True)
+    other_dir = tmp_path / SLOT_1.app_dir.lstrip("/")
+    other_dir = other_dir.with_name(other_dir.name + "0")
+    other_dir.mkdir()
+    still_up = await asyncio.create_subprocess_exec("sleep", "300", cwd=app_dir)
+    beside = await asyncio.create_subprocess_exec("sleep", "300", cwd=other_dir)
+    try:
+        await tear_down_slot(box, SLOT_1, claim)
+
+        assert await asyncio.wait_for(still_up.wait(), 5) == -signal.SIGKILL
+        assert beside.returncode is None
+    finally:
+        for proc in (still_up, beside):
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()

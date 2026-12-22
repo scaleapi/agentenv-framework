@@ -37,6 +37,8 @@ from agent_env.providers.sandbox_providers.slot_limits import slot_cgroup
 
 TEARDOWN_RETRIES = 2
 SLOT_DISK_SIZE_GB = 10
+_CLAIM_ID_BYTES = 8
+_ERROR_TAIL_CHARS = 300
 _OWNER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _CONTENDED_EXIT = 75
 
@@ -128,8 +130,8 @@ async def tear_down_slot(sandbox: Sandbox, layout: StackLayout, claim: str | Non
     ``claim`` of the deploy whose stack it ends, a slot another claim now holds is left as it is and counts as done
     (``StackLayout.teardown_script_of``).
 
-    The caller must first cancel or await the slot's own deploy: a ``compose up`` still running can create containers
-    after the script has listed them, and the slot would be counted gone while it still holds its ports."""
+    A ``compose up`` of the slot still running on the box, such as one whose local caller was cancelled, is killed
+    before anything is listed, so it can't add containers after the script has removed them."""
     if not layout.is_slot:
         raise ValueError("tear_down_slot ends one slot of a shared VM; the default stack ends with its VM")
     if sandbox.mode != SANDBOX_MODE_VM:
@@ -139,7 +141,7 @@ async def tear_down_slot(sandbox: Sandbox, layout: StackLayout, claim: str | Non
 
 def new_claim() -> str:
     """A claim's id, made up for one deploy before it claims its slot."""
-    return secrets.token_hex(8)
+    return secrets.token_hex(_CLAIM_ID_BYTES)
 
 
 async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim: str) -> str:
@@ -186,7 +188,7 @@ async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim:
     if code:
         refused = SlotContended if code == _CONTENDED_EXIT else ClaimRefused
         raise refused(f"Can't deploy into slot {project} of shared box {sandbox.sandbox_id}: "
-                      f"{(stdout.strip() or stderr.strip())[-300:]}")
+                      f"{(stdout.strip() or stderr.strip())[-_ERROR_TAIL_CHARS:]}")
     return claim
 
 
@@ -212,4 +214,4 @@ async def check_slot_placement(sandbox: VmSandbox, layout: StackLayout) -> None:
     code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", script)
     if code:
         raise RuntimeError(f"Slot {layout.compose_project} on {sandbox.sandbox_id} isn't held by its caps: "
-                           f"{(stdout.strip() or stderr.strip())[-300:]}")
+                           f"{(stdout.strip() or stderr.strip())[-_ERROR_TAIL_CHARS:]}")
