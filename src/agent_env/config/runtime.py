@@ -539,8 +539,9 @@ class Config:
 
     def without_kept_model_key(self, environment: Mapping[str, str]) -> dict[str, str]:
         """``environment`` less each variable that holds the configured key where ``[model] share_key_with_sandboxes``
-        is false, for a command a sandbox provider runs with this process's environment."""
-        kept = self._model_config().kept_keys(secret_resolver=self._resolve_secret)
+        is false, for a command a sandbox provider runs with this process's environment. The secret store isn't
+        read, so a command that needs no key runs when the store can't be reached."""
+        kept = self._model_config().kept_keys_in_environment()
         return {name: value for name, value in environment.items() if value not in kept}
 
     def is_model_endpoint(self, url: str | None) -> bool:

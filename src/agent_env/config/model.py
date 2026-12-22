@@ -220,6 +220,18 @@ class ModelConfig:
             keys.add(self._resolved_api_key(secret_resolver))
         return frozenset(key for key in keys if key)
 
+    def kept_keys_in_environment(self) -> frozenset[str]:
+        """The kept keys this process's environment can hold: ``LITELLM_API_KEY``'s, and ``api_key``'s when it is
+        written out or an ``env:`` reference. A ``secret:`` reference isn't resolved: its value is in the secret
+        store, not here, and reading the store could fail a command that needs no key."""
+        if self.share_key_with_sandboxes:
+            return frozenset()
+        keys = {os.getenv(ENV_API_KEY)}
+        if self.api_key is not None and not self.api_key.startswith(SECRET_REF_PREFIX):
+            with contextlib.suppress(ConfigError):
+                keys.add(interpolate(self.api_key))
+        return frozenset(key for key in keys if key)
+
     def is_endpoint(self, url: Optional[str]) -> bool:
         """Whether ``url`` names the configured endpoint (``LITELLM_BASE_URL``, else ``base_url``), by
         ``same_endpoint``: the only URL the configured key and headers go to."""

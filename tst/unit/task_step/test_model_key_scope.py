@@ -505,6 +505,18 @@ def test_the_configured_headers_and_key_stay_out_of_a_sandboxes_environment_wher
     assert get_config().get_model_headers(MODEL) == HEADERS
     assert get_config().without_kept_model_key(environment) == {"OWN_KEY": "own", "PATH": "/bin"}
 
+    monkeypatch.delenv("LITELLM_API_KEY")
+    monkeypatch.setenv("PROXY_KEY", "k")
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(api_key="env:PROXY_KEY", share_key_with_sandboxes=False))
+    assert get_config().without_kept_model_key(environment) == {"OWN_KEY": "own", "PATH": "/bin"}
+
+    def unreachable(name):
+        raise RuntimeError("the secret store can't be reached")
+
+    monkeypatch.setattr(local_stores, "_resolve_secret", unreachable)
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(api_key="secret:model", share_key_with_sandboxes=False))
+    assert get_config().without_kept_model_key(environment) == environment
+
 
 KEPT_CALL_CASES = {
     "the-files-key-passed-elsewhere-is-refused": ({}, {"base_override": OTHER, "default_api_key": "file-key"}, REFUSED),
