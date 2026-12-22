@@ -33,6 +33,7 @@ from agent_env.store.object_store import MIN_GRANT_LIFETIME_SECONDS, ObjectStore
 from agent_env.store.object_store.object_store import issues_grants_to
 from agent_env.store.routing import in_local_run
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.snapshot_utils import drive_contents
 from agent_env.entity.refs import EntityRef, RefRole
 from agent_env.entity.scopes import FieldScope
 from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
@@ -193,6 +194,7 @@ class SnapshotEnvTaskStep(TaskStep):
     Websites are snapshotted through their v1 data plane; a website serving
     none is left out, and one sharing its name with an MCP server is left to
     the MCP server, as a MultiEnv loads that name's artifact into it.
+    A gdrive export that comes back as JSON takes its files' bytes from the source universe's data zip (``drive_contents``).
 
     ``include_env_changes`` also stores who changed what (urn:agentenv:changes/v1) under ``metadata["env_changes"]``.
 
@@ -713,6 +715,7 @@ class SnapshotEnvTaskStep(TaskStep):
         # Carry the source universe's metadata into the snapshot: explicit
         # original id (fail-fast), else the loaded universe (best-effort).
         snapshot_metadata = None
+        source = None
         source_id = original_universe_artifact_id
         explicit = source_id is not None
         source_version: Optional[int] = None
@@ -735,6 +738,17 @@ class SnapshotEnvTaskStep(TaskStep):
         card_record = deployed if deployed is not None and (gateway is None or (gateway_url_of(deployed) or "").rstrip("/") == gateway) else None
         sem = asyncio.Semaphore(concurrency)
         no_data_plane: set[str] = set()
+
+        async def source_environment(environment_name: str):
+            """The source universe's environment of this name, or None."""
+            if source is None:
+                return None
+            try:
+                environments = await asyncio.to_thread(source.get_environment_artifacts)
+            except Exception:
+                logger.warning("snapshot_env: could not read the environments of %s", source_id, exc_info=True)
+                return None
+            return next((e for e in environments if e.environment_name == environment_name), None)
 
         async def export_one(server: BackingServer):
             """Returns EnvironmentArtifact on success, (public_err, log_err) on failure, None for a service serving no data plane."""
@@ -819,11 +833,24 @@ class SnapshotEnvTaskStep(TaskStep):
                         os.rename(tmp_path, artifact_path)
                         cleanup_paths.append(artifact_path)
 
+                    description = f"State snapshot of {environment_name} from env {env.id}"
+                    if result == ".json" and drive_contents.carries_contents(environment_name):
+                        cleanup_paths.append(bundle_path := tmp_path + ".zip")
+                        try:
+                            carried = await asyncio.to_thread(drive_contents.carry_into, environment_name, artifact_path,
+                                                              await source_environment(environment_name), bundle_path)
+                        except Exception as e:
+                            public = f"failed to carry its file contents ({type(e).__name__})"
+                            return public, f"{public} for {environment_name}: {e}"
+                        if carried is not None:
+                            artifact_path = bundle_path if carried.bundled else artifact_path
+                            description += carried.describe()
+
                     try:
                         file_artifact = await asyncio.to_thread(
                             FileArtifact.put,
                             id=f"{snapshot_id}-{environment_name}-file",
-                            description=f"State snapshot of {environment_name} from env {env.id}",
+                            description=description,
                             file_path=artifact_path,
                         )
                         return await asyncio.to_thread(

@@ -13,6 +13,7 @@ from agent_env.env.env_artifact_store import EnvArtifactType, get_env_artifact_s
 from agent_env.artifact.store import artifact_write_lock
 from agent_env.store.ids import derive_id, fs_safe, is_local_id
 from agent_env.task_step.context import StepContextError, TaskStepContext
+from agent_env.task_step.snapshot_utils.drive_contents import carries_contents, carry_into
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 
@@ -166,7 +167,7 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
         if self.emit_file_artifact_universe:
             fau = await asyncio.to_thread(
                 self._create_file_artifact_universe,
-                environment_artifacts, exported_universe, export2_raw, deployed.env_version, universe.version,
+                environment_artifacts, exported_universe, export2_raw, deployed.env_version, universe.version, export1_raw,
             )
             result["file_artifact_universe_id"] = fau.id
             logger.info(f"Emitted FileArtifactUniverse for agent-judge: {fau.id}")
@@ -180,7 +181,8 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
 
         return context
 
-    def _create_file_artifact_universe(self, original_environment_artifacts: list, exported_universe: Any, export2_raw: dict[str, dict], env_version: int, universe_version: int) -> Any:
+    def _create_file_artifact_universe(self, original_environment_artifacts: list, exported_universe: Any, export2_raw: dict[str, dict], env_version: int, universe_version: int,
+                                       export1_raw: Optional[dict[str, dict]] = None) -> Any:
         """Bundle the three universe snapshots into one FileArtifactUniverse for the agent-judge.
 
         Faithfulness (this validator measures lossiness, so the bundle must not transform data):
@@ -189,6 +191,7 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
           files has each at ``original/<svc>/<path>``.
         - ``export_1/<svc>.json`` references the FileArtifacts the export1 universe was built from
           (the exact bytes the programmatic verdict used).
+          A service whose export1 is a bundle of its file contents (``drive_contents``) is dumped from ``export1_raw`` as export_2 is.
         - ``export_2/<svc>.json`` is materialized fresh (export2 is not otherwise persisted), dumped
           from the same in-memory raw dict, with the same serialization as export1
           (``default=str`` for parity; ``ensure_ascii=False`` so the judge reads real unicode).
@@ -204,19 +207,23 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
                     file_artifacts[f"original/{sa.environment_name}.json"] = next(iter(files.values()))
                 else:
                     file_artifacts.update({f"original/{sa.environment_name}/{path}": file for path, file in files.items()})
-            for sa in exported_universe.get_environment_artifacts():
-                file_artifacts[f"export_1/{sa.environment_name}.json"] = sa.get_file_artifact()
-            for name, data in export2_raw.items():
+            def dumped(kind: str, number: int, name: str, data: Any) -> Any:
                 # Cleanup wraps both the dump and the put, so a failure in either can't leak the temp
                 # file; mkstemp yields the path up front so `finally` always has a valid path to unlink.
-                fd, tmp_path = tempfile.mkstemp(suffix=".json", prefix=f"export2-{name}-")
+                fd, tmp_path = tempfile.mkstemp(suffix=".json", prefix=f"{kind}-{name}-")
                 try:
                     with os.fdopen(fd, "w") as f:
                         json.dump(data, f, default=str, ensure_ascii=False)
-                    fa = FileArtifact.put(id=f"{prefix}-export2-{name}", description=f"Export #2 of {name} for universe-judge", file_path=tmp_path)
+                    return FileArtifact.put(id=f"{prefix}-{kind}-{name}", description=f"Export #{number} of {name} for universe-judge", file_path=tmp_path)
                 finally:
                     os.unlink(tmp_path)
-                file_artifacts[f"export_2/{name}.json"] = fa
+
+            for sa in exported_universe.get_environment_artifacts():
+                name = sa.environment_name
+                bundled = carries_contents(name) and name in (export1_raw or {})
+                file_artifacts[f"export_1/{name}.json"] = dumped("export1-json", 1, name, export1_raw[name]) if bundled else sa.get_file_artifact()
+            for name, data in export2_raw.items():
+                file_artifacts[f"export_2/{name}.json"] = dumped("export2", 2, name, data)
 
             return FileArtifactUniverse.put(
                 id=self.file_artifact_universe_id(self.env_id, env_version, self.universe_artifact_id, universe_version),
@@ -243,10 +250,17 @@ class VerifyUniverseLoadExportRoundtripStep(TaskStep):
                 with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, prefix=f"export1-{name}-") as f:
                     json.dump(export_data[name], f, default=str)
                     tmp_path = f.name
+                upload_path, description = tmp_path, f"Export #1 of {name} for universe compat validation"
+                bundle_path = tmp_path.removesuffix(".json") + ".zip"
                 try:
-                    file_artifact = FileArtifact.put(id=f"{prefix}-export1-{name}", description=f"Export #1 of {name} for universe compat validation", file_path=tmp_path)
+                    if carries_contents(name) and (carried := carry_into(name, tmp_path, sa, bundle_path)) is not None:
+                        upload_path = bundle_path if carried.bundled else tmp_path
+                        description += carried.describe()
+                    file_artifact = FileArtifact.put(id=f"{prefix}-export1-{name}", description=description, file_path=upload_path)
                 finally:
-                    os.unlink(tmp_path)
+                    for path in (tmp_path, bundle_path):
+                        if os.path.exists(path):
+                            os.unlink(path)
                 svc_artifact = EnvironmentArtifact.put(id=f"{prefix}-export1-svc-{name}", environment_name=sa.environment_name, file_artifact=file_artifact)
                 export_environment_artifacts.append(svc_artifact)
 
