@@ -25,7 +25,8 @@ The message (``user_sim_versions.render_rating``) has those unread messages, the
 YOU'D RATE THE JOB" tagged S1..., and the 1-5 ask; a malformed answer gets one retry (``user_sim_versions.rate``). The
 rating is recorded at ``metadata["user_sim_satisfaction"][run step id]``: ``user_sim``, ``score`` (None when it
 failed), ``reason``, ``used``, ``at``, ``unread_shown``, ``schema_errors``, ``retried``, ``user_sim_error``,
-``user_sim_turns``, ``user_sim_trajectory_urls``, ``rated_by`` (this step's id), ``context_id``, ``session_from``
+``user_sim_turns``, ``user_sim_trajectory_urls`` with each call's record beside it (``user_sim_trajectories``),
+``rated_by`` (this step's id), ``context_id``, ``session_from``
 and ``tagged_lines`` (``{"S1": line, ...}``, the lines the ask tagged, so ``used`` resolves; a persona tag resolves by
 the deploy record's ``tagged_lines``), the whole ask and raw answers in the object store at its ``object_url``. It never reaches the
 agent, the graded conversation, or the verifications.
@@ -49,7 +50,7 @@ from typing import ClassVar, Optional
 
 from a2a.types import TaskState
 
-from agent_env.a2a_agent import A2AAgent, conversation_store
+from agent_env.a2a_agent import conversation_store
 from agent_env.a2a_agent.object_transfer import send_and_wait
 from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.config.model import ModelRole
@@ -63,12 +64,16 @@ from agent_env.task_step.task_steps.sandbox_utils.sandbox_utils import ended_tur
 from agent_env.task_step.task_steps.always_on import (
     ERROR_ENDS,
     READ_ASKS,
-    TRAJECTORY_FETCH_SECONDS,
     TURN_GRACE_SECONDS,
     AlwaysOnTaskStep,
 )
 from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, record_ended_on_agent_failure
-from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep, fetch_native_trajectory, is_prompt_step
+from agent_env.task_step.task_steps.prompt_agent import (
+    TRAJECTORY_FETCH_SECONDS,
+    PromptAgentTaskStep,
+    UserSimTrajectories,
+    is_prompt_step,
+)
 from agent_env.task_step.usage import StepUsage
 
 logger = logging.getLogger(__name__)
@@ -184,9 +189,10 @@ class RateUserSatisfactionTaskStep(TaskStep):
         context.record_model(ModelRole.USER_SIMULATOR.record_key, self.id, us.get("model"))
         usage = StepUsage(context, self.id)
         usage.start(ModelRole.USER_SIMULATOR, us.get("model"), agent)
+        trajectories = UserSimTrajectories(context, agent, agent.a2a_url or agent.api_url, session.trajectory_prefix)
 
         async def ask(text: str) -> dict:
-            got = await self._ask(agent, session, text, deadline, usage)
+            got = await self._ask(agent, session, text, deadline, usage, trajectories)
             calls.append(got)
             return got
 
@@ -198,11 +204,16 @@ class RateUserSatisfactionTaskStep(TaskStep):
                 self.timeout_seconds) or {}
         except Exception as e:  # TimeoutError included: the rating is recorded with its error
             error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        except BaseException:
+            trajectories.cancel()
+            raise
         error = error or (calls[-1].get("error") if calls else None)
+        urls = trajectories.urls(calls)
+        await trajectories.settle(min(TRAJECTORY_FETCH_SECONDS, deadline - time.monotonic()))
         summary.update({k: got.get(k) for k in ("score", "reason", "used", "schema_errors", "retried")},
                        at=read["time"], unread_shown=len(read["assistant_messages"]), user_sim_error=error,
                        user_sim_turns=got.get("turns", len(calls)),
-                       user_sim_trajectory_urls=[c.get("trajectory_url") for c in calls],
+                       user_sim_trajectory_urls=urls, user_sim_trajectories=[c.get("trajectory") for c in calls],
                        context_id=session.context_id, session_from=session.session_from,
                        tagged_lines=user_sim_versions.rating_tagged_lines(self.satisfaction))
         logger.info(f"{self.type} '{self.id}': '{run_id}' rated {summary['score']} (error={error})")
@@ -235,16 +246,16 @@ class RateUserSatisfactionTaskStep(TaskStep):
                 raise StepContextError(f"{self.type} '{self.id}': step '{run_id}' left no run to rate; run this step "
                                        "after it")
             return _Session("none", skipped=f"the run step failed: {failed}")
-        session.trajectory_prefix = prefix + "user_sim/" if prefix else None
+        session.trajectory_prefix = prefix
         if session.skipped is None and (failed := _failed(context, run_id)) is not None:
             session.skipped = f"the run step failed: {failed}"
         return session
 
     async def _ask(self, agent: DeployedAgent, session: _Session, text: str, deadline: float,
-                   usage: StepUsage) -> dict:
+                   usage: StepUsage, trajectories: UserSimTrajectories) -> dict:
         """One user sim turn on ``text`` in the run's session, cut off at the step's ``deadline`` (time.monotonic()):
-        ``{"text", "structured", "trajectory_url"}``, or ``{"text": None, "structured": None, "error"}``. Its usage
-        goes into ``usage``, a turn cut off counting as one whose usage is unknown."""
+        ``{"text", "structured"}`` with its trajectory (``trajectories.read``), or ``{"text": None, "structured": None,
+        "error"}``. Its usage goes into ``usage``, a turn cut off counting as one whose usage is unknown."""
         limit = deadline - time.monotonic()
         if limit <= 0:
             return {"text": None, "structured": None, "error": "the step's time limit passed"}
@@ -267,26 +278,8 @@ class RateUserSatisfactionTaskStep(TaskStep):
             return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term)}
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         structured = term.structured_output if isinstance(term.structured_output, dict) else None
-        return {"text": raw, "structured": structured,
-                "trajectory_url": await self._trajectory(agent, session, turn.task_id, message_id, deadline)}
-
-    async def _trajectory(self, agent: DeployedAgent, session: _Session, task_id: str, message_id: str,
-                          deadline: float) -> Optional[str]:
-        """The user sim's trajectory for one turn, stored where the run stored its reads'; None when its card offers
-        none or the run left no trajectory prefix."""
-        card = agent.a2a_card or {}
-        ext = A2AAgent.find_extension(card, A2AAgent.EXT_TRAJECTORY)
-        if not ext or not session.trajectory_prefix:
-            return None
-        try:
-            stored = await asyncio.wait_for(fetch_native_trajectory(
-                agent.a2a_url or agent.api_url, ext, task_id, session.trajectory_prefix, message_id,
-                card=card, sandbox_type=agent.sandbox_type, headers=agent.control_headers),
-                max(0.0, min(TRAJECTORY_FETCH_SECONDS, deadline - time.monotonic())))
-            return stored.url
-        except Exception as e:
-            logger.warning(f"user sim trajectory fetch failed (continuing): {e}")
-            return None
+        return {"text": raw, "structured": structured, **await trajectories.read(
+            turn.task_id, message_id, min(TRAJECTORY_FETCH_SECONDS, deadline - time.monotonic()))}
 
 
 # ---- the load check, shared with user_sim_judge ----------------------------------------------------------------------

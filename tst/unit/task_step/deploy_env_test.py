@@ -664,6 +664,10 @@ def _slot_env(case: str):
         return env
     if case == "computers":
         return _slot_multi_env(computers=True)
+    if case == "topology":
+        env = _slot_multi_env()
+        env.topology = {"segments": {"backend": []}}
+        return env
     return _mcp_env("gateway")
 
 
@@ -680,13 +684,14 @@ _HONOURED_IN_A_SLOT = {"ttl_seconds": 600, "gateway_mode": "consistent", "cpu": 
     ("gateway", {"ttl_seconds": 900}, _HONOURED_IN_A_SLOT, False, True),
     ("pooled", {}, {}, False, False),
     ("computers", {}, {}, False, False),
+    ("topology", {}, {}, False, False),
     ("not-multi", {}, {}, False, False),
     ("gateway", {"env_state_instance_id": "st-1"}, {}, False, False),
     ("gateway", {}, {}, True, False),
     ("gateway", {}, {"sandbox_type": "modal_vm"}, False, False),
     ("gateway", {"env_sandbox": "modal_vm"}, {}, False, False),
     ("gateway", {}, {"disk_size_gb": 50}, False, False),
-], ids=["gateway", "honoured-settings", "pooled", "computers", "not-a-multi-env", "restores-state", "already-deployed",
+], ids=["gateway", "honoured-settings", "pooled", "computers", "topology", "not-a-multi-env", "restores-state", "already-deployed",
         "step-sandbox-type", "run-sandbox-type", "disk"])
 def test_takes_slot_only_for_a_fresh_plain_gateway_multi_env_a_slot_honours(case, overrides, step, deployed, takes):
     context = _slot_context(**overrides)
@@ -718,12 +723,13 @@ async def test_a_slot_reaches_the_gateway_deploy_once_and_no_child_env_is_given_
 @pytest.mark.parametrize("case, overrides, step, refusal", [
     ("pooled", {}, {}, "which can't deploy into a slot of a shared box"),
     ("computers", {}, {}, "has computers"),
+    ("topology", {}, {}, "names topology segments \\['backend'\\]"),
     ("not-multi", {}, {}, "mcp_server envs can't deploy into a slot"),
     ("gateway", {"env_state_instance_id": "st-1"}, {}, "attaches to an existing env state instance"),
     ("gateway", {}, {"sandbox_type": "modal_vm"}, "asks for sandbox type 'modal_vm'"),
     ("gateway", {"env_sandbox": "daytona"}, {"sandbox_type": "modal_vm"}, "asks for sandbox type 'daytona'"),
     ("gateway", {}, {"disk_size_gb": 50}, "asks for a 50 GB disk"),
-], ids=["pooled", "computers", "not-a-multi-env", "restores-state", "step-sandbox-type", "run-sandbox-type", "disk"])
+], ids=["pooled", "computers", "topology", "not-a-multi-env", "restores-state", "step-sandbox-type", "run-sandbox-type", "disk"])
 @pytest.mark.asyncio
 async def test_a_slot_the_step_cannot_take_is_refused_before_anything_deploys(case, overrides, step, refusal):
     env = _slot_env(case)

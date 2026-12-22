@@ -26,6 +26,7 @@ from .profile import (
     PROFILE_KEY,
     PROFILE_VERSION,
     RAW_ARGUMENTS,
+    REASONING_JOIN,
     RESULT_STATUSES,
     SCHEMA_VERSION,
     SUMMARY_WRITERS,
@@ -734,7 +735,7 @@ def _step_json(step: _Step, linked: set[str]) -> str:
     out["message"] = _message(step.parts)
     texts = [block["text"] for block in step.reasoning if block.get("text")]
     if agentic and texts and step.llm_call_count != 0:
-        out["reasoning_content"] = _JOIN.join(texts)
+        out["reasoning_content"] = REASONING_JOIN.join(texts)
     if agentic and step.calls:
         calls = []
         for call in step.calls:

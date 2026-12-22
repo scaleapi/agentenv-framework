@@ -25,7 +25,7 @@ from agent_env.env.env import Env
 from agent_env.env.envs.computer.app_env import ComputerAppEnv
 from agent_env.env.envs.computer.driver_env import ComputerDriverEnv
 from agent_env.env.envs.computer.env import ComputerEnv
-from agent_env.env.envs.computer.utils import boot, composer, gate, omarchy_disk, thin_disk
+from agent_env.env.envs.computer.utils import boot, composer, gate, omarchy_disk, pinned, thin_disk
 from agent_env.env.envs.computer.utils.composer import Composing
 from agent_env.env.envs.computer.utils.install import Install, OmarchyInstall, Service, installs
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
@@ -386,7 +386,7 @@ def test_omarchys_image_is_fetched_into_the_cache_once_and_refused_unless_its_sh
         fetched.append(url)
         return io.BytesIO(body)
 
-    monkeypatch.setattr(omarchy_disk.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(pinned.urllib.request, "urlopen", urlopen)
     right = DiskSource(url="https://example.com/omarchy.qcow2", sha256=hashlib.sha256(body).hexdigest())
     wrong = DiskSource(url="https://example.com/other.qcow2", sha256="00" * 32)
 

@@ -57,12 +57,26 @@ class Machine:
     args: tuple[str, ...] = ()
 
 
+#: The longest image name Docker mounts: it names the mount's folder by the hex of ``<64-hex id>,src=<name>,dst=/disk``,
+#: which a file name holds to 255 bytes, so a ref of the image store's, with its key's tag and a digest, doesn't fit.
+MOUNTABLE_NAME = 48
+SHORT_NAME = "agentenv-disk:"
+
+
 async def machine_for(disk: str) -> Machine:
     if await asyncio.to_thread(mounts_images):
         folder = PurePosixPath(DISK_FILE).parent
+        source = disk if len(disk) <= MOUNTABLE_NAME else await asyncio.to_thread(_short_name, disk)
         return Machine(await asyncio.to_thread(launcher),
-                       ("--mount", f"type=image,source={disk},target=/{folder},image-subpath={folder}"))
+                       ("--mount", f"type=image,source={source},target=/{folder},image-subpath={folder}"))
     return Machine(await machine_image(disk))
+
+
+def _short_name(disk: str) -> str:
+    """``disk``, pulled already, tagged in this machine's Docker by a name Docker can mount, one for each ref."""
+    name = SHORT_NAME + hashlib.sha256(disk.encode()).hexdigest()[:MOUNTABLE_NAME - len(SHORT_NAME)]
+    docker("tag", disk, name)
+    return name
 
 
 def mounts_images() -> bool:

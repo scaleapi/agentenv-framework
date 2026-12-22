@@ -29,6 +29,8 @@ from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunStatus
 from agent_env.config import get_config
 from agent_env.config.runtime import Config
+from agent_env.eval.instance_store import EVAL_INSTANCES_COLLECTION, EVAL_SLOTS_COLLECTION
+from agent_env.store import Filter
 from agent_env.env.env import DeployedEnv
 from agent_env.task import EpisodeError, EpisodeSpec, Task
 from agent_env.task.teardown import TeardownReport
@@ -225,6 +227,17 @@ async def test_the_run_waits_at_an_outside_turn_and_carries_on_as_soon_as_it_end
         ("turn", "Add a crate.", "Added a crate.")]
     assert [(agent["agent_name"], agent["sandbox_id"]) for agent in record.context["deployed_agents"]] == [
         ("alice", None)]
+
+
+@pytest.mark.asyncio
+async def test_an_episode_as_training_plays_it_creates_no_eval_instance(teardowns):
+    """An episode is played for training, never as an eval: it records its run, and no eval instance or slot."""
+    episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
+    await (await episode.next_turn()).end("Added a crate.")
+    assert await episode.result() == {"replies": 1.0}
+    docs = get_config().get_document_store()
+    assert Task.get_instance(episode.id).status == "completed"
+    assert (docs.count(EVAL_INSTANCES_COLLECTION, Filter()), docs.count(EVAL_SLOTS_COLLECTION, Filter())) == (0, 0)
 
 
 ITEMS_MCP, PANTRY_MCP = "http://127.0.0.1:20031/items/mcp", "http://127.0.0.1:20031/pantry/mcp"
@@ -845,6 +858,31 @@ async def test_recorded_model_calls_are_held_to_the_calls_that_run(teardowns, mo
     assert json.loads(stored[-1]["attributes"]["gen_ai.prompt"]) == {
         "prompt": "Add a crate.", "system_prompt": "You keep the items."}
     assert stored[-1]["attributes"]["gen_ai.request.model"] == "qwen"
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_prescribes_atif_stores_each_turn_of_the_proxy_as_its_atif_copy(teardowns, monkeypatch):
+    monkeypatch.setattr(Config, "get_trajectory_formats", lambda self: ("atif/1",))
+    _tool_sessions(monkeypatch, {ITEMS_MCP: ["items_add_item"]})
+    episode = await _spec(ITEMS, ALICE, TURN, REPLIES).start()
+    turn = await episode.next_turn()
+
+    async with turn.tools() as tools:
+        await turn.record_model_call(ADD_A_CRATE, model="qwen", usage={"prompt_tokens": 9, "completion_tokens": 4})
+        await tools.call("items_add_item", {"name": "crate"})
+    await turn.record_model_call("Added a crate.", model="qwen")
+    await turn.end("Added a crate.")
+    assert await episode.result() == {"replies": 1.0}
+
+    [response] = Task.get_instance(episode.id).context["prompt_responses"]
+    [copy] = response["target_agent_per_turn_trajectories"]
+    assert (copy["format"], copy["atif"]["status"]) == ("atif/1", "valid")
+    document = json.loads(get_config().get_object_store().get(copy["atif"]["url"]))
+    agent = [step for step in document["steps"] if step["source"] == "agent"]
+    assert [(step["model_name"], step["message"], [call["tool_call_id"] for call in step.get("tool_calls") or ()])
+            for step in agent] == [("qwen", "Adding one.", ["c1"]), ("qwen", "Added a crate.", [])]
+    [result] = agent[0]["observation"]["results"]
+    assert result["source_call_id"] == "c1" and result["content"].startswith("items_add_item on ")
 
 
 @pytest.mark.asyncio

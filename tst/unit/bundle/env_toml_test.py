@@ -276,6 +276,9 @@ def _website(name, toml=""):
       "envs/x/env.toml": 'type = "multi"\nwebsite_envs = ["a", "b"]\n'},
      "envs/x: website_envs: names claimed twice: 'shop.test' (website_envs[1]) overlaps 'shop.test' (website_envs[0]); "
      "each site of a multi needs names of its own"),
+    ({**_mcp("a", "shell"), **_mcp("b", "github"),
+      "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["a", "b"]\n[topology.segments]\ndev = ["shell", "gitlab"]\n'},
+     "envs/x: topology.segments.dev: the env has no server or site named 'gitlab' (the website browser is @browser)"),
     ({"envs/x/env.toml": 'type = "gateway_server"\n'},
      "envs/x: a gateway_server env isn't written from a bundle: config names the one every deploy uses "
      "(default_gateway_env_id), and a run builds it when it's missing"),
@@ -286,7 +289,7 @@ def _website(name, toml=""):
         "name-with-a-space", "reserved-name",
         "website-on-server", "website-bad-domain", "website-bad-ready-timeout", "website-bad-shm",
         "build-args", "multi-without-envs", "multi-name", "multi-wrong-child", "multi-same-names",
-        "multi-same-container", "multi-same-domain",
+        "multi-same-container", "multi-same-domain", "multi-segment-names-no-child",
         "gateway", "service-db"])
 def test_an_env_toml_that_cant_be_written_is_refused_before_any_write(bundle_dir, files, problem):
     _store_image("base")
@@ -327,6 +330,33 @@ def test_a_plugin_provider_multi_with_an_mcp_server_and_a_website_of_one_name_is
         "envs/x: env_provider_type 'one_card_test' gives a multi one env card, so it can't tell an MCP server and a "
         "website apart by name, and both are named 'shop'; rename one",)
     assert not local_store().path.exists()
+
+
+def test_a_plugin_provider_multi_that_sets_segments_is_refused_before_any_write(bundle_dir, monkeypatch):
+    real = env_provider_module._env_provider_class
+    providers = lambda name: _OneCard if name == "one_card_test" else real(name)
+    for module in (env_provider_module, authoring_module, plan_module):
+        monkeypatch.setattr(module, "_env_provider_class", providers)
+    _bundle(bundle_dir, {**_mcp("a", "shell"), **_mcp("b", "github"), "envs/x/env.toml":
+                         'type = "multi"\nmcp_server_envs = ["a", "b"]\nenv_provider_type = "one_card_test"\n'
+                         '[topology.segments]\ndev = ["shell", "github"]\n'}, "x")
+
+    assert _problems(bundle_dir) == (
+        "envs/x: env_provider_type 'one_card_test' doesn't support the segments the env's topology sets",)
+    assert not local_store().path.exists()
+
+
+@pytest.mark.parametrize("provider", ["", 'env_provider_type = "one_card_test"\n'], ids=["gateway", "plugin"])
+def test_a_topology_of_the_wrong_shape_is_reported_once(bundle_dir, monkeypatch, provider):
+    real = env_provider_module._env_provider_class
+    providers = lambda name: _OneCard if name == "one_card_test" else real(name)
+    for module in (env_provider_module, authoring_module, plan_module):
+        monkeypatch.setattr(module, "_env_provider_class", providers)
+    _bundle(bundle_dir, {**_mcp("a", "shell"), "envs/x/env.toml":
+                         f'type = "multi"\nmcp_server_envs = ["a"]\n{provider}[topology.segments]\ndev = ["@nope"]\n'}, "x")
+
+    (problem,) = _problems(bundle_dir)
+    assert "there is no group @nope" in problem
 
 
 def test_a_multi_naming_a_store_env_of_another_type_is_refused(bundle_dir):

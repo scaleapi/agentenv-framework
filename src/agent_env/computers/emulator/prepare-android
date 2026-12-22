@@ -1,0 +1,137 @@
+#!/bin/bash
+# prepare-android: the device of an emulator computer booted once in the launcher, on KVM, and readied for every deploy
+# to start from: awake, unlocked and upright, its build settings applied and its APKs installed, all kept in the AVD's
+# user data. Run with:
+#   /base      the base layer (sdk/, lib/), read-only
+#   /work/avd  the composed layer's AVD, written in place: the user data it boots on lands beside config.ini
+#   /work/apks the APKs to install, in the order their names sort
+#   /signing   apksigner (build-tools/) and the Java it runs on (java/), read-only
+# and GPU, CPUS and MEMORY_MB the emulator boots with, a deploy's own. ANIMATIONS (true/false) and LOCALE (a BCP 47 tag,
+# or empty) are the computer's build settings. With SNAPSHOT, the device readied is saved as the AVD's snapshot of that
+# name, which launch-android boots from, on the hardware it was saved on, else cold.
+set -euo pipefail
+
+sdk=/base/sdk
+adb=$sdk/platform-tools/adb
+serial="emulator-5554"
+# How long Android may take to boot, and the device to power off, polled every 0.2 s.
+boot_wait_s=360
+power_off_wait_s=120
+# How long Android may take to list a keyboard just installed.
+keyboard_wait_s=30
+home=$(mktemp -d)
+export HOME=$home ANDROID_SDK_ROOT=$sdk ANDROID_HOME=$sdk ANDROID_USER_HOME=$home ANDROID_EMULATOR_HOME=$home \
+    ANDROID_AVD_HOME=$home/avds XDG_RUNTIME_DIR=$home ADB_SERVER_SOCKET=localfilesystem:$home/adb.sock \
+    LD_LIBRARY_PATH=/base/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+mkdir -p "$ANDROID_AVD_HOME"
+printf 'avd.ini.encoding=UTF-8\npath=/work/avd\n' > "$ANDROID_AVD_HOME/agentenv.ini"
+"$adb" keygen "$home/adbkey" >/dev/null
+
+"$sdk/emulator/emulator" -avd agentenv -no-window -no-audio -no-boot-anim -accel on -gpu "$GPU" -cores "$CPUS" \
+    -memory "$MEMORY_MB" -grpc 8554 -no-snapshot-load -no-snapshot-save &
+emulator=$!
+trap 'kill "$emulator" 2>/dev/null || true; "$adb" kill-server >/dev/null 2>&1 || true' EXIT
+
+# adb finds the emulator only as its server starts (see launch-android), so it starts once the console listens.
+until (exec 3<>/dev/tcp/127.0.0.1/5555) 2>/dev/null; do
+    kill -0 "$emulator" 2>/dev/null || { echo "prepare-android: the emulator exited before it listened" >&2; exit 1; }
+    sleep 0.2
+done
+"$adb" start-server >/dev/null
+
+# booted: Android has finished booting, within boot_wait_s, else the device is refused.
+booted() {
+    for _ in $(seq $((boot_wait_s * 5))); do
+        kill -0 "$emulator" 2>/dev/null || { echo "prepare-android: the emulator exited while booting" >&2; exit 1; }
+        [ "$("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] &&
+            [ "$("$adb" -s "$serial" shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r')" = stopped ] && return 0
+        sleep 0.2
+    done
+    echo "prepare-android: Android didn't finish booting within $boot_wait_s s" >&2
+    exit 1
+}
+booted
+echo "prepare-android: booted" >&2
+
+# Kept in the user data, so every deploy starts awake and unlocked.
+"$adb" -s "$serial" shell svc power stayon true
+"$adb" -s "$serial" shell settings put system screen_off_timeout 2147483647
+"$adb" -s "$serial" shell locksettings set-disabled true
+
+if [ "${ANIMATIONS:-true}" = false ]; then
+    for scale in window_animation_scale transition_animation_scale animator_duration_scale; do
+        "$adb" -s "$serial" shell settings put global "$scale" 0
+    done
+fi
+current=$("$adb" -s "$serial" shell getprop persist.sys.locale | tr -d '\r')
+[ -n "$current" ] || current=$("$adb" -s "$serial" shell getprop ro.product.locale | tr -d '\r')
+if [ -n "${LOCALE:-}" ] && [ "$LOCALE" != "$current" ]; then
+    # The locale is read as the system starts: set, then the framework restarted, then booted again.
+    "$adb" -s "$serial" root >/dev/null
+    "$adb" -s "$serial" wait-for-device
+    "$adb" -s "$serial" shell setprop persist.sys.locale "$LOCALE"
+    "$adb" -s "$serial" shell setprop ctl.restart zygote
+    sleep 2
+    booted
+    "$adb" -s "$serial" unroot >/dev/null 2>&1 || true
+    "$adb" -s "$serial" wait-for-device
+    booted
+fi
+# Android installs only signed APKs: an unsigned one is signed first, with a key made for this build alone.
+export JAVA_HOME=/signing/java PATH=/signing/java/bin:$PATH
+apksigner=/signing/build-tools/apksigner
+key=$home/signing-key
+mkdir -p "$home/signed"
+for apk in /work/apks/*.apk; do
+    [ -e "$apk" ] || continue
+    if ! "$apksigner" verify "$apk" >/dev/null 2>&1; then
+        echo "prepare-android: signing $(basename "$apk")" >&2
+        [ -s "$key" ] || keytool -genkeypair -storetype PKCS12 -keystore "$key" -storepass android -alias agentenv \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname CN=agentenv -noprompt 2>/dev/null
+        "$apksigner" sign --ks "$key" --ks-pass pass:android --out "$home/signed/$(basename "$apk")" "$apk"
+        apk=$home/signed/$(basename "$apk")
+    fi
+    echo "prepare-android: installing $(basename "$apk")" >&2
+    "$adb" -s "$serial" install -r -g "$apk" >/dev/null
+done
+
+if "$adb" -s "$serial" shell pm path dev.agentenv.helper >/dev/null 2>&1; then
+    echo "prepare-android: selecting the helper keyboard" >&2
+    # Android lists a keyboard some seconds after its install returns; until then it refuses to enable it.
+    for _ in $(seq $((keyboard_wait_s * 5))); do
+        "$adb" -s "$serial" shell ime list -a -s | tr -d '\r' | grep -qx dev.agentenv.helper/.HelperIme && break
+        sleep 0.2
+    done
+    # Their messages are kept: a failure is shown with what Android said.
+    "$adb" -s "$serial" shell ime enable dev.agentenv.helper/.HelperIme
+    "$adb" -s "$serial" shell ime set dev.agentenv.helper/.HelperIme
+fi
+
+if [ -n "${SNAPSHOT:-}" ]; then
+    # RAM and disks as they are now; the power-off below changes only the user data a cold boot starts from.
+    "$adb" -s "$serial" emu avd snapshot save "$SNAPSHOT"
+fi
+
+# Powered off, not killed: Android writes its settings out after a delay, so only a shutdown leaves the user data with
+# all of it. The emulator exits as the device powers off.
+"$adb" -s "$serial" shell reboot -p >/dev/null 2>&1 || true
+for _ in $(seq $((power_off_wait_s * 5))); do
+    kill -0 "$emulator" 2>/dev/null || break
+    sleep 0.2
+done
+if kill -0 "$emulator" 2>/dev/null; then
+    echo "prepare-android: the device didn't power off within $power_off_wait_s s" >&2
+    exit 1
+fi
+wait "$emulator" || true
+trap - EXIT
+"$adb" kill-server >/dev/null 2>&1 || true
+if [ -n "${SNAPSHOT:-}" ] && [ ! -d "/work/avd/snapshots/$SNAPSHOT" ]; then
+    echo "prepare-android: the emulator saved no snapshot $SNAPSHOT" >&2
+    exit 1
+fi
+find /work/avd -name '*.lock' -exec rm -rf {} +
+# The emulator writes its files for their owner alone; the image keeps them as root's, and launch-android, which runs as
+# another user, copies them from there.
+chmod -R a+rX /work/avd
+echo "prepare-android: ready" >&2

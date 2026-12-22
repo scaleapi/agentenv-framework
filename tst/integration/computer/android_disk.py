@@ -4,31 +4,25 @@ with a Pixel-6-sized AVD and a stand-in service beside it, which writes its envi
 
 import fcntl
 import hashlib
-import http.client
 import json
 import os
 import shutil
-import stat
 import subprocess
 import tarfile
 import tempfile
-import time
-import urllib.error
-import urllib.request
-import zipfile
 from pathlib import Path
 
 from agent_env.config.paths import cache_root
+from agent_env.env.envs.computer.utils.android_emulator import (layout, libraries, library_path, sdk_path,
+                                                                unpack_deb, unzip)
+from agent_env.env.envs.computer.utils.pinned import fetched
 from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
+from tst.util.docker_cli import docker_cli
 
 SDK = "https://dl.google.com/android/repository/"
-DEBS = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/"
 UBUNTU = "public.ecr.aws/docker/library/ubuntu:24.04@sha256:24737cef17f4e22b1977df7d9a05e77c4e28b7da5b8911f8d8ccda136bf3573c"
 UV = "ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336"
 PROTOCOL = Path(__file__).resolve().parents[3] / "packages" / "agentenv-protocol"
-#: Tries of each download; a 5xx or a dropped connection is tried again after the wait, doubling each time.
-DOWNLOAD_TRIES = 4
-DOWNLOAD_FIRST_WAIT_SECONDS = 5
 
 #: (url, sha256, where it unpacks under base/sdk).
 ZIPS = [
@@ -38,22 +32,6 @@ ZIPS = [
      "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1", ""),
     (f"{SDK}sys-img/google_apis/x86_64-33_r17.zip",
      "0455f853dcaf23e89b44f810e4b6391e8ef356326ec0e6c25b7f3f9de9ff5659", "system-images/android-33/google_apis"),
-]
-
-#: libX11, libX11-xcb, which the emulator opens as it starts, and what they need beyond the launcher image.
-LIBRARIES = [
-    (f"{DEBS}libx/libx11/libx11-6_1.8.7-1ubuntu0.1_amd64.deb",
-     "9102f73477081a9a57994c80587ca9760341f644ed51bdfa46f2248083d418b3"),
-    (f"{DEBS}libx/libx11/libx11-xcb1_1.8.7-1ubuntu0.1_amd64.deb",
-     "5ce7093e58aaaf753ed0904351a4e07f209e0c282ee8ef4f5f7988d0b40dccc1"),
-    (f"{DEBS}libx/libxcb/libxcb1_1.15-1ubuntu2_amd64.deb",
-     "e1c6611d11ad7398326f1bf028afc34c3b14c51d917a3426b966ed4b9687fa58"),
-    (f"{DEBS}libx/libxau/libxau6_1.0.9-1build6_amd64.deb",
-     "e40d29f1d1a62393bacaedebe0da3d9006084152a9f7e5e029293f08ce1c5c80"),
-    (f"{DEBS}libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu6_amd64.deb",
-     "bcd336fce11ce2a45f34d0f95e6980af22529f22147e8f98c156e5cee8ee42bb"),
-    (f"{DEBS}libb/libbsd/libbsd0_0.12.1-1build1.1_amd64.deb",
-     "f3857b0863ac5cfd4263e9bf6cfb1d4be88d5321e4070d5bc2b62b0949e6c86f"),
 ]
 
 AVD_CONFIG = """\
@@ -105,7 +83,7 @@ RUN --mount=from=protocol,target=/protocol,rw uv pip install --python /python/bi
 
 def android_disk(launcher: str) -> Path:
     """The packed folder, its libraries unpacked with ``launcher``'s dpkg-deb."""
-    key = hashlib.sha256(json.dumps([ZIPS, LIBRARIES, AVD_CONFIG, STAND_IN]).encode()).hexdigest()[:16]
+    key = hashlib.sha256(json.dumps([ZIPS, libraries(), AVD_CONFIG, STAND_IN, layout()]).encode()).hexdigest()[:16]
     root = cache_root() / "android-disk"
     disk = root / key
     root.mkdir(parents=True, exist_ok=True)
@@ -117,9 +95,9 @@ def android_disk(launcher: str) -> Path:
         shutil.rmtree(work, ignore_errors=True)
         sdk, lib = work / "base" / "sdk", work / "base" / "lib"
         for url, sha256, under in ZIPS:
-            _unzip(_download(url, sha256, root / "downloads"), sdk / under)
-        for url, sha256 in LIBRARIES:
-            _unpack_deb(_download(url, sha256, root / "downloads"), lib, launcher)
+            unzip(fetched(url, sha256, sdk_path(sha256), print), sdk / under)
+        for url, sha256 in libraries():
+            unpack_deb(fetched(url, sha256, library_path(sha256), print), lib, launcher)
         (work / "composed" / "avd").mkdir(parents=True)
         (work / "composed" / "avd" / "config.ini").write_text(AVD_CONFIG)
         beside = work / "composed" / "beside"
@@ -127,6 +105,7 @@ def android_disk(launcher: str) -> Path:
         (beside / "stand-in").write_text(STAND_IN)
         (beside / "stand-in").chmod(0o755)
         (beside / "services").write_text("./stand-in\n")
+        (work / "composed" / "layout.json").write_text(json.dumps(layout()))
         (work / "guest").write_text("android")
         os.replace(work, disk)
         return disk
@@ -180,9 +159,8 @@ def _as_root(member: tarfile.TarInfo) -> tarfile.TarInfo:
 
 def _image(tag: str, dockerfile: str, context: Path, *args: str) -> str:
     if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode:
-        built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
-                                f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context)],
-                               input=dockerfile, text=True, capture_output=True)
+        built = docker_cli("build", "--platform", "linux/amd64", "-q", "-t", tag, "--label",
+                           f"{SOURCES_LABEL}={tag}", *args, "-f", "-", str(context), input=dockerfile)
         if built.returncode:
             raise RuntimeError(f"building {tag} failed:\n{built.stderr}")
     return tag
@@ -201,63 +179,3 @@ def _protocol_digest() -> str:
             digest.update(str(path.relative_to(PROTOCOL)).encode())
             digest.update(path.read_bytes())
     return digest.hexdigest()
-
-
-def _download(url: str, sha256: str, folder: Path) -> Path:
-    path = folder / f"{sha256[:16]}-{url.rsplit('/', 1)[1]}"
-    if path.exists():
-        return path
-    folder.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(f"{path.name}.part")
-    for attempt in range(DOWNLOAD_TRIES):
-        try:
-            got = _fetch(url, part)
-            break
-        except (OSError, http.client.HTTPException) as e:
-            if attempt == DOWNLOAD_TRIES - 1 or isinstance(e, urllib.error.HTTPError) and e.code < 500:
-                raise
-            time.sleep(DOWNLOAD_FIRST_WAIT_SECONDS * 2 ** attempt)
-    if got != sha256:
-        part.unlink()
-        raise RuntimeError(f"{url} has sha256 {got}, not the pinned {sha256}")
-    os.replace(part, path)
-    return path
-
-
-def _fetch(url: str, part: Path) -> str:
-    """``url`` written to ``part``, over anything an earlier try left there; its sha256. A body cut short raises, as
-    ``read`` alone returns what came."""
-    digest = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=60) as response, part.open("wb") as out:
-        while chunk := response.read(1 << 20):
-            digest.update(chunk)
-            out.write(chunk)
-        if response.length:
-            raise ConnectionError(f"{url} ended {response.length} bytes short of its Content-Length")
-    return digest.hexdigest()
-
-
-def _unzip(archive: Path, into: Path) -> None:
-    """``archive`` unzipped into ``into``, keeping its files' modes and symlinks, which zipfile alone drops."""
-    with zipfile.ZipFile(archive) as zipped:
-        for member in zipped.infolist():
-            target = into / member.filename
-            mode = member.external_attr >> 16
-            if member.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif stat.S_ISLNK(mode):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.symlink_to(zipped.read(member).decode())
-            else:
-                zipped.extract(member, into)
-                if mode & 0o777:
-                    target.chmod(mode & 0o777)
-
-
-def _unpack_deb(deb: Path, lib: Path, launcher: str) -> None:
-    """``deb``'s shared libraries, in its usr/lib/x86_64-linux-gnu, copied into ``lib``."""
-    lib.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-                    "-v", f"{deb.parent}:/debs:ro", "-v", f"{lib}:/lib-out", "--entrypoint", "sh", launcher, "-c",
-                    f'd=$(mktemp -d) && dpkg-deb -x "/debs/{deb.name}" "$d" && cp -a "$d"/usr/lib/x86_64-linux-gnu/. /lib-out/'],
-                   check=True, capture_output=True, text=True)

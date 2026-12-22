@@ -1,0 +1,258 @@
+{
+ "scenario": "messages",
+ "model": "anthropic/claude-haiku-4-5",
+ "turns": [
+  {
+   "turn": {
+    "index": 6,
+    "context_id": "ctx-proxy-messages",
+    "task_id": "dfeab7c1-7460-41bf-bab1-ee0c1eccbf83",
+    "message_id": "9349fc0c2e3c4d1086065208901f3139",
+    "agent_name": "agentenv-proxy",
+    "agent_version": "1.0.0",
+    "started_at": "2026-12-18T18:14:05.850639Z",
+    "inbound": [
+     "Create hello.py that prints the sum of the integers 1 to 100, run it with python3 using the bash tool, and reply with only the number it prints."
+    ],
+    "state": "completed",
+    "final": [
+     "5050"
+    ],
+    "ended_at": "2026-12-18T18:14:08.163836Z"
+   },
+   "native": [
+    {
+     "name": "chat",
+     "start_time": "2026-12-18T18:14:05.850762+00:00",
+     "end_time": "2026-12-18T18:14:07.585312+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.request.model": "anthropic/claude-haiku-4-5",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"thinking\", \"thinking\": \"The user wants me to:\\n1. Create a file called hello.py that prints the sum of integers 1 to 100\\n2. Run it with python3 using bash\\n3. Reply with only the number it prints\\n\\nLet me first create the file, then run it.\\n\\nThe sum of integers from 1 to 100 is 100*101/2 = 5050.\\n\\nI'll create the file first, then run it.\", \"signature\": \"Ep8ECoQBCCQQAhgCKkBIMyB0VoliRZu3kCLOfeFcLHp47n9Ksa9rBcX1EDP/HHjqNKA8U0X8sCnaTnxjKAfMbDz3oBONeC088+DifhhIMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAe7vldkGEgwEAJMg6XMTkc6xSfUaDME3mrvcD6CdAWiXlyIwZELB0XEGDQXy9WQ0IPXwU1ii/x1KExZ37VHTagYyF7/pwqocOhXGsrOwNQPzRBbjKscCd9M2mnjADbO4D/qQ1Qb6Iqb5qAlJAdYjHCv7dYN2Qb5pwRy2IWTs98UKgqWBHQDJwcTBcW1OW8dzN7L/pw6BOXil6CbxHNRtha92ic9k6xc3uQpTansUAJ6ncdQIk57OrvPAf6CUBYhHF3jzNgNpV+UiDjPGETjyZaePfK/+xEmJsQm6ftYQPmgkQyzgIq7NJEcHJbAN8tELWcEOcvihzjUfRon402/nkqV8+i2LFglsbXlRRf2UJhfdGivvxeLg0sSptH5gSuHtXk+T3e/zHqYoClbEjyYLTtuErits1e3cQXRzSuCqgOmHr/2VjMigGUCPgNH2SWHNzTu8iRU5mhYB0NXpkuLMW/kIBKuq3U6Kf019UMYy2/p0YIbZxBMsJakSFcRtDwxPHCvH+1DgDwPJNnUV1Qtw5t7lb0v2U5JwOt5u9l4OGAE=\"}, {\"type\": \"tool_use\", \"id\": \"toolu_vrtx_016Fh9nCZEgamHfzkng9Ld1s\", \"name\": \"bash\", \"input\": {\"command\": \"cat > hello.py << 'EOF'\\nprint(sum(range(1, 101)))\\nEOF\\n\"}}, {\"type\": \"tool_use\", \"id\": \"toolu_vrtx_01ETXofdd2iGgDJTD2RvBCra\", \"name\": \"bash\", \"input\": {\"command\": \"python3 hello.py\"}}]}",
+      "gen_ai.usage.input_tokens": 648,
+      "gen_ai.usage.output_tokens": 221,
+      "agentenv.usage": "{\"input_tokens\": 648, \"output_tokens\": 221, \"total_tokens\": 869, \"cache_read_tokens\": 0, \"cache_write_tokens\": 0, \"input_includes_cache\": true, \"speed\": \"standard\", \"provider_details\": {\"cache_creation\": {\"ephemeral_5m_input_tokens\": 0, \"ephemeral_1h_input_tokens\": 0}}}"
+     }
+    },
+    {
+     "name": "bash",
+     "start_time": "2026-12-18T18:14:07.586511+00:00",
+     "end_time": "2026-12-18T18:14:07.638256+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.prompt": "{\"input\": {\"command\": \"cat > hello.py << 'EOF'\\nprint(sum(range(1, 101)))\\nEOF\\n\"}}",
+      "gen_ai.completion": "{\"output\": \"\", \"exit_code\": 0}",
+      "gen_ai.tool.call.id": "toolu_vrtx_016Fh9nCZEgamHfzkng9Ld1s",
+      "agentenv.tool.call.index": 0
+     }
+    },
+    {
+     "name": "bash",
+     "start_time": "2026-12-18T18:14:07.639574+00:00",
+     "end_time": "2026-12-18T18:14:07.691056+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.prompt": "{\"input\": {\"command\": \"python3 hello.py\"}}",
+      "gen_ai.completion": "{\"output\": \"5050\\n\", \"exit_code\": 0}",
+      "gen_ai.tool.call.id": "toolu_vrtx_01ETXofdd2iGgDJTD2RvBCra",
+      "agentenv.tool.call.index": 1
+     }
+    },
+    {
+     "name": "chat",
+     "start_time": "2026-12-18T18:14:07.691056+00:00",
+     "end_time": "2026-12-18T18:14:08.162699+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.request.model": "anthropic/claude-haiku-4-5",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"5050\"}]}",
+      "gen_ai.usage.input_tokens": 939,
+      "gen_ai.usage.output_tokens": 5,
+      "agentenv.usage": "{\"input_tokens\": 939, \"output_tokens\": 5, \"total_tokens\": 944, \"cache_read_tokens\": 0, \"cache_write_tokens\": 0, \"input_includes_cache\": true, \"speed\": \"standard\", \"provider_details\": {\"cache_creation\": {\"ephemeral_5m_input_tokens\": 0, \"ephemeral_1h_input_tokens\": 0}}}"
+     }
+    },
+    {
+     "name": "turn",
+     "start_time": "2026-12-18T18:14:05.850749+00:00",
+     "end_time": "2026-12-18T18:14:08.163503+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chain",
+      "gen_ai.request.model": "anthropic/claude-haiku-4-5",
+      "gen_ai.prompt": "{\"prompt\": \"Create hello.py that prints the sum of the integers 1 to 100, run it with python3 using the bash tool, and reply with only the number it prints.\", \"system_prompt\": null}",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"5050\"}]}"
+     }
+    }
+   ],
+   "aux": [],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 1587,
+    "output_tokens": 226,
+    "total_tokens": 1813,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "speed": "standard",
+    "models": [
+     {
+      "model": "anthropic/claude-haiku-4-5",
+      "calls": 2,
+      "input_tokens": 1587,
+      "output_tokens": 226,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 2,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+     }
+    }
+   }
+  },
+  {
+   "turn": {
+    "index": 7,
+    "context_id": "ctx-proxy-messages",
+    "task_id": "92217246-dcc8-4b92-bb13-68a1314bdd2f",
+    "message_id": "c752f2df20db435e81ab92b54955d058",
+    "agent_name": "agentenv-proxy",
+    "agent_version": "1.0.0",
+    "started_at": "2026-12-18T18:14:08.169064Z",
+    "inbound": [
+     "Now change it to sum 1 to 1000, run it again, and reply with only the number."
+    ],
+    "state": "completed",
+    "final": [
+     "500500"
+    ],
+    "ended_at": "2026-12-18T18:14:10.217186Z"
+   },
+   "native": [
+    {
+     "name": "chat",
+     "start_time": "2026-12-18T18:14:08.169176+00:00",
+     "end_time": "2026-12-18T18:14:09.641067+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.request.model": "anthropic/claude-haiku-4-5",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"thinking\", \"thinking\": \"The user wants me to modify hello.py to sum 1 to 1000 instead of 1 to 100, run it, and reply with only the number. I need to:\\n1. Update hello.py to sum 1 to 1000\\n2. Run it with python3\\n3. Reply with only the number printed\\n\\nLet me create the updated file and run it.\", \"signature\": \"EvIDCoQBCCQQAhgCKkD9oTtzKbVC4sLJxsKFRwEX2MH7cTtRZjP3XXWA7XAwF5a5yKtWrN97xPqUlj97RL06wuSxmdMbG/ExfXGsXKgKMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAfHvldkGEgxgUF/q1nsq9+onKlMaDButgiLdV8dbqQYg1iIwUqeU4ffszJLRbEtTsf7rYLTNv3nQdb3LSsHlnrBeIoAMTpKUOh+a0MGsxlVTGKKmKpoCvNJaMHh1z+O6yZWTsCPMIJyhodMb6jBgkDvxpOetTCGq9dhXydgidOIS/vEvRyZuzHFik3AZwvY3wNaBZPJZWFGFboPFHBvKA1tLcPL5ob8X8atU/tS0/R/+qAUzSNpGS7XwbZlJGBWDu+gmihC8Ij3JGgkEQo63IUVGifY3juiBNr+ZsPfKSXpUAGZvbV+11mJ8oMB1CZdeYYw7xJRHjiDcvteYc+gPP1YG5nSy4k8cCAK0L0djWvqrTDAd80nmeGGXNagiuvITBQEqWVwS+0GHPuXlrCPSWJ8DCKeX+eoGQrrZS0+P4OQkZIGR5MJK3RxhSBh7jE+1Ih0xwy02FgRGMYlNKlEaR/Pp2Tk2mdoRTKr3BhCFADLLGAE=\"}, {\"type\": \"tool_use\", \"id\": \"toolu_vrtx_01AZPyrdnd1VUEHbccRoMbvV\", \"name\": \"bash\", \"input\": {\"command\": \"cat > hello.py << 'EOF'\\nprint(sum(range(1, 1001)))\\nEOF\\n\"}}, {\"type\": \"tool_use\", \"id\": \"toolu_vrtx_016RcD5FJEtekrYSULryp9Px\", \"name\": \"bash\", \"input\": {\"command\": \"python3 hello.py\"}}]}",
+      "gen_ai.usage.input_tokens": 868,
+      "gen_ai.usage.output_tokens": 209,
+      "agentenv.usage": "{\"input_tokens\": 868, \"output_tokens\": 209, \"total_tokens\": 1077, \"cache_read_tokens\": 0, \"cache_write_tokens\": 0, \"input_includes_cache\": true, \"speed\": \"standard\", \"provider_details\": {\"cache_creation\": {\"ephemeral_5m_input_tokens\": 0, \"ephemeral_1h_input_tokens\": 0}}}"
+     }
+    },
+    {
+     "name": "bash",
+     "start_time": "2026-12-18T18:14:09.641931+00:00",
+     "end_time": "2026-12-18T18:14:09.693849+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.prompt": "{\"input\": {\"command\": \"cat > hello.py << 'EOF'\\nprint(sum(range(1, 1001)))\\nEOF\\n\"}}",
+      "gen_ai.completion": "{\"output\": \"\", \"exit_code\": 0}",
+      "gen_ai.tool.call.id": "toolu_vrtx_01AZPyrdnd1VUEHbccRoMbvV",
+      "agentenv.tool.call.index": 0
+     }
+    },
+    {
+     "name": "bash",
+     "start_time": "2026-12-18T18:14:09.694988+00:00",
+     "end_time": "2026-12-18T18:14:09.746605+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.prompt": "{\"input\": {\"command\": \"python3 hello.py\"}}",
+      "gen_ai.completion": "{\"output\": \"500500\\n\", \"exit_code\": 0}",
+      "gen_ai.tool.call.id": "toolu_vrtx_016RcD5FJEtekrYSULryp9Px",
+      "agentenv.tool.call.index": 1
+     }
+    },
+    {
+     "name": "chat",
+     "start_time": "2026-12-18T18:14:09.746605+00:00",
+     "end_time": "2026-12-18T18:14:10.216202+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.request.model": "anthropic/claude-haiku-4-5",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"500500\"}]}",
+      "gen_ai.usage.input_tokens": 1147,
+      "gen_ai.usage.output_tokens": 5,
+      "agentenv.usage": "{\"input_tokens\": 1147, \"output_tokens\": 5, \"total_tokens\": 1152, \"cache_read_tokens\": 0, \"cache_write_tokens\": 0, \"input_includes_cache\": true, \"speed\": \"standard\", \"provider_details\": {\"cache_creation\": {\"ephemeral_5m_input_tokens\": 0, \"ephemeral_1h_input_tokens\": 0}}}"
+     }
+    },
+    {
+     "name": "turn",
+     "start_time": "2026-12-18T18:14:08.169164+00:00",
+     "end_time": "2026-12-18T18:14:10.216987+00:00",
+     "status": {
+      "status_code": "OK"
+     },
+     "attributes": {
+      "gen_ai.operation.name": "chain",
+      "gen_ai.request.model": "anthropic/claude-haiku-4-5",
+      "gen_ai.prompt": "{\"prompt\": \"Now change it to sum 1 to 1000, run it again, and reply with only the number.\", \"system_prompt\": null}",
+      "gen_ai.completion": "{\"content\": [{\"type\": \"text\", \"text\": \"500500\"}]}"
+     }
+    }
+   ],
+   "aux": [],
+   "usage": {
+    "tool_call_count": 2,
+    "input_tokens": 2015,
+    "output_tokens": 214,
+    "total_tokens": 2229,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 0,
+    "input_includes_cache": true,
+    "speed": "standard",
+    "models": [
+     {
+      "model": "anthropic/claude-haiku-4-5",
+      "calls": 2,
+      "input_tokens": 2015,
+      "output_tokens": 214,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_includes_cache": true
+     }
+    ],
+    "provider_details": {
+     "model_calls": 2,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 0
+     }
+    }
+   }
+  }
+ ]
+}

@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 from agent_env.store import ImageStore
+from tst.util.docker_cli import docker_cli
 
 
 def image_ref_contains_repository_and_tag(store, repository):
@@ -61,7 +62,7 @@ CASES = [
 
 
 def _docker(*args, input=None):
-    result = subprocess.run(["docker", *args], input=input, text=True, capture_output=True)
+    result = docker_cli(*args, input=input)
     if result.returncode != 0:
         raise RuntimeError(f"docker {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout

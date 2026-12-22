@@ -75,7 +75,8 @@ INDEX_TEXT_CHARS = 400
 ARG_CHARS = 40
 ARGS_SHOWN = 6
 ACTION_CHARS = 240
-_DROPPED = frozenset({*BULKY_EVENT_FIELDS, "real_time", "real_elapsed_s", "user_sim_trajectory_urls"})
+_DROPPED = frozenset({*BULKY_EVENT_FIELDS, "real_time", "real_elapsed_s", "user_sim_trajectory_urls",
+                      "user_sim_trajectories"})
 # A tool whose name has one of these words reads; index.md lists every other call as a write action.
 _READS = re.compile(r"(?:^|_)(get|list|search|read|find|whoami|snapshot|view|query|lookup|fetch|navigate|wait|hover|"
                     r"resize|tabs|screenshot|console|network|time)(?:_|$)")

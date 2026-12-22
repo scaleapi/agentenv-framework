@@ -366,9 +366,10 @@ async def _deploy_into(slot: SharedBoxSlot, backend: _Backend, launched: dict | 
 
     if launched is not None:
         gp._launch = launch
-    topology = MagicMock(mcp_servers=[], website_configs=[], names_gateway_on_vm=False)
+    fronted = MagicMock(mcp_servers=[], website_configs=[], names_gateway_on_vm=False, segments=None,
+                        browser_apart=False)
     with patch("agent_env.providers.build_sandbox_provider", return_value=backend) as built, \
-         patch.object(env_gateway_provider, "_gateway_topology", return_value=topology), \
+         patch.object(env_gateway_provider, "_fronted", return_value=fronted), \
          patch("agent_env.providers.env_state.acquire_state_for_deploy", AsyncMock(return_value=None)), \
          patch("agent_env.env.env.Env.get"), patch("agent_env.config.get_config"):
         deployed = await gp.deploy(MagicMock(id="crm", version=1), MagicMock(name="the run's own provider"), slot=slot)

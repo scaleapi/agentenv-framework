@@ -15,7 +15,6 @@ import json
 import re
 import shutil
 import socket
-import subprocess
 import time
 import uuid
 
@@ -40,6 +39,7 @@ from agent_env.task_step.task_steps.snapshot_agent_state import SnapshotAgentSta
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util.a2a_test_agent import put_test_agent
 from tst.util.images import png
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -49,7 +49,7 @@ LIVE_STEPS = 4
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 def _free_port() -> int:
