@@ -157,3 +157,20 @@ async def test_the_model_key_a_runner_writes_into_user_overrides_reaches_neither
     assert grade["judge_calls"] and store.objects
     assert not any(MODEL_KEY.encode() in data for data in store.objects.values())
     assert MODEL_KEY not in json.dumps(grade, default=str)
+
+
+@pytest.mark.asyncio
+async def test_a_fact_holding_a_value_the_run_scrubs_is_redacted_before_it_is_cut(monkeypatch):
+    """A fact is cut at ``CONTEXT_FACT_MAX_CHARS``: the judge reads it from the run's metadata as stored, so a value
+    across the cut is redacted whole."""
+    _using(monkeypatch, _Store())
+    requests = _llm(monkeypatch)
+    secret = "sk-fact-0123456789abcdef"
+    context = _context({"agent_model": "m"})
+    context.scrub_registry.add(secret, "API_TOKEN")
+    context.metadata["script_results"] = {"note": "n" * (CONTEXT_FACT_MAX_CHARS - 9) + secret}
+
+    await _grade(_step(context_facts_for_judge={"note": "script_results.note"}), context)
+
+    prompts = json.dumps([r["messages"] for r in requests])
+    assert secret[:8] not in prompts and "n" * (CONTEXT_FACT_MAX_CHARS - 9) + "[redacte" in prompts

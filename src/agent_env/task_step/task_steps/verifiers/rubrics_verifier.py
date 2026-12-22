@@ -1354,7 +1354,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     e for e in (context.metadata.get(LOADED_FILE_UNIVERSES) or [])
                     if e.get("agent_name") == self.agent_name
                 ]
-            context_facts = (resolve_context_facts(self.context_facts_for_judge, context.metadata)
+            context_facts = (resolve_context_facts(self.context_facts_for_judge, context.scrub(context.metadata))
                              if self.context_facts_for_judge else [])
             image_blocks: list[dict] = []
             trajectory_inline: Optional[str] = None

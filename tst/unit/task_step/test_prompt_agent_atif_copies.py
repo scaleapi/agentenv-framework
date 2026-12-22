@@ -317,6 +317,28 @@ async def test_a_turn_whose_copy_and_native_trajectory_both_fail_has_none(monkey
 
 
 @pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_from_an_invalid_copys_reason_before_it_is_cut(monkeypatch, tmp_path,
+                                                                                                caplog):
+    run = _Run(monkeypatch, tmp_path)
+    secret = "sk-reason-0123456789"
+    key = "k" * (292 - len("error outside-key extra.")) + secret
+
+    def stray_key(answer: dict) -> dict:
+        answer["trajectory"]["extra"][key] = 1
+        return answer
+
+    run.wire.rewrite_atif = stray_key
+    context = run.context()
+    context.scrub_registry.add(secret, "API_TOKEN")
+
+    response = await run.execute(context)
+
+    [first, second] = _atifs(response)
+    assert first["reason"] == second["reason"] == "error outside-key extra." + key[:268] + "[redacte"
+    assert "is invalid" in caplog.text and secret[:8] not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_a_copy_that_fails_validation_is_stored_and_recorded_invalid_with_its_rules(monkeypatch, tmp_path):
     run = _Run(monkeypatch, tmp_path)
 

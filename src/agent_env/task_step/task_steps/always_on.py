@@ -930,8 +930,10 @@ class _Run:
 
     def _cut_off(self, limit: str, turn: str, error: str, stopped: Optional[str] = None) -> dict:
         """A turn (``turn``: "wake" or "nudge") ended at ``limit``: the wake ends there and the run goes on; the next
-        wake tells the agent (``cut_off_notice``)."""
-        entry = {"wake": self.wakes, "turn": turn, "limit": limit, "error": (error or "")[:TURN_ERROR_CHARS],
+        wake tells the agent (``cut_off_notice``). Its error is recorded with the run's scrubbed values redacted before
+        it is cut."""
+        entry = {"wake": self.wakes, "turn": turn, "limit": limit,
+                 "error": self.ctx.scrub(error or "")[:TURN_ERROR_CHARS],
                  **({"stopped": stopped} if stopped else {})}
         self.log("wake_cut_off", **entry)
         self.cut_offs.append(entry)
@@ -1821,9 +1823,10 @@ class _Run:
                             went_on: bool) -> None:
         """A failed agent turn, in the timeline (``turn_failed``) and the run's record (``failed_turns``): its wake,
         which turn, its error_type, error_code and message, and whether the run went on after it; one it went on from
-        is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``)."""
+        is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``). Its message is
+        recorded with the run's scrubbed values redacted before it is cut."""
         entry = {"wake": self.wakes, "turn": turn, "error_type": error_type, "error_code": error_code,
-                 "error": (error or "")[:TURN_ERROR_CHARS], "went_on": went_on}
+                 "error": self.ctx.scrub(error or "")[:TURN_ERROR_CHARS], "went_on": went_on}
         self.log("turn_failed", **entry, **({"in_a_row": self.failed_in_a_row} if error_type != INFRA_ERROR else {}))
         self.failed_turns.append(entry)
         if went_on:

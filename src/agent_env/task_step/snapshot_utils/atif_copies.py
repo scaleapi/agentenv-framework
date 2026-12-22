@@ -275,14 +275,14 @@ class AtifCopies:
         status = NEWER if newer else INVALID if errors else VALID
         if status == INVALID:
             logger.warning(f"agent '{self._agent.agent_name}': the atif/1 copy of task {task_id} is invalid "
-                           f"(continuing): {errors[0]}")
+                           f"(continuing): {scrub(str(errors[0]))}")
         steps = document.get("steps")
         last = steps[-1] if isinstance(steps, list) and steps and isinstance(steps[-1], Mapping) else {}
         adapter = root.get("adapter")
         return AtifRecord(
             url=url, task_id=task_id, through_step=last.get("step_id") if isinstance(last.get("step_id"), int) else None,
             status=status, rules=sorted({finding.rule for finding in errors}),
-            reason=str(errors[0])[:_REASON_CHARS] if errors else None, validator_version=_VALIDATOR_VERSION,
+            reason=scrub(str(errors[0]))[:_REASON_CHARS] if errors else None, validator_version=_VALIDATOR_VERSION,
             adapter_version=adapter.get("version") if isinstance(adapter, Mapping) else None,
             aux_url=aux_url, turn_context_url=turn_context_url,
         )
