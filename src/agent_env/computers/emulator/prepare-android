@@ -5,6 +5,7 @@
 #   /base      the base layer (sdk/, lib/), read-only
 #   /work/avd  the composed layer's AVD, written in place: the user data it boots on lands beside config.ini
 #   /work/apks the APKs to install, in the order their names sort
+#   /signing   apksigner (build-tools/) and the Java it runs on (java/), read-only
 # and GPU, CPUS and MEMORY_MB the emulator boots with, a deploy's own. ANIMATIONS (true/false) and LOCALE (a BCP 47 tag,
 # or empty) are the computer's build settings. With SNAPSHOT, the device readied is saved as the AVD's snapshot of that
 # name, which launch-android boots from, on the hardware it was saved on, else cold.
@@ -16,6 +17,8 @@ serial="emulator-5554"
 # How long Android may take to boot, and the device to power off, polled every 0.2 s.
 boot_wait_s=360
 power_off_wait_s=120
+# How long Android may take to list a keyboard just installed.
+keyboard_wait_s=30
 home=$(mktemp -d)
 export HOME=$home ANDROID_SDK_ROOT=$sdk ANDROID_HOME=$sdk ANDROID_USER_HOME=$home ANDROID_EMULATOR_HOME=$home \
     ANDROID_AVD_HOME=$home/avds XDG_RUNTIME_DIR=$home ADB_SERVER_SOCKET=localfilesystem:$home/adb.sock \
@@ -74,11 +77,35 @@ if [ -n "${LOCALE:-}" ] && [ "$LOCALE" != "$current" ]; then
     "$adb" -s "$serial" wait-for-device
     booted
 fi
+# Android installs only signed APKs: an unsigned one is signed first, with a key made for this build alone.
+export JAVA_HOME=/signing/java PATH=/signing/java/bin:$PATH
+apksigner=/signing/build-tools/apksigner
+key=$home/signing-key
+mkdir -p "$home/signed"
 for apk in /work/apks/*.apk; do
     [ -e "$apk" ] || continue
+    if ! "$apksigner" verify "$apk" >/dev/null 2>&1; then
+        echo "prepare-android: signing $(basename "$apk")" >&2
+        [ -s "$key" ] || keytool -genkeypair -storetype PKCS12 -keystore "$key" -storepass android -alias agentenv \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname CN=agentenv -noprompt 2>/dev/null
+        "$apksigner" sign --ks "$key" --ks-pass pass:android --out "$home/signed/$(basename "$apk")" "$apk"
+        apk=$home/signed/$(basename "$apk")
+    fi
     echo "prepare-android: installing $(basename "$apk")" >&2
     "$adb" -s "$serial" install -r -g "$apk" >/dev/null
 done
+
+if "$adb" -s "$serial" shell pm path dev.agentenv.helper >/dev/null 2>&1; then
+    echo "prepare-android: selecting the helper keyboard" >&2
+    # Android lists a keyboard some seconds after its install returns; until then it refuses to enable it.
+    for _ in $(seq $((keyboard_wait_s * 5))); do
+        "$adb" -s "$serial" shell ime list -a -s | tr -d '\r' | grep -qx dev.agentenv.helper/.HelperIme && break
+        sleep 0.2
+    done
+    # Their messages are kept: a failure is shown with what Android said.
+    "$adb" -s "$serial" shell ime enable dev.agentenv.helper/.HelperIme
+    "$adb" -s "$serial" shell ime set dev.agentenv.helper/.HelperIme
+fi
 
 if [ -n "${SNAPSHOT:-}" ]; then
     # RAM and disks as they are now; the power-off below changes only the user data a cold boot starts from.

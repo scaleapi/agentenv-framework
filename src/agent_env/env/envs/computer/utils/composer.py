@@ -334,6 +334,7 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
                                  install=layer.install.model_dump(mode="json"),
                                  emulator=emulator.model_dump(exclude={"sdk"}),
                                  prepare=builder.sha256_of(android_emulator.PREPARE),
+                                 signing=builder.sha256_of(android_emulator.SIGNING),
                                  size=[cpus, memory_mb], layout=android_emulator.LAYOUT_VERSION, form="emulator",
                                  arch=arch, format=FORMAT)
         _, _, pinned = _stored(env, key)
@@ -387,7 +388,7 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         android_emulator.prepared(
             root / "composed" / "avd", base_folder,
             [context / layer.folder / apk.path for apk in install.apks or []], Path(work) / "apks", launcher_image,
-            gpu=emulator.gpu, cpus=math.ceil(cpus), memory_mb=memory_mb, animations=settings.get("animations"),
+            signing=android_emulator.signing_tools(say), gpu=emulator.gpu, cpus=math.ceil(cpus), memory_mb=memory_mb, animations=settings.get("animations"),
             locale=settings.get("locale"), snapshot=android_emulator.SNAPSHOT if emulator.snapshot else None)
         attempt.stage = "push"
         image = registry.push(android_emulator.built(

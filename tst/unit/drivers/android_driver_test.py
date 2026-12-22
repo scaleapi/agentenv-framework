@@ -3,6 +3,7 @@ SurfaceFlinger and amd64, as the android-13 computer is, and installs as an Andr
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -21,8 +22,9 @@ FOLDER = Path(agent_env.__file__).parent / "drivers" / "envs" / "android"
 def bundle_dir(tmp_path, monkeypatch, local_stores, cli_routing):
     monkeypatch.setenv("HOME", str(tmp_path))
     root = tmp_path / "phones"
-    layout(root, {**{f"envs/android/{path.name}": path.read_text() for path in FOLDER.iterdir() if path.is_file()},
-                  "tasks/t.json": json.dumps([{"id": "agent", "type": "deploy_agent", "env_ids": ["android"]}])})
+    layout(root, {"tasks/t.json": json.dumps([{"id": "agent", "type": "deploy_agent", "env_ids": ["android"]}])})
+    # The whole folder, as the bundle ships it: its APKs, in their own folder, are binary.
+    shutil.copytree(FOLDER, root / "envs" / "android", ignore=shutil.ignore_patterns("__pycache__"))
     return root
 
 
