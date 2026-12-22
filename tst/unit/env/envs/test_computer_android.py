@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from agentenv_protocol.computer import DriverDeclaration
 from agentenv_protocol.computer.app import Download
 
+import agent_env
 from agent_env.artifact.artifacts.computer import ComputerArtifact, EmulatorSdk
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.env.env import Env
@@ -449,3 +450,27 @@ def test_the_device_is_readied_with_its_build_settings_and_its_apks_in_their_ord
     assert ["--device", "/dev/kvm"] == args[args.index("--device"):args.index("--device") + 2]
     assert sorted(path.read_bytes() for path in (tmp_path / "staged").iterdir()) == [b"app.apk", b"keyboard.apk"]
     assert sorted(path.name for path in (tmp_path / "staged").iterdir()) == ["000-keyboard.apk", "001-app.apk"]
+
+
+LAUNCH_ANDROID = Path(agent_env.__file__).parent / "computers" / "disk" / "linux" / "launcher" / "launch-android"
+
+
+def _launched(folder: Path, state: Path) -> subprocess.CompletedProcess:
+    """launch-android sourced as launch sources it, for the guest whose disk is in ``folder``, on a machine whose KVM
+    check passes, whatever this one has: ``[`` answers its ``-w /dev/kvm`` true and the rest as bash's builtin does."""
+    script = ('[() { builtin [ "$*" = "! -w /dev/kvm ]" ] && return 1; builtin [ "$@"; }\n'
+              f'disk={folder}/disk state={state}\n'
+              f'source {LAUNCH_ANDROID}\n')
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+
+def test_the_launcher_refuses_an_image_of_another_layout_naming_the_one_it_boots(tmp_path):
+    folder = tmp_path / "guest"
+    (folder / "base").mkdir(parents=True)
+    (folder / "composed").mkdir()
+    (folder / "composed" / "layout.json").write_text(json.dumps({"version": android_emulator.LAYOUT_VERSION + 1}))
+
+    ran = _launched(folder, tmp_path / "run")
+
+    assert ran.returncode == 2
+    assert f"this launcher boots v{android_emulator.LAYOUT_VERSION}:" in ran.stderr
