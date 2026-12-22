@@ -471,7 +471,8 @@ class VmSandbox(Sandbox):
         slot supplies can name and the slot's teardown removes. A tar.gz loads under that tag only, never the names its
         manifest lists; a pulled image is tagged from its digest. Registry logins go to a Docker config of this load's
         own, removed with it, so no other slot pulls with them. An image the box would build is refused, since a
-        build's RUN commands needn't run under gVisor or inside the walls."""
+        build's RUN commands needn't run under gVisor or inside the walls. When a load fails, the others still run to
+        their end before it raises, so the slot's teardown that follows finds every tag they made."""
         if not artifacts:
             return {}
         if problems := self.load_problems(artifacts):
@@ -493,11 +494,14 @@ class VmSandbox(Sandbox):
             docker = f"docker --config {shlex.quote(docker_config)}"
             registry = [artifact for artifact in unique.values() if not artifact.tar_gz_object_url]
             await self._log_in([artifact.pinned_name for artifact in registry], docker_config=docker_config)
-            await asyncio.gather(
+            loads = await asyncio.gather(
                 *(self._load_slot_tarball(artifact, tags[name]) for name, artifact in unique.items()
                   if artifact.tar_gz_object_url),
                 *(_pull_slot_image(self, artifact, docker, tags[artifact.image_name]) for artifact in registry),
+                return_exceptions=True,
             )
+        if failed := next((load for load in loads if isinstance(load, BaseException)), None):
+            raise failed
         return tags
 
     async def _load_slot_tarball(self, artifact, tag: str) -> None:

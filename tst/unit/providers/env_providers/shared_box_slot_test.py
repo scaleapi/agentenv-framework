@@ -353,7 +353,7 @@ class _Backend:
         self.closed += 1
 
 
-async def _deploy_into(slot: SharedBoxSlot, backend: _Backend, launched: dict | None = None):
+async def _deploy_into(slot: SharedBoxSlot, backend: _Backend, launched: dict | None = None, **deploy):
     """``EnvironmentGatewayProvider.deploy(slot=)`` of an env with no store. Given ``launched``, the gateway's launch
     is stood in for, and what it was asked for is kept there."""
     gp = EnvironmentGatewayProvider()
@@ -372,7 +372,8 @@ async def _deploy_into(slot: SharedBoxSlot, backend: _Backend, launched: dict | 
          patch.object(env_gateway_provider, "_fronted", return_value=fronted), \
          patch("agent_env.providers.env_state.acquire_state_for_deploy", AsyncMock(return_value=None)), \
          patch("agent_env.env.env.Env.get"), patch("agent_env.config.get_config"):
-        deployed = await gp.deploy(MagicMock(id="crm", version=1), MagicMock(name="the run's own provider"), slot=slot)
+        deployed = await gp.deploy(MagicMock(id="crm", version=1), MagicMock(name="the run's own provider"), slot=slot,
+                                   **deploy)
     built.assert_called_once_with(slot.sandbox_type)
     return deployed
 
@@ -391,6 +392,20 @@ async def test_deploying_into_a_slot_puts_the_stack_on_the_box_reattached_by_id_
     assert StackLayout.from_record(deployed.stack_layout) == SLOT_1
     assert deployed.slot_claim == {"box_id": "box-1", "claim": "claim-1"}
     assert backend.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slot_deploy_asking_for_a_disk_the_box_doesnt_give_is_refused_before_the_box_is_reached():
+    backend = _Backend(_box())
+
+    fronted = MagicMock(mcp_servers=[], website_configs=[], segments=None)
+    with patch("agent_env.providers.build_sandbox_provider", return_value=backend) as built, \
+            patch.object(env_gateway_provider, "_fronted", return_value=fronted), \
+            pytest.raises(SlotRefused, match="50 GB disk"):
+        await EnvironmentGatewayProvider().deploy(MagicMock(id="crm", version=1), MagicMock(), slot=SLOT,
+                                                  disk_size_gb=50)
+    built.assert_not_called()
+    assert backend.asked == []
 
 
 @pytest.mark.asyncio

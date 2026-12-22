@@ -84,6 +84,7 @@ from agent_env.providers.env_providers.slot_compose import (
     slot_resolv_conf,
 )
 from agent_env.providers.env_providers.shared_box_slot import (
+    SLOT_DISK_SIZE_GB,
     ClaimRefused,
     SharedBoxSlot,
     SlotRefused,
@@ -836,6 +837,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                         or _segment_problems(fronted)):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         segments = not env_topology.is_default(fronted.segments)
+        if slot is not None and disk_size_gb != SLOT_DISK_SIZE_GB:
+            raise SlotRefused(f"Can't deploy {env.id!r} into a slot with a {disk_size_gb} GB disk: a slot shares its "
+                              f"box's disk, so only a deploy with the default {SLOT_DISK_SIZE_GB} GB goes into one")
         if slot is not None and segments:
             raise SlotRefused(f"Can't deploy {env.id!r} into a slot: a slot has subnets only for the built-in env and "
                               f"sites segments, not {sorted(env_topology.named_segments(fronted.segments))}")

@@ -3,6 +3,7 @@ can name, and never builds or leaves a registry login behind."""
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import io
 import json
@@ -154,6 +155,25 @@ async def test_a_tarball_that_could_slip_docker_load_another_manifest_is_refused
 
     with pytest.raises(RuntimeError, match="link|regular file"):
         await box.load_slot_images([_tarball_image(tarball)], SLOT)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_load_raises_only_once_every_other_load_has_ended(tmp_path, monkeypatch):
+    box = _BoxOnThisMachine(tmp_path)
+    ended = []
+
+    async def load(artifact, tag):
+        if artifact.image_name == "broken:latest":
+            raise RuntimeError("load failed")
+        await asyncio.sleep(0.05)
+        ended.append(tag)
+
+    monkeypatch.setattr(box, "_load_slot_tarball", load)
+    images = [_tarball_image(tmp_path / "a.tar.gz", "broken:latest"), _tarball_image(tmp_path / "b.tar.gz")]
+
+    with pytest.raises(RuntimeError, match="load failed"):
+        await box.load_slot_images(images, SLOT)
+    assert len(ended) == 1
 
 
 @pytest.mark.asyncio
