@@ -2,7 +2,9 @@
 
 A box holds ``SharedBoxSize.slots`` slots. Every container of slot ``n`` runs in the cgroup ``slot_cgroup(n)``, which
 caps the slot as a whole at the box's ``SlotLimits``: a slot past its memory is OOM-killed inside its own cgroup, and
-one past its pids or CPUs is held there, so no slot takes another's memory, CPU or processes. Disk space and disk I/O
+one past its CPUs is held there, so no slot takes another's memory or CPU. Under gVisor, ``pids.max`` counts the
+runsc sandbox's own host threads, not the processes inside the slot, so it is a coarse bound; the memory cap is what
+stops a fork bomb. Disk space and disk I/O
 are not capped: one slot can still fill the box's disk or slow the others' reads and writes. The box asks Modal for
 little and may grow to its limit, every slot's memory plus a host reserve for dockerd and the kernel, so the slots can
 never overcommit it.
