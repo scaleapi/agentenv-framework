@@ -930,7 +930,7 @@ def test_the_bridge_feeds_each_call_its_request_then_its_end_with_the_same_numbe
         ("agentenv.model_call", 2)]
     request, ended = records[:2]
     assert {key: request[key] for key in ("via", "turn", "model", "reasoning_effort")} == {
-        "via": "relay", "turn": True, "model": MODEL, "reasoning_effort": "high"}
+        "via": "relay", "turn": True, "model": MODEL, "reasoning_effort": "xhigh"}
     assert request["conversation"] == antigravity_bridge.message_digest(turn_messages()[1]["content"])
     assert request["started"].endswith("Z") and ended["started"] <= ended["timestamp"]
     assert (ended["outcome"], ended["usage"]["input_tokens"]) == ("answered", 1200)
