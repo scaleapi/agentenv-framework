@@ -20,6 +20,7 @@ from agent_env.providers.sandbox_providers import modal_sandbox
 from agent_env.providers.sandbox_providers import modal_vm_sandbox
 from agent_env.providers.sandbox_providers.modal_sandbox import (
     SHARED_BOX_TAG,
+    SHARED_BOXES_ENV,
     SHARED_BOX_TAG_READ_FAILED_EVENT,
     UNREAD,
     WALLS_TAG,
@@ -43,6 +44,7 @@ BOX = {SHARED_BOX_TAG: "box-1"}
 def _offline(monkeypatch):
     get_config().set_image_store(FakeImageStore())
     monkeypatch.setattr(modal_sandbox, "_TAG_READ_BACKOFF_SECONDS", 0)
+    monkeypatch.setenv(SHARED_BOXES_ENV, "1")
     yield
     reset_config()
 
@@ -113,6 +115,34 @@ async def test_terminate_sandbox_reads_the_tags_of_a_sandbox_that_is_no_box_then
 
     modal_api.sb.get_tags.aio.assert_awaited_once()
     modal_api.sb.terminate.aio.assert_awaited_once()
+
+
+@PROVIDERS
+@pytest.mark.asyncio
+async def test_with_shared_boxes_off_a_terminate_reads_no_tags_so_a_tag_outage_cannot_stop_it(modal_api, cls,
+                                                                                                monkeypatch):
+    monkeypatch.delenv(SHARED_BOXES_ENV)
+    modal_api.sb = modal_sb(tag_reads=[modal.exception.ConnectionError("tags down")] * 5)
+    p = provider(cls)
+
+    await p.terminate_sandbox("sb-1")
+    handle = await p.get_sandbox("sb-1")
+    assert await handle.is_shared_box() is False
+    await handle.terminate()
+
+    modal_api.sb.get_tags.aio.assert_not_called()
+    assert modal_api.sb.terminate.aio.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_with_shared_boxes_off_no_shared_box_is_created(modal_api, monkeypatch):
+    monkeypatch.delenv(SHARED_BOXES_ENV)
+    modal_api.sb = modal_sb()
+
+    with pytest.raises(RuntimeError, match=SHARED_BOXES_ENV):
+        await provider(ModalVmSandboxProvider).create_shared_box("box-1", setup_for_gateway=False)
+
+    modal_api.create.assert_not_called()
 
 
 @pytest.mark.parametrize("gone_at", ["from_id", "get_tags"])

@@ -1,5 +1,5 @@
-"""``StackLayout.teardown_script`` against a real Docker daemon: it ends one slot's containers, volumes, networks, dir and
-scratch files, and leaves a neighbouring slot whole. The script runs in a throwaway Docker CLI container that holds the
+"""``StackLayout.teardown_script`` against a real Docker daemon: two teardowns of one slot run at once end its
+containers, volumes, networks, dir and scratch files, and leave a slot whose name it prefixes whole. The script runs in a throwaway Docker CLI container that holds the
 slots' dirs, so it never touches this machine's /app or /tmp. Needs Docker."""
 
 import fcntl
@@ -26,7 +26,7 @@ COMPOSE = f"""services:
 volumes:
   data: {{}}
 """
-GONE, KEPT = StackLayout.for_slot(43), StackLayout.for_slot(44)
+GONE, KEPT = StackLayout.for_slot(4), StackLayout.for_slot(43)
 
 
 def _docker(*args: str) -> str:
@@ -58,28 +58,27 @@ def two_slots(tmp_path: Path):
                 )
 
 
-def _run_teardown_twice_beside_both_slots_files() -> str:
-    files = f"{GONE.app_dir} {KEPT.app_dir} {GONE.scratch_path('pgdata')} {KEPT.scratch_path('pgdata')} /tmp/s430-other"
+def _run_two_teardowns_at_once_beside_both_slots_files() -> str:
+    files = f"{GONE.app_dir} {KEPT.app_dir} {GONE.scratch_path('pgdata')} {KEPT.scratch_path('pgdata')} /tmp/s4x-other"
     script = "\n".join([
         f"mkdir -p {GONE.app_dir} {KEPT.app_dir} && touch {GONE.scratch_path('pgdata')} {KEPT.scratch_path('pgdata')} "
-        "/tmp/s430-other",
-        GONE.teardown_script,
-        GONE.teardown_script,
+        "/tmp/s4x-other",
+        f"( {GONE.teardown_script}\n) & ( {GONE.teardown_script}\n) & wait",
         f"for f in {files}; do [ -e $f ] && echo kept $f || echo gone $f; done",
     ])
     return _docker("run", "--rm", "--name", f"slot-teardown-{uuid.uuid4().hex[:8]}",
                    "-v", "/var/run/docker.sock:/var/run/docker.sock", DOCKER_CLI, "sh", "-c", script)
 
 
-def test_tearing_down_one_slot_ends_its_stack_and_files_and_leaves_its_neighbour_whole(two_slots):
+def test_two_teardowns_of_one_slot_at_once_end_its_stack_and_files_and_leave_a_slot_it_prefixes_whole(two_slots):
     kept_before = {kind: _labelled(kind, KEPT) for kind in ("container", "volume", "network")}
     assert all(kept_before.values()) and all(_labelled(kind, GONE) for kind in kept_before)
 
-    report = _run_teardown_twice_beside_both_slots_files()
+    report = _run_two_teardowns_at_once_beside_both_slots_files()
 
     assert {kind: _labelled(kind, GONE) for kind in kept_before} == {"container": [], "volume": [], "network": []}
     assert {kind: _labelled(kind, KEPT) for kind in kept_before} == kept_before
     assert report.split("\n")[:-1] == [
         f"gone {GONE.app_dir}", f"kept {KEPT.app_dir}", f"gone {GONE.scratch_path('pgdata')}",
-        f"kept {KEPT.scratch_path('pgdata')}", "kept /tmp/s430-other",
+        f"kept {KEPT.scratch_path('pgdata')}", "kept /tmp/s4x-other",
     ]

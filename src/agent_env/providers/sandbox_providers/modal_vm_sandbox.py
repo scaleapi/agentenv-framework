@@ -39,6 +39,7 @@ import modal
 from agent_env.providers.sandbox_providers.modal_sandbox import (
     _MODAL_TAG_KEY,
     SHARED_BOX_TAG,
+    SHARED_BOXES_ENV,
     UNREAD,
     WALLS_TAG,
     WALLS_VERSION,
@@ -57,6 +58,7 @@ from agent_env.providers.sandbox_providers.modal_sandbox import (
     _terminate_handle,
     _tunnel_url,
     _modal_network_kwargs,
+    shared_boxes_enabled,
 )
 from agent_env.artifact.artifacts.computer import DISK_BASE_FILE, DISK_FILE, DISK_GUEST_FILE
 from agent_env.attribution import Attribution
@@ -524,7 +526,10 @@ class ModalVmSandboxProvider(SandboxProvider):
         ``terminate_shared_box`` and its error raised. Its handle's terminate, and ``terminate_sandbox``, refuse to end
         it: only ``terminate_shared_box`` does. One set up for a gateway under a network policy that restricts egress is
         refused before it's created: the self-test pulls its probe image and the door's packages on the box, which an
-        allowlist would block."""
+        allowlist would block. Refused unless ``SHARED_BOXES_ENV`` is set."""
+        if not shared_boxes_enabled():
+            raise RuntimeError(f"shared boxes are off: set {SHARED_BOXES_ENV}=1 on every process that may end or "
+                               f"reattach to one before creating shared box {box_id}")
         if not _MODAL_TAG_KEY.fullmatch(box_id):
             raise ValueError(f"shared box id {box_id!r} can't be a Modal tag: use 1-63 of a-z A-Z 0-9 . _ -")
         if setup_for_gateway and network_policy is not None and network_policy.restricts_egress:

@@ -15,11 +15,21 @@ from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.providers.env_providers.env_gateway_provider import EnvironmentGatewayProvider
-from agent_env.providers.sandbox_providers.modal_sandbox import SHARED_BOX_TAG, ModalSandbox, ModalSandboxProvider
+from agent_env.providers.sandbox_providers.modal_sandbox import (
+    SHARED_BOX_TAG,
+    SHARED_BOXES_ENV,
+    ModalSandbox,
+    ModalSandboxProvider,
+)
 from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandbox, ModalVmSandboxProvider
 from agent_env.task import teardown
 from agent_env.task.teardown import RecordedSandbox
 from agent_env.task_step.context import TaskStepContext
+
+
+@pytest.fixture(autouse=True)
+def _shared_boxes_on(monkeypatch):
+    monkeypatch.setenv(SHARED_BOXES_ENV, "1")
 
 
 @pytest.fixture
