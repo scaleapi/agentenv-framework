@@ -113,6 +113,15 @@ SHARED_BOX_TAG_READ_FAILED_EVENT = "agent_env.modal_shared_box_tag_read_failed"
 WALLS_TAG = "agent_env_walls"
 WALLS_VERSION = "walls-v1"
 _TAG_READ_ATTEMPTS, _TAG_READ_BACKOFF_SECONDS = 3, 1.0
+#: Set to 1 on every process that creates a shared box or may terminate or reattach to one. Unset, no shared box can
+#: be created and no handle reads its tags to ask whether it is one, so a terminate is unconditional as it was before
+#: shared boxes, and a Modal tag-API failure can't stop an ordinary sandbox from ending. Every process of a deployment
+#: must have it set before any of them creates a shared box, or one without it could end a box's every slot.
+SHARED_BOXES_ENV = "AGENT_ENV_SHARED_BOXES"
+
+
+def shared_boxes_enabled() -> bool:
+    return os.environ.get(SHARED_BOXES_ENV, "").strip().lower() in {"1", "true", "yes"}
 
 
 class _Unread(enum.Enum):
@@ -168,7 +177,10 @@ async def _has_exited(sb: modal.Sandbox) -> bool:
 
 
 async def _is_shared_box(handle: ModalSandbox | ModalVmSandbox) -> bool:
-    """Whether a handle's sandbox is a shared box, its tags read once if the handle hasn't; a read that fails raises."""
+    """Whether a handle's sandbox is a shared box, its tags read once if the handle hasn't; a read that fails raises.
+    With shared boxes off, an unread handle is no shared box and nothing is read."""
+    if handle.shared_box_id is UNREAD and not shared_boxes_enabled():
+        handle.shared_box_id = None
     if handle.shared_box_id is UNREAD:
         handle.shared_box_id = (await _read_tags(handle._sb)).get(SHARED_BOX_TAG)
     return handle.shared_box_id is not None
@@ -179,7 +191,10 @@ async def _terminate(sb: modal.Sandbox, box: SharedBox, *, ending_box: Optional[
     SharedBoxTerminateRefused. Every Modal terminate goes through here but the cleanup of a create that failed, whose
     sandbox holds no slots yet. ``box`` is what the caller knows of ``sb``; UNREAD reads its tags, and one gone already
     counts as terminated, as does one whose tags can't be read but which has exited. Tags that can't be read on a
-    sandbox still running leave it running and raise."""
+    sandbox still running leave it running and raise. With shared boxes off, a terminate that ends no box reads
+    nothing and terminates."""
+    if box is UNREAD and ending_box is None and not shared_boxes_enabled():
+        box = None
     if box is UNREAD:
         try:
             box = (await _read_tags(sb)).get(SHARED_BOX_TAG)
