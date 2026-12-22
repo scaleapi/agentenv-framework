@@ -1,6 +1,7 @@
 """Which key, URL and headers each place that hands out the model endpoint sends: an agent's deploy, core's own model
 call (the direct judge's) and a unit-test verifier's container. The configured key goes only with the configured
-endpoint; any other URL needs a key of its own."""
+endpoint; any other URL needs a key of its own. Where ``[model] share_key_with_sandboxes`` is false it goes to no
+sandbox at all, only with core's own calls."""
 
 from __future__ import annotations
 
@@ -15,12 +16,14 @@ import pytest
 
 from agent_env.a2a_agent.a2a_agent import TAKES_CREDENTIALS, A2AAgent
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+from agent_env.bundle.preflight import model_endpoint_missing
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import ModelConfig, endpoint_host
 from agent_env.providers.sandbox_providers import sandbox_provider
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.task_step.context import DeployedSandbox, PromptResponse, TaskStepContext
+from agent_env.task_step.task_steps import install_agent
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import ResultRows
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier import (
@@ -33,6 +36,8 @@ MODEL_ROOT = "http://localhost:4000"
 HEADERS = {"X-Bill-To": "acme"}
 ELSEWHERE = "http://127.0.0.1:5001"
 REFUSED = "refused"
+ELSEWHERE_REFUSAL = "127.0.0.1:5001 isn't the configured model endpoint"
+NOT_SHARED = "share_key_with_sandboxes is false"
 
 
 @pytest.fixture
@@ -40,6 +45,14 @@ def configured(monkeypatch, local_stores):
     monkeypatch.setenv("LITELLM_BASE_URL", MODEL)
     monkeypatch.setenv("LITELLM_API_KEY", "k")
     monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(headers=HEADERS))
+
+
+@pytest.fixture
+def kept(monkeypatch, local_stores):
+    """The configured endpoint and key, the key kept out of sandboxes."""
+    monkeypatch.setenv("LITELLM_BASE_URL", MODEL)
+    monkeypatch.setenv("LITELLM_API_KEY", "k")
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(headers=HEADERS, share_key_with_sandboxes=False))
 
 
 class _Started(Exception):
@@ -52,7 +65,8 @@ class _Provider(SandboxProvider):
         raise _Started
 
 
-def _deploy(monkeypatch, passed: dict | None, own: dict | None, **metadata) -> dict | str:
+def _deploy(monkeypatch, passed: dict | None, own: dict | None, refusal: str = ELSEWHERE_REFUSAL,
+            **metadata) -> dict | str:
     """What the agent's container is started with, or REFUSED when the deploy stops before starting one."""
     provider = _Provider()
     monkeypatch.setattr(sandbox_provider, "build_sandbox_provider", lambda name: provider)
@@ -63,7 +77,7 @@ def _deploy(monkeypatch, passed: dict | None, own: dict | None, **metadata) -> d
     except _Started:
         pass
     except ConfigError as e:
-        assert "127.0.0.1:5001 isn't the configured model endpoint" in str(e) and not hasattr(provider, "env")
+        assert refusal in str(e) and not hasattr(provider, "env")
         return REFUSED
     headers = provider.env.get("LITELLM_EXTRA_HEADERS")
     return {"key": provider.env.get("LITELLM_API_KEY"), "url": provider.env.get("LITELLM_BASE_URL"),
@@ -177,7 +191,8 @@ class _VerifierSandbox:
         return 0, "ok", ""
 
 
-def _verifier_env(monkeypatch, env_vars: dict, step_params: dict | None = None) -> dict | str:
+def _verifier_env(monkeypatch, env_vars: dict, step_params: dict | None = None,
+                  overrides: dict | None = None) -> dict | str:
     """The model variables a unit-test verifier's command ran with, or REFUSED when it ran none."""
     sandbox = _VerifierSandbox()
     provider = types.SimpleNamespace(get_sandbox=lambda sandbox_id: asyncio.sleep(0, result=sandbox))
@@ -189,6 +204,8 @@ def _verifier_env(monkeypatch, env_vars: dict, step_params: dict | None = None) 
     context.metadata["deployed_docker_containers"] = [{"container_name": "c", "sandbox_name": "h"}]
     if step_params:
         context.metadata["user_overrides"] = {"step_params": {"tests": {"env_vars": step_params}}}
+    if overrides:
+        context.metadata.setdefault("user_overrides", {}).update(overrides)
     context.deployed_sandboxes.append(
         DeployedSandbox(sandbox_name="h", sandbox_id="sb-1", sandbox_mode="vm", sandbox_type="modal_vm"))
     step = RunContainerUnitTestsVerifierTaskStep(
@@ -229,7 +246,7 @@ def test_a_unit_test_verifier_runs_its_tests_with(monkeypatch, configured, env_v
     assert _verifier_env(monkeypatch, env_vars, step_params) == expected
 
 
-def _judge_env(monkeypatch, overrides: dict) -> dict | str:
+def _judge_env(monkeypatch, overrides: dict, refusal: str = ELSEWHERE_REFUSAL) -> dict | str:
     """The model variables an agent judge is deployed with, or REFUSED when none is deployed."""
     step = RubricsVerifierTaskStep(id="judge", version=1, criteria=[{"id": "done", "description": "It is done"}],
                                    prompt_id="p1", verifier_id="v", use_agent_judge=True, use_trajectory=False,
@@ -251,7 +268,7 @@ def _judge_env(monkeypatch, overrides: dict) -> dict | str:
     try:
         asyncio.run(step.execute(context))
     except ConfigError as e:
-        assert "127.0.0.1:5001 isn't the configured model endpoint" in str(e) and not agent.deploy.called
+        assert refusal in str(e) and not agent.deploy.called
         return REFUSED
     env = agent.deploy.call_args.kwargs["env_vars"]
     return {"key": env.get("LITELLM_API_KEY"), "url": env.get("LITELLM_BASE_URL")}
@@ -273,3 +290,83 @@ JUDGE_CASES = {
 @pytest.mark.parametrize("overrides, expected", JUDGE_CASES.values(), ids=JUDGE_CASES.keys())
 def test_an_agent_judge_is_deployed_with(monkeypatch, configured, overrides, expected):
     assert _judge_env(monkeypatch, overrides) == expected
+
+
+KEPT_AGENT_CASES = {
+    "no-key-is-refused": (None, None, REFUSED),
+    "configured-url-alone-is-refused": ({"LITELLM_BASE_URL": MODEL}, None, REFUSED),
+    "passed-key": ({"LITELLM_API_KEY": "theirs"}, None, {"key": "theirs", "url": MODEL, "headers": HEADERS}),
+    "own-key": (None, {"LITELLM_API_KEY": "own"}, {"key": "own", "url": MODEL, "headers": HEADERS}),
+}
+
+
+@pytest.mark.parametrize("passed, own, expected", KEPT_AGENT_CASES.values(), ids=KEPT_AGENT_CASES.keys())
+def test_an_agent_deploy_sends_only_a_key_of_its_own_where_the_configured_one_is_kept(monkeypatch, kept, passed, own,
+                                                                                      expected):
+    assert _deploy(monkeypatch, passed, own, refusal=NOT_SHARED) == expected
+
+
+def test_an_agent_that_takes_no_credentials_is_deployed_where_the_configured_key_is_kept(monkeypatch, kept):
+    assert _deploy(monkeypatch, None, None, **{TAKES_CREDENTIALS: False}) == {"key": None, "url": None, "headers": None}
+
+
+KEPT_VERIFIER_CASES = {
+    "no-key": ({}, None, {"LITELLM_API_KEY": None, "LITELLM_BASE_URL": MODEL, "ANTHROPIC_API_KEY": None,
+                          "ANTHROPIC_BASE_URL": MODEL_ROOT}),
+    "the-steps-key": ({"LITELLM_API_KEY": "theirs"}, None,
+                      {"LITELLM_API_KEY": "theirs", "LITELLM_BASE_URL": MODEL, "ANTHROPIC_API_KEY": None,
+                       "ANTHROPIC_BASE_URL": MODEL_ROOT}),
+    "the-runs-key": ({}, {"litellm_api_key": "theirs"},
+                     {"LITELLM_API_KEY": "theirs", "LITELLM_BASE_URL": MODEL, "ANTHROPIC_API_KEY": "theirs",
+                      "ANTHROPIC_BASE_URL": MODEL_ROOT}),
+}
+
+
+@pytest.mark.parametrize("env_vars, overrides, expected", KEPT_VERIFIER_CASES.values(), ids=KEPT_VERIFIER_CASES.keys())
+def test_a_unit_test_verifier_runs_without_the_configured_key_where_it_is_kept(monkeypatch, kept, env_vars, overrides,
+                                                                               expected):
+    assert _verifier_env(monkeypatch, env_vars, overrides=overrides) == expected
+
+
+KEPT_JUDGE_CASES = {
+    "no-key-is-refused": ({}, REFUSED),
+    "the-runs-key": ({"litellm_api_key": "theirs"}, {"key": "theirs", "url": MODEL}),
+    "the-judges-key": ({"judge_litellm_api_key": "theirs"}, {"key": "theirs", "url": MODEL}),
+}
+
+
+@pytest.mark.parametrize("overrides, expected", KEPT_JUDGE_CASES.values(), ids=KEPT_JUDGE_CASES.keys())
+def test_an_agent_judge_is_deployed_only_with_a_key_of_its_own_where_the_configured_one_is_kept(monkeypatch, kept,
+                                                                                                overrides, expected):
+    assert _judge_env(monkeypatch, overrides, refusal=NOT_SHARED) == expected
+
+
+def _installed_key(override: str | None) -> str:
+    resolvers = install_agent._build_param_resolvers(
+        container_name="c", work_dir="/w", agent_ctx_tar="/w/ctx.tar", a2a_port=9999, config=get_config(),
+        agent_name="solver", litellm_api_key_override=override)
+    return resolvers["litellm_api_key"]()
+
+
+def test_an_installed_agent_gets_only_the_runs_key_where_the_configured_one_is_kept(kept):
+    assert _installed_key("theirs") == "theirs"
+    with pytest.raises(ConfigError, match=NOT_SHARED):
+        _installed_key(None)
+
+
+def test_an_installed_agent_gets_the_configured_key_where_it_is_shared(configured):
+    assert _installed_key(None) == "k"
+
+
+def test_a_bundle_whose_agent_needs_the_configured_key_is_stopped_before_it_runs_where_the_key_is_kept(kept):
+    name, why = model_endpoint_missing(frozenset({"LITELLM_API_KEY"}))
+
+    assert name == "LITELLM_API_KEY" and NOT_SHARED in why
+
+
+def test_a_model_call_core_makes_gets_the_configured_key_where_it_is_kept_from_sandboxes(monkeypatch):
+    monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    config = ModelConfig(base_url=GATEWAY, api_key="file-key", share_key_with_sandboxes=False)
+
+    assert config.resolve_call("m", secret_resolver=lambda key: None).api_key == "file-key"

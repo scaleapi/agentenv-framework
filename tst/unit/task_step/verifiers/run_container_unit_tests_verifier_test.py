@@ -472,7 +472,7 @@ def test_a_verifier_naming_its_target_wrong_is_refused(fields, problem):
 class _Config:
     """The two config reads ``_merged_env`` makes for the model endpoint, and no headers."""
 
-    def get_litellm_api_key(self):
+    def get_sandbox_litellm_api_key(self, how):
         return "sk-platform"
 
     def get_litellm_base_url(self):

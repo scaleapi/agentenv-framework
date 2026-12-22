@@ -1160,7 +1160,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             if not config.is_model_endpoint(litellm_base_url):
                 raise ConfigError(f"{self.type} '{self.id}': its judge agent: "
                                   f"{no_key_for(litellm_base_url, _JUDGE_KEY_HOW)}")
-            api_key = config.get_litellm_api_key()
+            try:
+                api_key = config.get_sandbox_litellm_api_key(_JUDGE_KEY_HOW)
+            except ConfigError as e:
+                raise ConfigError(f"{self.type} '{self.id}': its judge agent: {e}") from None
         env_vars = {"LITELLM_API_KEY": api_key, "LITELLM_BASE_URL": litellm_base_url}
         resolved_judge_id = self.judge_a2a_agent_id or config.get_default_a2a_agent_id()
         try:

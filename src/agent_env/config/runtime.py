@@ -383,6 +383,13 @@ class Config:
     def get_litellm_api_key(self) -> str:
         return self._model_config().resolve_api_key(secret_resolver=self._resolve_secret)
 
+    def get_sandbox_litellm_api_key(self, how: str) -> str:
+        """The configured key for an agent or a container that was given none of its own, refused with ``how`` to
+        give it one where ``[model] share_key_with_sandboxes`` is false."""
+        if not self._model_config().share_key_with_sandboxes:
+            raise ConfigError(model_config.key_not_shared(how))
+        return self.get_litellm_api_key()
+
     def get_modal_credentials(self) -> tuple[str, str]:
         token_id = os.getenv("MODAL_TOKEN_ID")
         token_secret = os.getenv("MODAL_TOKEN_SECRET")

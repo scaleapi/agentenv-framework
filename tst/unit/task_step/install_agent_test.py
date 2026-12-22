@@ -102,7 +102,7 @@ def test_agent_name_resolver_supplies_step_name():
 
 
 class _FakeConfig:
-    def get_litellm_api_key(self):
+    def get_sandbox_litellm_api_key(self, how):
         return "config-key"
 
     def resolve_reference(self, value):

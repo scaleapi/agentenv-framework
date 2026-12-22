@@ -543,7 +543,8 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
             else overrides.get("litellm_base_url")
         )
         try:
-            litellm_key = config.resolve_reference(run_key) if run_key else config.get_litellm_api_key()
+            litellm_key = (config.resolve_reference(run_key) if run_key
+                           else config.get_sandbox_litellm_api_key("litellm_api_key in the run's overrides"))
             merged_env["LITELLM_API_KEY"] = litellm_key
             merged_env["ANTHROPIC_API_KEY"] = litellm_key
         except (KeyError, ConfigError):

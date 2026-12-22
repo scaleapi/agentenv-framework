@@ -66,6 +66,14 @@ def test_from_section_rejects_unknown_key():
         ModelConfig.from_section({"base_ur": "typo"}, secret_resolver=lambda ref: None)
 
 
+def test_from_section_shares_the_key_with_sandboxes_unless_told_not_to_and_takes_only_a_boolean():
+    assert ModelConfig.from_section({}, secret_resolver=lambda ref: None).share_key_with_sandboxes is True
+    kept = ModelConfig.from_section({"share_key_with_sandboxes": False}, secret_resolver=lambda ref: None)
+    assert kept.share_key_with_sandboxes is False
+    with pytest.raises(ConfigError, match="true or false"):
+        ModelConfig.from_section({"share_key_with_sandboxes": "no"}, secret_resolver=lambda ref: None)
+
+
 def test_from_section_keeps_header_refs_raw():
     calls = []
     cfg = ModelConfig.from_section(

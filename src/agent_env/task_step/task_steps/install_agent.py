@@ -55,6 +55,7 @@ REQUIRED_PARAMS_KEY = "required_params"
 REQUIRED_PARAMS_HOST_KEY = "required_params_host"
 OPTIONAL_PARAMS_KEY = "optional_params"
 OPTIONAL_PARAMS_HOST_KEY = "optional_params_host"
+_RUN_KEY_HOW = "litellm_api_key in the run's overrides"
 A2A_PORT_KEY = "a2a_port"
 WORKDIR_HOST_KEY = "workdir_host"
 USER_HOST_KEY = "user_host"
@@ -144,7 +145,7 @@ def _build_param_resolvers(
         "host_user":      lambda: _replaced("user"),
         # Config-sourced (from agent-env config)
         "litellm_api_key":   lambda: (config.resolve_reference(litellm_api_key_override) if litellm_api_key_override
-                                      else config.get_litellm_api_key()),
+                                      else config.get_sandbox_litellm_api_key(_RUN_KEY_HOW)),
         "litellm_base_url":  lambda: host_url_for(config.get_litellm_base_url(), sandbox_type),
         # A JSON object: the step's model headers, else [model.headers], {} when neither is set.
         "litellm_extra_headers": lambda: json.dumps(

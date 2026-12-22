@@ -754,7 +754,10 @@ class A2AAgent:
             url = resolved_env.get("LITELLM_BASE_URL") or self.default_env_vars.get("LITELLM_BASE_URL")
             if url and not config.is_model_endpoint(url):
                 raise ConfigError(f"Agent {self.id!r}: {no_key_for(url, AGENT_KEY_HOW)}")
-            resolved_env["LITELLM_API_KEY"] = config.get_litellm_api_key()
+            try:
+                resolved_env["LITELLM_API_KEY"] = config.get_sandbox_litellm_api_key(AGENT_KEY_HOW)
+            except ConfigError as e:
+                raise ConfigError(f"Agent {self.id!r}: {e}") from None
         if "LITELLM_BASE_URL" not in resolved_env and "LITELLM_BASE_URL" not in self.default_env_vars:
             resolved_env["LITELLM_BASE_URL"] = config.get_litellm_base_url()
         if MODEL_HEADERS_ENV not in resolved_env and MODEL_HEADERS_ENV not in self.default_env_vars:

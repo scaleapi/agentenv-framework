@@ -140,6 +140,7 @@ class ModelConfig:
     roles: dict = field(default_factory=dict)
     params: dict = field(default_factory=dict)
     headers: dict = field(default_factory=dict)  # values may hold unresolved env:/secret: references
+    share_key_with_sandboxes: bool = True
 
     @classmethod
     def from_section(cls, section: dict, *, secret_resolver: SecretResolver) -> ModelConfig:
@@ -167,6 +168,9 @@ class ModelConfig:
             secret_resolver=secret_resolver,
         )
         _check_roles(cfg.get("roles", {}))
+        share = cfg.get("share_key_with_sandboxes", True)
+        if not isinstance(share, bool):
+            raise ConfigError(f"[model] share_key_with_sandboxes must be true or false, got {share!r}")
         return cls(
             base_url=cfg.get("base_url"),
             api_key=section.get("api_key"),
@@ -174,6 +178,7 @@ class ModelConfig:
             roles=cfg.get("roles", {}),
             params=cfg.get("params", {}),
             headers=dict(headers),
+            share_key_with_sandboxes=share,
         )
 
     def role_model(self, role: str) -> Optional[str]:
@@ -386,6 +391,13 @@ def no_key_for(url: str, how: str) -> str:
     """Why a model call or an agent pointed at ``url`` with no key of its own is refused, and ``how`` to give it one."""
     return (f"{_netloc(url)} isn't the configured model endpoint, so the configured key isn't sent there, and no key "
             f"was given with it. Pass one with it: {how}. Any non-empty value works for a server that needs no key.")
+
+
+def key_not_shared(how: str) -> str:
+    """Why an agent or a container given no key of its own gets none where ``[model] share_key_with_sandboxes`` is
+    false, and ``how`` to give it one."""
+    return ("[model] share_key_with_sandboxes is false, so the configured key isn't given to a sandbox, and no key "
+            f"was given with it. Pass one with it: {how}.")
 
 
 def _check_roles(roles: object) -> None:

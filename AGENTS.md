@@ -82,6 +82,11 @@ or one of them only where it is used.
   bridge address and use that address in its URL. Binding `0.0.0.0` also works, but exposes the
   service to the network.
 - A run's overrides name each role's model, endpoint and key under the keys `config/model.py` holds (`RUN_MODEL_KEYS`, `RUN_ENDPOINT_KEYS`, `RUN_API_KEY_KEYS`; read with `run_model`, `run_endpoint` and `run_api_key`): a judge's own endpoint and key win for the judge, then the run's. The steps that call a role's model and an eval's intent lock read them alike; `without_credentials` is how a record of them keeps no URL's user or password.
+- `[model] share_key_with_sandboxes = false` keeps the configured key for core's own calls, since code in a
+  sandbox can read its environment. An agent deploy, an agent install, an agent judge and the unit-test
+  verifier's container then take a key only from the run or the step (`get_sandbox_litellm_api_key`): a deploy,
+  an install or an agent judge given none is refused before a sandbox starts, the unit-test verifier runs
+  without one, and a bundle's preflight names the step. The default, true, gives them the configured key.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.
