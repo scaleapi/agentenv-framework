@@ -20,12 +20,14 @@ from agent_env.bundle.preflight import model_endpoint_missing
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import ModelConfig, endpoint_host
+from agent_env.env.env import Env
 from agent_env.env.envs._settings import settings_environment
 from agent_env.providers.env_providers.env_gateway_provider import _settings_lines
 from agent_env.providers.sandbox_providers import sandbox_provider
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.task_step.context import DeployedSandbox, PromptResponse, TaskStepContext
 from agent_env.task_step.task_steps import install_agent
+from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import ResultRows
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerifierTaskStep
 from agent_env.task_step.task_steps.verifiers.run_container_unit_tests_verifier import (
@@ -439,6 +441,39 @@ def test_settings_that_name_the_kept_key_are_refused_and_resolve_where_it_is_sha
         with pytest.raises(ConfigError, match=KEPT_KEY_GIVEN):
             handed(settings)
     assert settings_environment({"region": "eu"}) == {"region": "eu"}
+
+
+class _Env:
+    type = "fake"
+
+    async def deploy(self, *, litellm_api_key=None, **_):
+        self.key = litellm_api_key
+        raise _Started
+
+
+def _env_key(monkeypatch, override: str) -> str:
+    """The key a deploy_env hands its env's deploy when the run passes ``override``, or REFUSED when it stops first."""
+    env = _Env()
+    monkeypatch.setattr(Env, "get", lambda *args, **kwargs: env)
+    context = TaskStepContext(metadata={"user_overrides": {"litellm_api_key": override}})
+    try:
+        asyncio.run(DeployEnvTaskStep(id="e", version=None, env_id="desk").execute(context))
+    except _Started:
+        return env.key
+    except ConfigError as e:
+        assert "deploy_env 'e': " + KEPT_KEY_GIVEN in str(e) and not hasattr(env, "key")
+        return REFUSED
+
+
+@pytest.mark.parametrize("override", ["k", "env:LITELLM_API_KEY"], ids=["by-value", "by-reference"])
+def test_an_env_deploy_given_the_kept_key_is_refused_and_forwards_it_where_it_is_shared(monkeypatch, local_stores,
+                                                                                        override):
+    monkeypatch.setenv("LITELLM_API_KEY", "k")
+    monkeypatch.setenv("OWN_KEY", "own")
+    assert _env_key(monkeypatch, override) == "k"
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(share_key_with_sandboxes=False))
+    assert _env_key(monkeypatch, override) == REFUSED
+    assert _env_key(monkeypatch, "env:OWN_KEY") == "own"
 
 
 KEPT_CALL_CASES = {
