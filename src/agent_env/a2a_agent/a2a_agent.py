@@ -630,6 +630,7 @@ class A2AAgent:
             resolved_env["LITELLM_BASE_URL"] = (provider or sandbox).url_from_sandbox(resolved_env["LITELLM_BASE_URL"])
 
         merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port, credentials=credentials)
+        config.refuse_kept_model_key(merged_env.values(), f"Agent {self.id!r}")
         # Last, so no caller's env var stands in for it: the agent's extension routes take it from here on.
         control_token = new_control_token()
         merged_env[CONTROL_TOKEN_ENV] = control_token

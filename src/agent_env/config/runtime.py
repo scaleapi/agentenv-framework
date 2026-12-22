@@ -37,7 +37,7 @@ import contextlib
 import logging
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -389,6 +389,14 @@ class Config:
         if not self._model_config().share_key_with_sandboxes:
             raise ConfigError(model_config.key_not_shared(how))
         return self.get_litellm_api_key()
+
+    def refuse_kept_model_key(self, values: Iterable[Any], who: str) -> None:
+        """Refuse, as ``who``, any of ``values`` that is the configured key where ``[model] share_key_with_sandboxes``
+        is false: a run, a step or a setting that passes it, by value or by reference, would put it in a sandbox all
+        the same."""
+        kept = self._model_config().kept_keys(secret_resolver=self._resolve_secret)
+        if kept and not kept.isdisjoint(value for value in values if isinstance(value, str)):
+            raise ConfigError(f"{who}: {model_config.KEPT_KEY_GIVEN}")
 
     def get_modal_credentials(self) -> tuple[str, str]:
         token_id = os.getenv("MODAL_TOKEN_ID")

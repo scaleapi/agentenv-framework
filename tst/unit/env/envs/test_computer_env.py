@@ -41,6 +41,7 @@ from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniv
 from agent_env.artifact.store import get_artifact_store
 from agent_env.cli import cli
 from agent_env.config import get_config
+from agent_env.config.errors import ConfigError
 from agent_env.env import Env
 from agent_env.env import env as env_module
 from agent_env.env import published_images
@@ -76,6 +77,7 @@ from agent_env.store.image_store.local_registry_image_store import LocalRegistry
 from agent_env.store.image_store.oci_registry_credentials import RegistryAuth
 from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
 from tst.unit.computer_home import CARD as HOME_CARD, Computer
+from tst.util.config import install_model_config
 from tst.unit.env.envs._computer import (CONFIG, SERVE, CARD_EXTENSION, CARD, MAIL_SETTINGS, MAIL_BUILD, MAIL_SERVER, _app,
                                          _base, _driver, _put, FakeVmProvider)
 
@@ -1949,6 +1951,26 @@ def test_a_boot_mints_a_generated_setting_resolves_a_secret_its_record_withholds
         assert gate.check_computer_settings(computer, {"api_key": value}) == ({}, [
             "computer_settings.api_key is a secret, so it takes a secret:KEY or env:NAME reference with no ?default, "
             "not its value"])
+
+
+def test_a_computers_and_an_apps_secret_setting_that_names_the_kept_model_key_is_refused_and_resolves_where_shared(
+        base, monkeypatch):
+    monkeypatch.setenv("DESK_KEY", "s3cret")
+    computer = base.model_copy(update={"config": {**base.config, "api_key": base.config["timezone"].model_copy(
+        update={"default": "env:DESK_KEY", "secret": True})}})
+    mail = SimpleNamespace(environment_name="mail", secret_settings=lambda platform: {"password"})
+    app_settings = {"mail": {"password": "env:DESK_KEY", "theme": "dark"}}
+
+    install_model_config(monkeypatch, api_key="s3cret")
+    assert boot.settings_environment(computer, {}, environment_name="desktop")["AGENTENV_SETTING_API_KEY"] == "s3cret"
+    assert json.loads(boot.app_settings_environment([mail], app_settings, "linux")[boot.APP_SETTINGS_ENV]) == {
+        "mail": {"password": "s3cret", "theme": "dark"}}
+
+    install_model_config(monkeypatch, api_key="s3cret", share_key_with_sandboxes=False)
+    with pytest.raises(ConfigError, match="A computer's setting 'api_key': it was given the configured model key"):
+        boot.settings_environment(computer, {}, environment_name="desktop")
+    with pytest.raises(ConfigError, match="The settings of the app 'mail': it was given the configured model key"):
+        boot.app_settings_environment([mail], app_settings, "linux")
 
 
 @pytest.mark.parametrize("change, problem", [

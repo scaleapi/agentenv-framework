@@ -1,7 +1,7 @@
 """Which key, URL and headers each place that hands out the model endpoint sends: an agent's deploy, core's own model
 call (the direct judge's) and a unit-test verifier's container. The configured key goes only with the configured
 endpoint; any other URL needs a key of its own. Where ``[model] share_key_with_sandboxes`` is false it goes to no
-sandbox at all, only with core's own calls."""
+sandbox at all, whoever passes it and under whatever name, only with core's own calls to the configured endpoint."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from agent_env.bundle.preflight import model_endpoint_missing
 from agent_env.config import get_config
 from agent_env.config.errors import ConfigError
 from agent_env.config.model import ModelConfig, endpoint_host
+from agent_env.env.envs._settings import settings_environment
+from agent_env.providers.env_providers.env_gateway_provider import _settings_lines
 from agent_env.providers.sandbox_providers import sandbox_provider
 from agent_env.providers.sandbox_providers.sandbox_provider import SandboxProvider
 from agent_env.task_step.context import DeployedSandbox, PromptResponse, TaskStepContext
@@ -38,6 +40,7 @@ ELSEWHERE = "http://127.0.0.1:5001"
 REFUSED = "refused"
 ELSEWHERE_REFUSAL = "127.0.0.1:5001 isn't the configured model endpoint"
 NOT_SHARED = "share_key_with_sandboxes is false"
+KEPT_KEY_GIVEN = "it was given the configured model key"
 
 
 @pytest.fixture
@@ -192,7 +195,7 @@ class _VerifierSandbox:
 
 
 def _verifier_env(monkeypatch, env_vars: dict, step_params: dict | None = None,
-                  overrides: dict | None = None) -> dict | str:
+                  overrides: dict | None = None, refusal: str = ELSEWHERE_REFUSAL) -> dict | str:
     """The model variables a unit-test verifier's command ran with, or REFUSED when it ran none."""
     sandbox = _VerifierSandbox()
     provider = types.SimpleNamespace(get_sandbox=lambda sandbox_id: asyncio.sleep(0, result=sandbox))
@@ -213,7 +216,7 @@ def _verifier_env(monkeypatch, env_vars: dict, step_params: dict | None = None,
     try:
         asyncio.run(step.execute(context))
     except ConfigError as e:
-        assert "127.0.0.1:5001 isn't the configured model endpoint" in str(e)
+        assert refusal in str(e)
         assert not [c for c in sandbox.commands if "timeout --kill-after" in c]
         return REFUSED
     [run] = [c for c in sandbox.commands if "timeout --kill-after" in c]
@@ -370,3 +373,109 @@ def test_a_model_call_core_makes_gets_the_configured_key_where_it_is_kept_from_s
     config = ModelConfig(base_url=GATEWAY, api_key="file-key", share_key_with_sandboxes=False)
 
     assert config.resolve_call("m", secret_resolver=lambda key: None).api_key == "file-key"
+
+
+GIVEN_KEPT_KEY_AGENT_CASES = {
+    "passed": ({"LITELLM_API_KEY": "k"}, None, {}),
+    "passed-under-another-name": ({"LITELLM_API_KEY": "theirs", "OPENAI_API_KEY": "k"}, None, {}),
+    "own": (None, {"LITELLM_API_KEY": "k"}, {}),
+    "passed-to-an-agent-that-takes-no-credentials": ({"PROVIDER_KEY": "k"}, None, {TAKES_CREDENTIALS: False}),
+}
+
+
+@pytest.mark.parametrize("passed, own, metadata", GIVEN_KEPT_KEY_AGENT_CASES.values(),
+                         ids=GIVEN_KEPT_KEY_AGENT_CASES.keys())
+def test_an_agent_given_the_kept_key_under_any_name_is_refused(monkeypatch, kept, passed, own, metadata):
+    assert _deploy(monkeypatch, passed, own, refusal=KEPT_KEY_GIVEN, **metadata) == REFUSED
+
+
+def test_an_agent_given_the_configured_key_gets_it_where_it_is_shared(monkeypatch, configured):
+    sent = _deploy(monkeypatch, {"LITELLM_API_KEY": "k", "OPENAI_API_KEY": "k"}, None)
+
+    assert sent == {"key": "k", "url": MODEL, "headers": HEADERS}
+
+
+@pytest.mark.parametrize("env_vars, overrides", [({"ANTHROPIC_API_KEY": "k"}, None), ({}, {"litellm_api_key": "k"}),
+                                                 ({}, {"judge_litellm_api_key": "env:LITELLM_API_KEY"})],
+                         ids=["the-steps", "the-runs", "the-runs-by-reference"])
+def test_a_unit_test_verifier_given_the_kept_key_is_refused(monkeypatch, kept, env_vars, overrides):
+    assert _verifier_env(monkeypatch, env_vars, overrides=overrides, refusal=KEPT_KEY_GIVEN) == REFUSED
+
+
+def test_a_unit_test_verifier_given_the_configured_key_runs_with_it_where_it_is_shared(monkeypatch, configured):
+    ran = _verifier_env(monkeypatch, {}, overrides={"litellm_api_key": "k"})
+
+    assert ran == {"LITELLM_API_KEY": "k", "LITELLM_BASE_URL": MODEL, "ANTHROPIC_API_KEY": "k",
+                   "ANTHROPIC_BASE_URL": MODEL_ROOT}
+
+
+@pytest.mark.parametrize("overrides", [{"litellm_api_key": "k"}, {"judge_litellm_api_key": "env:LITELLM_API_KEY"}],
+                         ids=["the-runs", "the-judges-by-reference"])
+def test_an_agent_judge_given_the_kept_key_is_refused(monkeypatch, kept, overrides):
+    assert _judge_env(monkeypatch, overrides, refusal=KEPT_KEY_GIVEN) == REFUSED
+
+
+def test_an_agent_judge_given_the_configured_key_gets_it_where_it_is_shared(monkeypatch, configured):
+    assert _judge_env(monkeypatch, {"litellm_api_key": "k"}) == {"key": "k", "url": MODEL}
+
+
+@pytest.mark.parametrize("override", ["k", "env:LITELLM_API_KEY"], ids=["by-value", "by-reference"])
+def test_an_installed_agent_given_the_kept_key_is_refused_and_gets_it_where_it_is_shared(monkeypatch, local_stores,
+                                                                                         override):
+    monkeypatch.setenv("LITELLM_API_KEY", "k")
+    assert _installed_key(override) == "k"
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(share_key_with_sandboxes=False))
+    with pytest.raises(ConfigError, match=KEPT_KEY_GIVEN):
+        _installed_key(override)
+
+
+def test_settings_that_name_the_kept_key_are_refused_and_resolve_where_it_is_shared(monkeypatch, local_stores):
+    monkeypatch.setenv("LITELLM_API_KEY", "k")
+    settings = {"token": "env:LITELLM_API_KEY", "region": "eu"}
+    assert settings_environment(settings) == {"token": "k", "region": "eu"}
+    assert '\\"token\\": \\"k\\"' in _settings_lines(settings)[0]
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(share_key_with_sandboxes=False))
+    for handed in (settings_environment, _settings_lines):
+        with pytest.raises(ConfigError, match=KEPT_KEY_GIVEN):
+            handed(settings)
+    assert settings_environment({"region": "eu"}) == {"region": "eu"}
+
+
+KEPT_CALL_CASES = {
+    "the-files-key-passed-elsewhere-is-refused": ({}, {"base_override": OTHER, "default_api_key": "file-key"}, REFUSED),
+    "the-environments-key-passed-elsewhere-is-refused": (
+        {"LITELLM_API_KEY": "env-key"}, {"base_override": OTHER, "default_api_key": "env-key"}, REFUSED),
+    "the-files-key-under-an-environments-passed-elsewhere-is-refused": (
+        {"LITELLM_API_KEY": "env-key"}, {"base_override": OTHER, "default_api_key": "file-key"}, REFUSED),
+    "another-key-elsewhere": ({}, {"base_override": OTHER, "default_api_key": "theirs"}, ("theirs", OTHER)),
+    "the-files-key-passed-to-the-configured-endpoint": (
+        {}, {"base_override": GATEWAY + "/v1", "default_api_key": "file-key"}, ("file-key", GATEWAY + "/v1")),
+}
+
+
+@pytest.mark.parametrize("env, call, expected", KEPT_CALL_CASES.values(), ids=KEPT_CALL_CASES.keys())
+def test_a_model_call_core_makes_sends_the_kept_key_only_to_the_configured_endpoint(monkeypatch, env, call, expected):
+    for name in ("LITELLM_BASE_URL", "LITELLM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    config = ModelConfig(base_url=GATEWAY, api_key="file-key", share_key_with_sandboxes=False)
+    try:
+        resolved = config.resolve_call("m", secret_resolver=lambda key: None, **call)
+    except ConfigError as e:
+        assert "sends nowhere else" in str(e)
+        assert expected == REFUSED
+        return
+    assert (resolved.api_key, resolved.api_base) == expected
+
+
+def test_a_model_call_core_makes_sends_the_configured_key_passed_elsewhere_where_it_is_shared(monkeypatch):
+    monkeypatch.delenv("LITELLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    config = ModelConfig(base_url=GATEWAY, api_key="file-key")
+
+    resolved = config.resolve_call("m", secret_resolver=lambda key: None, base_override=OTHER,
+                                   default_api_key="file-key")
+
+    assert (resolved.api_key, resolved.api_base) == ("file-key", OTHER)
+

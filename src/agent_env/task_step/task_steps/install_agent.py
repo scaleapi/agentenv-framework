@@ -124,6 +124,13 @@ def _build_param_resolvers(
             )
         return getattr(replaced, field)
 
+    def _resolve_litellm_api_key() -> str:
+        if not litellm_api_key_override:
+            return config.get_sandbox_litellm_api_key(_RUN_KEY_HOW)
+        key = config.resolve_reference(litellm_api_key_override)
+        config.refuse_kept_model_key([key], "litellm_api_key")
+        return key
+
     def _resolve_container() -> str:
         if container_name is None:
             raise KeyError(
@@ -144,8 +151,7 @@ def _build_param_resolvers(
         "host_workdir":   lambda: _replaced("workdir"),
         "host_user":      lambda: _replaced("user"),
         # Config-sourced (from agent-env config)
-        "litellm_api_key":   lambda: (config.resolve_reference(litellm_api_key_override) if litellm_api_key_override
-                                      else config.get_sandbox_litellm_api_key(_RUN_KEY_HOW)),
+        "litellm_api_key":   _resolve_litellm_api_key,
         "litellm_base_url":  lambda: host_url_for(config.get_litellm_base_url(), sandbox_type),
         # A JSON object: the step's model headers, else [model.headers], {} when neither is set.
         "litellm_extra_headers": lambda: json.dumps(

@@ -2054,6 +2054,7 @@ def _settings_lines(settings: dict) -> list[str]:
     if not settings:
         return []
     resolved = {name: get_config().resolve_reference(value) for name, value in settings.items()}
+    get_config().refuse_kept_model_key(resolved.values(), "A website's settings")
     return _environment_lines({WEBSITE_SETTINGS_ENV: json.dumps(resolved)})
 
 

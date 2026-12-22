@@ -1155,6 +1155,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         overrides = context.metadata.get("user_overrides", {})
         config = get_config()
         api_key = config.resolve_reference(run_api_key(ModelRole.JUDGE, overrides))
+        config.refuse_kept_model_key([api_key], f"{self.type} '{self.id}': its judge agent")
         litellm_base_url = run_endpoint(ModelRole.JUDGE, overrides) or config.get_litellm_base_url()
         if not api_key:
             if not config.is_model_endpoint(litellm_base_url):

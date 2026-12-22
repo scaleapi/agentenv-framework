@@ -87,8 +87,13 @@ or one of them only where it is used.
   verifier's container then take a key only from the run or the step (`get_sandbox_litellm_api_key`). An agent
   deploy or an agent judge given none is refused before its sandbox starts, and a bundle's preflight names a
   deploy that needs the configured key. An install works in a sandbox that is already up, and is refused
-  before its install commands run. The unit-test verifier runs without a key. The default, true, gives them
-  the configured key.
+  before its install commands run. The unit-test verifier runs without a key. A run that passes the
+  configured key itself is refused too, by value or by `secret:` / `env:` reference and under any name
+  (`refuse_kept_model_key`): in an agent's or the unit-test verifier's environment, as an install's or an
+  agent judge's key, as a `deploy_env`'s `litellm_api_key`, and in an environment's, a website's, a
+  computer's or an app's settings. `resolve_call` sends the configured key to the configured endpoint only,
+  so a role whose own URL is elsewhere needs that endpoint's own key. The default, true, gives sandboxes the
+  configured key and changes none of this.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.

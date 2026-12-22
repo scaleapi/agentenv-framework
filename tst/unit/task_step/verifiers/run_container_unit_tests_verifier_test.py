@@ -475,6 +475,9 @@ class _Config:
     def get_sandbox_litellm_api_key(self, how):
         return "sk-platform"
 
+    def refuse_kept_model_key(self, values, who):
+        pass
+
     def get_litellm_base_url(self):
         return "https://proxy.example"
 

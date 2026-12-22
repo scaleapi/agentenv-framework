@@ -92,7 +92,8 @@ agent_default = "local"   # agents too
 #                                      # on Linux, bind it to the Docker bridge address and use that: http://172.17.0.1:4000
 # api_key  = "env:MY_PROXY_KEY"
 # share_key_with_sandboxes = false     # keep api_key for agent-env's own calls: an agent or a verifier's container
-#                                      # gets a key only from its run or its step, and an agent given none is refused
+#                                      # gets a key only from its run or its step, and an agent given none is refused.
+#                                      # A run that passes this key itself is refused, and the key goes to base_url only
 #
 # Hugging Face Inference Providers instead: a fine-grained token with only "Make calls to Inference
 # Providers", since this key reaches every agent. The headers go with every call to this endpoint.

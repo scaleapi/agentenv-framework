@@ -105,6 +105,9 @@ class _FakeConfig:
     def get_sandbox_litellm_api_key(self, how):
         return "config-key"
 
+    def refuse_kept_model_key(self, values, who):
+        pass
+
     def resolve_reference(self, value):
         return value
 

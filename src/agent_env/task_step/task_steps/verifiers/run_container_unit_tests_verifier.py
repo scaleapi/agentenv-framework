@@ -569,6 +569,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
                 merged_env[MODEL_HEADERS_ENV] = json.dumps(headers)
         for key in _MODEL_URL_KEYS & merged_env.keys():
             merged_env[key] = host_url_for(merged_env[key], sandbox_type)
+        config.refuse_kept_model_key(merged_env.values(), f"{self.type} '{self.id}'")
         return merged_env
 
     async def _container_sandbox(self, context: TaskStepContext):
