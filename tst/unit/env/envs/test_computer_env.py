@@ -1961,14 +1961,22 @@ def test_a_computers_and_an_apps_secret_setting_that_names_the_kept_model_key_is
     mail = SimpleNamespace(environment_name="mail", secret_settings=lambda platform: {"password"})
     app_settings = {"mail": {"password": "env:DESK_KEY", "theme": "dark"}}
 
+    driver = {"proxy": {"token": "s3cret"}}
+
     install_model_config(monkeypatch, api_key="s3cret")
     assert boot.settings_environment(computer, {}, environment_name="desktop")["AGENTENV_SETTING_API_KEY"] == "s3cret"
+    shared = boot.settings_environment(base, {"timezone": "s3cret"}, environment_name="desktop", driver_settings=driver)
+    assert shared["AGENTENV_SETTING_TIMEZONE"] == "s3cret" and json.loads(shared[boot.SETTINGS_ENV]) == driver
     assert json.loads(boot.app_settings_environment([mail], app_settings, "linux")[boot.APP_SETTINGS_ENV]) == {
         "mail": {"password": "s3cret", "theme": "dark"}}
 
     install_model_config(monkeypatch, api_key="s3cret", share_key_with_sandboxes=False)
     with pytest.raises(ConfigError, match="A computer's setting 'api_key': it was given the configured model key"):
         boot.settings_environment(computer, {}, environment_name="desktop")
+    with pytest.raises(ConfigError, match="A computer's setting 'timezone': it was given the configured model key"):
+        boot.settings_environment(base, {"timezone": "s3cret"}, environment_name="desktop")
+    with pytest.raises(ConfigError, match="A computer's driver settings: it was given the configured model key"):
+        boot.settings_environment(base, {}, environment_name="desktop", driver_settings=driver)
     with pytest.raises(ConfigError, match="The settings of the app 'mail': it was given the configured model key"):
         boot.app_settings_environment([mail], app_settings, "linux")
 

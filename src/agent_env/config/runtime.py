@@ -392,10 +392,10 @@ class Config:
 
     def refuse_kept_model_key(self, values: Iterable[Any], who: str) -> None:
         """Refuse, as ``who``, any of ``values`` that is the configured key where ``[model] share_key_with_sandboxes``
-        is false: a run, a step or a setting that passes it, by value or by reference, would put it in a sandbox all
-        the same."""
+        is false, at any depth of a mapping or a sequence among them: a run, a step or a setting that passes it, by
+        value or by reference, would put it in a sandbox all the same."""
         kept = self._model_config().kept_keys(secret_resolver=self._resolve_secret)
-        if kept and not kept.isdisjoint(value for value in values if isinstance(value, str)):
+        if kept and not kept.isdisjoint(model_config.strings_in(list(values))):
             raise ConfigError(f"{who}: {model_config.KEPT_KEY_GIVEN}")
 
     def get_modal_credentials(self) -> tuple[str, str]:

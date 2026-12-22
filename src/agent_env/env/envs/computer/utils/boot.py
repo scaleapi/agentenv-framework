@@ -132,9 +132,10 @@ def settings_environment(computer: ComputerArtifact, values: dict[str, Any], *, 
         value = secrets.token_urlsafe(24) if setting.generate else values.get(name, setting.default)
         if setting.secret and not setting.generate:
             value = get_config().resolve_reference(value)
-            get_config().refuse_kept_model_key([value], f"A computer's setting {name!r}")
+        get_config().refuse_kept_model_key([value, str(value)], f"A computer's setting {name!r}")
         environment[f"AGENTENV_SETTING_{name.upper()}"] = str(value)
     if driver_settings:
+        get_config().refuse_kept_model_key([driver_settings], "A computer's driver settings")
         environment[SETTINGS_ENV] = json.dumps(driver_settings)
     if tool_prefix:
         environment[TOOL_PREFIX_ENV] = tool_prefix

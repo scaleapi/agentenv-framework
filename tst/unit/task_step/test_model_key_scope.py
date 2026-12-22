@@ -438,9 +438,22 @@ def test_settings_that_name_the_kept_key_are_refused_and_resolve_where_it_is_sha
     assert '\\"token\\": \\"k\\"' in _settings_lines(settings)[0]
     monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(share_key_with_sandboxes=False))
     for handed in (settings_environment, _settings_lines):
-        with pytest.raises(ConfigError, match=KEPT_KEY_GIVEN):
-            handed(settings)
+        for given in (settings, {"auth": {"tokens": ["env:LITELLM_API_KEY"]}}, {"auth": {"tokens": ["k"]}}):
+            with pytest.raises(ConfigError, match=KEPT_KEY_GIVEN):
+                handed(given)
     assert settings_environment({"region": "eu"}) == {"region": "eu"}
+
+
+def test_a_configured_key_reference_that_resolves_to_nothing_keeps_only_the_environments_key(monkeypatch, local_stores):
+    monkeypatch.setenv("LITELLM_API_KEY", "k")
+    monkeypatch.delenv("OLD_KEY", raising=False)
+    monkeypatch.setattr(local_stores, "_model_cfg", ModelConfig(api_key="env:OLD_KEY", share_key_with_sandboxes=False))
+
+    assert settings_environment({"token": "own"}) == {"token": "own"}
+    with pytest.raises(ConfigError, match=KEPT_KEY_GIVEN):
+        settings_environment({"token": "k"})
+    monkeypatch.delenv("LITELLM_API_KEY")
+    assert settings_environment({"token": "k"}) == {"token": "k"}
 
 
 class _Env:
