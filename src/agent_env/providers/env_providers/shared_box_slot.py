@@ -9,12 +9,17 @@ A deploy into a slot that raises tells its caller what to do by the error's type
 on a sandbox of its own:
 
 - ``SlotRefused``: refused before the slot was touched, so there is nothing to tear down.
-- ``SlotContended``, a ``ClaimRefused``: another owner claimed the slot, or another deploy holds it. The box is
-  sound, and the slot is the other deploy's to tear down.
+- ``SlotContended``, a ``ClaimRefused``: another owner claimed the slot, another deploy holds it, or a teardown
+  already revoked this deploy's claim. The box is sound, and the slot is the other deploy's to tear down.
 - Any other error, another ``ClaimRefused`` included: the deploy may have left a stack in the slot, and the box may be
-  what failed. Tear the slot down under the deploy's claim, or under a ``new_claim()`` when no record kept one
-  (``tear_down_slot_of_box``). A teardown under a claim leaves a slot another deploy holds as it is, so it never ends
-  that deploy's stack.
+  what failed. Tear the slot down under the deploy's claim (``tear_down_slot_of_box``). A teardown under a claim leaves
+  a slot another deploy holds as it is, so it never ends that deploy's stack.
+
+A claim is only known to the process that made it until ``deploy`` returns and its caller records it. If that process
+dies first (a worker crash, or a timeout that abandons it), no teardown under a claim can clear the slot: a teardown
+under any other claim leaves a held lease as it is. ``release_slot``, or ``tear_down_slot_of_box`` with no claim, which
+tear down whoever holds the slot, are then the only way to free it, so whoever books slots must call one when it takes
+a slot back from a booking that recorded no claim, and before it books that slot again.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ import secrets
 import shlex
 from dataclasses import dataclass
 
-from agent_env.providers.env_providers.stack_layout import StackLayout
+from agent_env.providers.env_providers.stack_layout import StackLayout, check_claim
 from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_VM, SandboxNotFoundError, SandboxProvider
 from agent_env.providers.sandbox_providers.shared_box_walls import slot_networks
@@ -144,18 +149,29 @@ async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim:
     ``SlotContended``, when another owner claimed the slot first or another deploy holds its lease. The owner is
     linked into place whole and only once, and the lease is a directory made at once, so of deploys racing for a slot
     only one gets it, whoever owns them; the lease goes only with the slot's teardown
-    (``StackLayout.teardown_script``). Any other error leaves it unknown whether the box granted the claim; a teardown
-    under ``claim`` ends it either way."""
+    (``StackLayout.teardown_script``). It holds the slot's claim lock throughout, as a teardown under a claim does, and
+    a claim that teardown revoked is refused, so a claim that reaches the box after its own teardown (its caller
+    cancelled) is never granted. A claim the box already granted, asked for again, is granted again. The lease is
+    checked before any leftover stack, so a slot another deploy holds is always ``SlotContended``. Any other error
+    leaves it unknown whether the box granted the claim; a teardown under ``claim`` ends it either way."""
     check_owner(owner)
+    check_claim(claim)
     project = layout.compose_project
     label = shlex.quote(f"label=com.docker.compose.project={project}")
     claim_dir = shlex.quote(layout.claim_dir)
+    lease = shlex.quote(f"{layout.claim_dir}/lease")
     script = "\n".join([
         "set -eu",
+        f"mkdir -p {claim_dir}",
+        f"exec 9>{shlex.quote(layout.claim_lock)}",
+        "flock 9",
+        f'[ ! -e {shlex.quote(layout.revoked_path(claim))} ] || '
+        f'{{ echo "a teardown revoked this claim before the box granted it"; exit {_CONTENDED_EXIT}; }}',
+        f'if [ -e {lease} ]; then [ "$(cat {lease}/claim 2>/dev/null)" = {shlex.quote(claim)} ] && exit 0; '
+        f'echo "another deploy holds it"; exit {_CONTENDED_EXIT}; fi',
         f"left=$(docker ps -aq --filter {label}; docker volume ls -q --filter {label}; "
         f"docker network ls -q --filter {label})",
         '[ -z "$left" ] || { echo "it still holds" $left; exit 1; }',
-        f"mkdir -p {claim_dir}",
         f"offer=$(mktemp {claim_dir}/.owner.XXXXXX)",
         f'printf %s {shlex.quote(owner)} > "$offer"',
         f'linked=$(ln "$offer" {claim_dir}/owner 2>&1) || [ -e {claim_dir}/owner ] || '
@@ -163,8 +179,8 @@ async def claim_slot(sandbox: VmSandbox, layout: StackLayout, owner: str, claim:
         'rm -f "$offer"',
         f"current=$(cat {claim_dir}/owner)",
         f'[ "$current" = {shlex.quote(owner)} ] || {{ echo "another owner claimed it"; exit {_CONTENDED_EXIT}; }}',
-        f'mkdir {claim_dir}/lease 2>/dev/null || {{ echo "another deploy holds it"; exit {_CONTENDED_EXIT}; }}',
-        f"printf %s {shlex.quote(claim)} > {claim_dir}/lease/claim",
+        f'mkdir {lease} 2>/dev/null || {{ echo "another deploy holds it"; exit {_CONTENDED_EXIT}; }}',
+        f"printf %s {shlex.quote(claim)} > {lease}/claim",
     ])
     code, stdout, stderr = await sandbox.exec_with_output("bash", "-c", script)
     if code:

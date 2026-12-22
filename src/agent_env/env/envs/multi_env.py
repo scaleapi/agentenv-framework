@@ -338,7 +338,9 @@ class MultiEnv(Env):
         anything is built, or None. Only the plain gateway provider deploys into one: a provider built on it, such as
         one that hands out a warm env, may return an env that is not in the slot. A computer runs on a sandbox of its
         own, which a slot's stack can't front. The slot's box sets the backend and the disk, so a deploy that names a
-        sandbox type or a disk size other than ``SLOT_DISK_SIZE_GB`` would not get them."""
+        sandbox type or a disk size other than ``SLOT_DISK_SIZE_GB`` would not get them. A slot has no Modal timeout of
+        its own, so the deploy's ``ttl_seconds`` is not enforced here: whoever books slots must tear a slot down when its
+        run's TTL is reached, as Modal would end a sandbox of its own."""
         from agent_env.providers import EnvironmentGatewayProvider
 
         provider = provider_or_class(self)

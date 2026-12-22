@@ -174,11 +174,14 @@ class StackLayout:
         for the default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``:
         a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob.
 
-        With ``claim``, it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
+        With ``claim``, it first marks ``claim`` revoked (``revoked_path``), so a claim of it still on its way to the box,
+        such as one whose caller was cancelled, is refused when it arrives rather than granted after this teardown.
+        Then it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
         so no deploy claims the slot partway through, and when another claim holds the lease it leaves the slot as it
         is and succeeds, as that claim was only granted once ``claim``'s stack was gone. It holds the slot's teardown
-        lock from before that check until it exits, so a repeated teardown of ``claim`` (a retry while the first still
-        runs) waits for the first to finish rather than ending a stack claimed after it."""
+        lock (``claim_lock``) from before that check until it exits, as ``claim_slot`` does around a claim, so a
+        repeated teardown of ``claim`` (a retry while the first still runs) waits for the first to finish rather than
+        ending a stack claimed after it, and no claim is granted partway through."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
@@ -186,10 +189,13 @@ class StackLayout:
                              f"can't reach another stack's files; got {self}")
         label = shlex.quote(f"label=com.docker.compose.project={self.compose_project}")
         lease = shlex.quote(f"{self.claim_dir}/lease")
+        if claim is not None:
+            check_claim(claim)
         held = [] if claim is None else [
-            f"mkdir -p {shlex.quote(self.claim_dir)}",
-            f"exec 9>{shlex.quote(f'{self.claim_dir}/teardown.lock')}",
+            f"mkdir -p {shlex.quote(self.claim_dir)}/revoked",
+            f"exec 9>{shlex.quote(self.claim_lock)}",
             "flock 9",
+            f": > {shlex.quote(self.revoked_path(claim))}",
             f"if mkdir {lease} 2>/dev/null; then printf %s {shlex.quote(claim)} > {lease}/claim",
             f'elif [ "$(cat {lease}/claim 2>/dev/null)" != {shlex.quote(claim)} ]; then '
             f'echo "another deploy holds slot {self.compose_project}, so it is left as it is"; exit 0',
@@ -215,6 +221,16 @@ class StackLayout:
             f"rm -rf {lease}",
         ])
 
+    @property
+    def claim_lock(self) -> str:
+        """The file a slot's claims and claim-scoped teardowns lock, one at a time."""
+        return f"{self.claim_dir}/teardown.lock"
+
+    def revoked_path(self, claim: str) -> str:
+        """The marker a teardown under ``claim`` leaves, after which ``claim`` is never granted."""
+        check_claim(claim)
+        return f"{self.claim_dir}/revoked/{claim}"
+
     def scratch_path(self, name: str) -> str:
         return f"{self.scratch_prefix}{name}"
 
@@ -227,3 +243,10 @@ class StackLayout:
 
 
 DEFAULT_STACK_LAYOUT = StackLayout()
+_CLAIM = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def check_claim(claim: object) -> None:
+    """Raise unless ``claim`` is a claim id a slot's files can be named by: 1 to 64 letters, digits, '_' or '-'."""
+    if not isinstance(claim, str) or not _CLAIM.fullmatch(claim):
+        raise ValueError(f"a slot's claim must be 1 to 64 letters, digits, '_' or '-', got {claim!r}")

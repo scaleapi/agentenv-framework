@@ -144,7 +144,7 @@ async def test_with_shared_boxes_off_no_shared_box_is_created(modal_api, monkeyp
     modal_api.sb = modal_sb()
 
     with pytest.raises(RuntimeError, match=SHARED_BOXES_ENV):
-        await provider(ModalVmSandboxProvider).create_shared_box("box-1", setup_for_gateway=False)
+        await provider(ModalVmSandboxProvider).create_shared_box("box-1", SIZE, setup_for_gateway=False)
 
     modal_api.create.assert_not_called()
 

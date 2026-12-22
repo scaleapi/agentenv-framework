@@ -57,6 +57,18 @@ def _torn_down(vm: _RecordingVm, layout: StackLayout = SLOT_1) -> int:
     return sum(_is_teardown(script, layout) for script in _scripts(vm))
 
 
+def _teardown_claims(vm: _RecordingVm, layout: StackLayout = SLOT_1) -> list[str | None]:
+    """The claim each teardown of ``layout`` ran under, in order; None for one that tears down whoever holds it."""
+    by_script = {layout.teardown_script_of(claim): claim for claim in _granted_claims(vm)}
+    return [by_script.get(script) for script in _scripts(vm) if _is_teardown(script, layout)]
+
+
+def _granted_claims(vm: _RecordingVm) -> list[str]:
+    """The claim of each claim script ``vm`` ran, in order."""
+    claims = [c[1][2] for c in vm.calls if c[0] == "exec" and c[1][:2] == ("bash", "-c") and "it still holds" in c[1][2]]
+    return [re.search(r"printf %s (\w+) > \S+/lease/claim", script).group(1) for script in claims]
+
+
 def _answering(vm: _RecordingVm, answer, *, script_with: str = "", curl_without_header: bool = False) -> None:
     """Have ``vm`` answer ``answer`` to a bash script containing ``script_with``, or to a curl sent without a header."""
     plain = vm.exec_with_output
@@ -108,6 +120,18 @@ async def test_a_slot_that_still_holds_anothers_stack_or_was_used_before_is_refu
     assert _torn_down(vm) == 0
 
 
+@pytest.mark.asyncio
+async def test_a_slot_another_owner_claimed_is_contended_and_left_as_it_is():
+    vm = _box()
+    _answering(vm, (75, "another owner claimed it\n", ""), script_with="claimed")
+
+    with pytest.raises(SlotContended, match="another owner claimed it"):
+        await _deploy(stack_layout=SLOT_1, existing_sandbox=vm)
+
+    assert not [c for c in vm.calls if c[0].startswith("load")]
+    assert _torn_down(vm) == 0
+
+
 @pytest.mark.parametrize("interruption", [asyncio.CancelledError(), ConnectionError("connection dropped")],
                          ids=["cancelled", "connection dropped"])
 @pytest.mark.asyncio
@@ -144,7 +168,7 @@ async def test_a_slot_whose_stack_escapes_its_caps_or_door_fails_its_deploy_and_
     with pytest.raises(RuntimeError, match="isn't held by its caps|not 401"):
         await _deploy(stack_layout=SLOT_1, existing_sandbox=vm)
 
-    assert _torn_down(vm) == 1
+    assert _teardown_claims(vm) == _granted_claims(vm) != []
     vm.terminate.assert_not_awaited()
 
 
@@ -690,10 +714,13 @@ async def test_a_slot_is_its_first_owners_for_the_boxs_life_who_may_claim_it_aga
 
     assert other == [None]
     assert again[0] is not None and again[0] != first
-    with pytest.raises(SlotContended, match="another owner claimed it"):
+    with pytest.raises(SlotContended, match="another deploy holds it"):
         await claim_slot(box, SLOT_1, "booking-2", new_claim())
     with pytest.raises(SlotContended, match="another deploy holds it"):
         await claim_slot(box, SLOT_1, "booking-1", new_claim())
+    await tear_down_slot(box, SLOT_1, again[0])
+    with pytest.raises(SlotContended, match="another owner claimed it"):
+        await claim_slot(box, SLOT_1, "booking-2", new_claim())
 
 
 @pytest.mark.asyncio
@@ -739,22 +766,55 @@ async def test_a_slot_stays_held_until_every_teardown_of_its_claim_has_finished(
     (tmp_path / "left").write_text("cid-first")
     (tmp_path / "pause").touch()
     slow = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
-    repeat = None
+    repeat = claim = None
     try:
         async with asyncio.timeout(_SCRIPT_TIMEOUT_S):
             while not (tmp_path / "paused").exists() and not slow.done():
                 await asyncio.sleep(0.01)
         assert not slow.done()
         repeat = asyncio.create_task(tear_down_slot(box, SLOT_1, first))
-        await asyncio.wait({repeat}, timeout=1)
         (tmp_path / "left").write_text("")
-        with pytest.raises(SlotContended, match="another deploy holds it"):
-            await claim_slot(box, SLOT_1, "booking-1", new_claim())
+        claim = asyncio.create_task(claim_slot(box, SLOT_1, "booking-1", new_claim()))
+        await asyncio.wait({repeat, claim}, timeout=1)
+        assert not repeat.done() and not claim.done()
     finally:
         (tmp_path / "go").touch()
-        await asyncio.gather(slow, *[task for task in (repeat,) if task is not None])
+        await asyncio.gather(slow, *[task for task in (repeat, claim) if task is not None])
 
-    assert await claim_slot(box, SLOT_1, "booking-1", new_claim()) != first
+    assert claim.result() != first
+    with pytest.raises(SlotContended, match="another deploy holds it"):
+        await claim_slot(box, SLOT_1, "booking-1", new_claim())
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_reaches_the_box_after_its_own_teardown_is_never_granted(tmp_path):
+    box = _LocalBox(tmp_path)
+    late = new_claim()
+    await tear_down_slot(box, SLOT_1, late)
+
+    with pytest.raises(SlotContended, match="revoked this claim"):
+        await claim_slot(box, SLOT_1, "booking-1", late)
+
+    assert await claim_slot(box, SLOT_1, "booking-1", new_claim()) != late
+
+
+@pytest.mark.asyncio
+async def test_a_slot_another_deploy_holds_is_contended_even_while_its_stack_is_up(tmp_path):
+    box = _LocalBox(tmp_path)
+    await claim_slot(box, SLOT_1, "booking-1", new_claim())
+    box.left = "cid-mcp"
+
+    with pytest.raises(SlotContended, match="another deploy holds it"):
+        await claim_slot(box, SLOT_1, "booking-1", new_claim())
+
+
+@pytest.mark.asyncio
+async def test_a_claim_the_box_granted_is_granted_again_when_asked_again(tmp_path):
+    box = _LocalBox(tmp_path)
+    claim = await claim_slot(box, SLOT_1, "booking-1", new_claim())
+    box.left = "cid-mcp"
+
+    assert await claim_slot(box, SLOT_1, "booking-1", claim) == claim
 
 
 @pytest.mark.parametrize("recorded_claim", [True, False], ids=["its claim", "no claim"])
