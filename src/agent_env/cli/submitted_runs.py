@@ -131,7 +131,12 @@ def _echo_step(run: SubmittedRun, step_id: str, passed: bool, step_lines) -> Non
     vid = getattr(step, "verifier_id", None)
     if not passed or not (step_lines or vid):
         return
-    context = _step_context(run.instance, step_id)
+    try:
+        context = _step_context(run.instance, step_id)
+    except Exception as e:
+        _echo(run.tag, f"Could not read the output of step {step_id} ({type(e).__name__}); still following the run",
+              "yellow")
+        return
     if step_lines:
         for line in step_lines(step, context):
             _echo(run.tag, line, "green")

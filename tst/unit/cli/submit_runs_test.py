@@ -288,3 +288,35 @@ def test_a_run_that_ends_prints_its_result_once_in_place_of_the_runners_status(m
     assert result.exit_code == 0, result.output
     assert result.output.count("passed (check: 1); flagged: seed (task_error)") == 1, result.output
     assert "Run FAILED" not in result.output and "Task completed!" in result.output
+
+
+class _Naps(TaskStep):
+    type = "submit_runs_naps"
+    entity_refs = ()
+
+    def __init__(self, id):
+        super().__init__(id, None)
+
+    async def execute(self, context):
+        await asyncio.sleep(0.3)
+        return context
+
+
+def test_a_step_output_that_cannot_be_read_does_not_end_the_runs(monkeypatch, tmp_path, torn_down):
+    task = Task(id="t", version=1, steps=[_Grades("check"), _Naps("after")])
+
+    def unreadable(instance_id, generation=None):
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(get_task_instance_store(), "journal_entries_sync", unreadable)
+    cancelled = []
+    monkeypatch.setattr(local_runner.LocalRunner, "cancel", lambda self, run_id: cancelled.append(run_id))
+
+    result = _invoke(monkeypatch, task, "task", "run", "--id", "t", "--output-dir", str(tmp_path))
+
+    assert result.exit_code == 0, result.output
+    assert [r.status for r in run_store.list_runs(task_id="t")] == [RunStatus.COMPLETED]
+    assert cancelled == []
+    assert "Completed step [1/2]: submit_runs_grades (id=check)" in result.output
+    assert "Could not read the output of step check (TimeoutError); still following the run" in result.output
+    assert "score (verifier_id=check)" not in result.output
