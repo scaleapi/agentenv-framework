@@ -82,6 +82,25 @@ or one of them only where it is used.
   bridge address and use that address in its URL. Binding `0.0.0.0` also works, but exposes the
   service to the network.
 - A run's overrides name each role's model, endpoint and key under the keys `config/model.py` holds (`RUN_MODEL_KEYS`, `RUN_ENDPOINT_KEYS`, `RUN_API_KEY_KEYS`; read with `run_model`, `run_endpoint` and `run_api_key`): a judge's own endpoint and key win for the judge, then the run's. The steps that call a role's model and an eval's intent lock read them alike; `without_credentials` is how a record of them keeps no URL's user or password.
+- `[model] share_key_with_sandboxes = false` keeps the configured key for core's own calls, since code in a
+  sandbox can read its environment. An agent deploy, an agent install, an agent judge and the unit-test
+  verifier's container then take a key only from the run or the step (`get_sandbox_litellm_api_key`). An agent
+  deploy or an agent judge given none is refused before its sandbox starts, and a bundle's preflight names a
+  deploy that needs the configured key. An install works in a sandbox that is already up, and is refused
+  before its install commands run. The unit-test verifier runs without a key. A run that passes the
+  configured key itself is refused too, by value or by `secret:` / `env:` reference and under any name
+  (`refuse_kept_model_key`): in an agent's or the unit-test verifier's environment, as an install's or an
+  agent judge's key, as a `deploy_env`'s `litellm_api_key`, and in an environment's, a website's, a
+  computer's or an app's settings. `resolve_call` sends the configured key to the configured endpoint only,
+  so a role whose own URL is elsewhere needs that endpoint's own key. `[model.headers]` stay out of sandboxes
+  as well (`get_sandbox_model_headers`), since a header may carry a credential, and the local provider drops
+  the key from the environment of the commands it runs on this machine (`without_kept_model_key`). The
+  default, true, gives sandboxes the configured key and headers and changes none of this.
+  What the switch doesn't do: it matches the configured key exactly, so it isn't general secret isolation,
+  and a run's `env:` or `secret:` reference to any other secret still resolves into a sandbox; a credential
+  in the endpoint URL still goes with the URL; `bundle run` has no option that passes a key, so a bundle
+  whose agent or agent judge needs the configured one can't run; and `sail_vm` with `inject_model_key` is
+  refused like any other provider, though the key wouldn't enter its sandbox.
 - `[model.headers]` go with every call to the configured endpoint and nowhere else: `extra_headers` on
   agent-env's own calls, `LITELLM_EXTRA_HEADERS` (JSON, written by core, never read) for agents and the
   unit-test verifier. On `sail_vm` with `inject_model_key`, Sail sets them at egress like the key.

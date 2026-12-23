@@ -4,12 +4,13 @@ provider params, and the endpoint's headers. A ``ModelConfig`` value object pars
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 from agent_env.config.errors import ConfigError
@@ -140,6 +141,7 @@ class ModelConfig:
     roles: dict = field(default_factory=dict)
     params: dict = field(default_factory=dict)
     headers: dict = field(default_factory=dict)  # values may hold unresolved env:/secret: references
+    share_key_with_sandboxes: bool = True
 
     @classmethod
     def from_section(cls, section: dict, *, secret_resolver: SecretResolver) -> ModelConfig:
@@ -167,6 +169,9 @@ class ModelConfig:
             secret_resolver=secret_resolver,
         )
         _check_roles(cfg.get("roles", {}))
+        share = cfg.get("share_key_with_sandboxes", True)
+        if not isinstance(share, bool):
+            raise ConfigError(f"[model] share_key_with_sandboxes must be true or false, got {share!r}")
         return cls(
             base_url=cfg.get("base_url"),
             api_key=section.get("api_key"),
@@ -174,6 +179,7 @@ class ModelConfig:
             roles=cfg.get("roles", {}),
             params=cfg.get("params", {}),
             headers=dict(headers),
+            share_key_with_sandboxes=share,
         )
 
     def role_model(self, role: str) -> Optional[str]:
@@ -202,6 +208,30 @@ class ModelConfig:
         if self.api_key is None:
             return None
         return interpolate(self.api_key, secret_resolver=secret_resolver)
+
+    def kept_keys(self, *, secret_resolver: SecretResolver) -> frozenset[str]:
+        """The configured keys that ``share_key_with_sandboxes`` false keeps from sandboxes and from other endpoints:
+        ``LITELLM_API_KEY``'s and ``api_key``'s, which may differ; none where it is true. An ``api_key`` reference
+        that resolves to nothing names no key to keep, as when ``LITELLM_API_KEY`` stands in for it."""
+        if self.share_key_with_sandboxes:
+            return frozenset()
+        keys = {os.getenv(ENV_API_KEY)}
+        with contextlib.suppress(ConfigError):
+            keys.add(self._resolved_api_key(secret_resolver))
+        return frozenset(key for key in keys if key)
+
+    def kept_keys_in_environment(self) -> frozenset[str]:
+        """The kept keys this process's environment can hold: ``LITELLM_API_KEY``'s, and ``api_key``'s when it is
+        written out, an ``env:`` reference, or a ``secret:`` reference to a name this process has a variable of,
+        which is where the local secret store reads it. The secret store itself isn't read: a remote one could fail
+        a command that needs no key, and what it holds isn't in this environment."""
+        if self.share_key_with_sandboxes:
+            return frozenset()
+        keys = {os.getenv(ENV_API_KEY)}
+        if self.api_key is not None:
+            with contextlib.suppress(ConfigError):
+                keys.add(interpolate(self.api_key, secret_resolver=os.getenv))
+        return frozenset(key for key in keys if key)
 
     def is_endpoint(self, url: Optional[str]) -> bool:
         """Whether ``url`` names the configured endpoint (``LITELLM_BASE_URL``, else ``base_url``), by
@@ -234,7 +264,8 @@ class ModelConfig:
         model name needs one (override/env/config) and fails actionably without it. The configured key, from
         ``LITELLM_API_KEY`` or ``api_key``, goes only to the configured endpoint or a native route; a ``base_override``
         elsewhere needs ``default_api_key``, since without one ``litellm`` would fall back to provider keys in the
-        environment."""
+        environment, and where ``share_key_with_sandboxes`` is false that key can't be the configured one, whoever
+        passed it."""
         key = default_api_key
         configured_base = os.getenv(ENV_BASE_URL) or self.base_url
         if base_override:
@@ -253,6 +284,9 @@ class ModelConfig:
             if api_base is not None and not same_endpoint(api_base, configured_base):
                 raise ConfigError(no_key_for(api_base, "default_api_key"))
             key = os.getenv(ENV_API_KEY) or self._resolved_api_key(secret_resolver)
+        elif (api_base is not None and not same_endpoint(api_base, configured_base)
+              and key in self.kept_keys(secret_resolver=secret_resolver)):
+            raise ConfigError(kept_key_elsewhere(api_base))
         params = dict(self.params)
         headers = self.headers_for(api_base, secret_resolver=secret_resolver)
         if headers:
@@ -386,6 +420,36 @@ def no_key_for(url: str, how: str) -> str:
     """Why a model call or an agent pointed at ``url`` with no key of its own is refused, and ``how`` to give it one."""
     return (f"{_netloc(url)} isn't the configured model endpoint, so the configured key isn't sent there, and no key "
             f"was given with it. Pass one with it: {how}. Any non-empty value works for a server that needs no key.")
+
+
+def key_not_shared(how: str) -> str:
+    """Why an agent or a container given no key of its own gets none where ``[model] share_key_with_sandboxes`` is
+    false, and ``how`` to give it one."""
+    return ("[model] share_key_with_sandboxes is false, so the configured key isn't given to a sandbox, and no key "
+            f"was given with it. Pass one with it: {how}.")
+
+
+def strings_in(value: Any) -> Iterator[str]:
+    """Each string ``value`` holds: itself, or those among a mapping's values or a sequence's items, at any depth."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from strings_in(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from strings_in(item)
+
+
+KEPT_KEY_GIVEN = ("it was given the configured model key, which [model] share_key_with_sandboxes = false keeps out of "
+                  "sandboxes. Give it a key of its own.")
+
+
+def kept_key_elsewhere(url: str) -> str:
+    """Why a model call to ``url`` with the configured key passed as its own is refused where
+    ``[model] share_key_with_sandboxes`` is false."""
+    return (f"{_netloc(url)} isn't the configured model endpoint, and the key given with it is the configured one, "
+            "which [model] share_key_with_sandboxes = false sends nowhere else. Give it that endpoint's own key.")
 
 
 def _check_roles(roles: object) -> None:

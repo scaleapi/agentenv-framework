@@ -102,8 +102,11 @@ def test_agent_name_resolver_supplies_step_name():
 
 
 class _FakeConfig:
-    def get_litellm_api_key(self):
+    def get_sandbox_litellm_api_key(self, how):
         return "config-key"
+
+    def refuse_kept_model_key(self, values, who):
+        pass
 
     def resolve_reference(self, value):
         return value
@@ -477,6 +480,8 @@ class _HeadersConfig(_FakeConfig):
 
     def get_model_headers(self, base_url):
         return {"x-litellm-tags": "useCase:agent-env"}
+
+    get_sandbox_model_headers = get_model_headers
 
 
 def test_the_agents_model_headers_are_the_steps_else_the_configured_ones():

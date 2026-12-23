@@ -628,7 +628,7 @@ def model_endpoint_missing(needed: frozenset[str]) -> tuple[str, str] | None:
                                   ".agentenv/config.toml")
     if ENV_API_KEY in needed:
         try:
-            config.get_litellm_api_key()
+            config.get_sandbox_litellm_api_key(AGENT_KEY_HOW)
         except ConfigError as e:
             return ENV_API_KEY, f"its API key can't be read: {e}"
     return None

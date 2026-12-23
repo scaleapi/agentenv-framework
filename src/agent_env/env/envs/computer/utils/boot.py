@@ -132,8 +132,10 @@ def settings_environment(computer: ComputerArtifact, values: dict[str, Any], *, 
         value = secrets.token_urlsafe(24) if setting.generate else values.get(name, setting.default)
         if setting.secret and not setting.generate:
             value = get_config().resolve_reference(value)
+        get_config().refuse_kept_model_key([value, str(value)], f"A computer's setting {name!r}")
         environment[f"AGENTENV_SETTING_{name.upper()}"] = str(value)
     if driver_settings:
+        get_config().refuse_kept_model_key([driver_settings], "A computer's driver settings")
         environment[SETTINGS_ENV] = json.dumps(driver_settings)
     if tool_prefix:
         environment[TOOL_PREFIX_ENV] = tool_prefix
@@ -148,10 +150,13 @@ def app_settings_environment(apps: list[ComputerAppEnv], app_settings: dict[str,
     given = [(app, app_settings[app.environment_name]) for app in apps if app_settings.get(app.environment_name)]
     if not given:
         return {}
-    return {APP_SETTINGS_ENV: json.dumps({app.environment_name: {
+    resolved = {app.environment_name: {
         name: get_config().resolve_reference(value) if name in app.secret_settings(platform) and value is not None
         else value
-        for name, value in values.items()} for app, values in given})}
+        for name, value in values.items()} for app, values in given}
+    for app_name, values in resolved.items():
+        get_config().refuse_kept_model_key(values.values(), f"The settings of the app {app_name!r}")
+    return {APP_SETTINGS_ENV: json.dumps(resolved)}
 
 
 def recorded_app_settings(apps: list[ComputerAppEnv], app_settings: dict[str, dict],

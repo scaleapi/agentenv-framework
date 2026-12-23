@@ -5,7 +5,8 @@ digest of what it was resolved from (each layer's packages, sources, requirement
 arch, the request the resolver is given, the resolver itself and the lock's own shape), so any env with the same inputs
 reuses it. A build stages only the lock's files and installs them with the network closed (``composer``). A macOS VM
 bundle's venvs are locked the same way, their wheels resolved once in a VM of the base (``vm_bundle_inputs``,
-``store_resolved``, ``stage_wheels``)."""
+``store_resolved``, ``stage_wheels``), and an Android emulator's driver venv too, its wheels built once in the
+launcher's container."""
 
 from __future__ import annotations
 
@@ -155,15 +156,15 @@ def stage(lock: Lock, builder: Builder, store_id: str, fetched: dict[str, str]) 
 
 
 def vm_bundle_inputs(resolver: str, prepare: str, requirements: dict[str, str | None], protocol: Path | None, base: str,
-                     arch: str) -> str | None:
-    """The digest of everything a macOS VM bundle's lock is resolved from: the script that resolves it in the base,
-    which names what each venv adds, and the digest of the readying it sources, which pins the Python they run on; each
-    venv's requirements by its sha256, the protocol's source when it's staged, the base, the arch and the lock's shape;
-    None when it has no venv."""
+                     arch: str, *, os_type: str = "macos") -> str | None:
+    """The digest of everything a macOS VM bundle's lock, or an Android emulator's (``os_type`` ``android``), is
+    resolved from: the command that resolves it, which names what each venv adds, and the digest of what pins the Python
+    they run on; each venv's requirements by its sha256, the protocol's source when it's staged, the base, the arch and
+    the lock's shape; None when it has no venv."""
     if not requirements:
         return None
     return "sha256:" + hashlib.sha256(json.dumps({
-        "os": "macos", "resolver": resolver, "prepare": prepare, "requirements": requirements, "base": base,
+        "os": os_type, "resolver": resolver, "prepare": prepare, "requirements": requirements, "base": base,
         "arch": arch, "lock": _lock_shape(), "protocol": _folder_digest(protocol) if protocol is not None else None,
     }, sort_keys=True).encode()).hexdigest()
 

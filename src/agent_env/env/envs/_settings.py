@@ -29,4 +29,5 @@ def settings_problems(settings: Any, secret_settings: list[str]) -> list[str]:
 
 def settings_environment(settings: Mapping[str, Any]) -> dict[str, str]:
     resolved = {name: get_config().resolve_reference(value) for name, value in settings.items()}
+    get_config().refuse_kept_model_key(resolved.values(), "An environment's settings")
     return {name: value if isinstance(value, str) else json.dumps(value) for name, value in resolved.items()}
