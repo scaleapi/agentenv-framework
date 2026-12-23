@@ -55,7 +55,7 @@ def slot_compose(compose: str, layout: StackLayout, *, door_image: str, door_tok
     if not door_token:
         raise ValueError("a slot's door needs a token")
     networks = _slot_network_plan(index)
-    doc = yaml.safe_load(compose)
+    doc = yaml.load(compose, Loader=_ComposeLoader)
     services: dict[str, dict] = doc["services"]
     if DOOR_SERVICE_NAME in services:
         raise ValueError(f"a service is already named {DOOR_SERVICE_NAME!r}, the slot's door")
@@ -87,12 +87,33 @@ def pin_slot_images(compose: str, tags: Mapping[str, str]) -> str:
     """``compose``, a slot's compose file, with each service's image the tag ``tags`` gives it, the one its slot's
     load gave it alone (``VmSandbox.load_slot_images``). Raises for an image ``tags`` has no tag for, so no service
     of a slot runs from a tag other slots' loads can name."""
-    doc = yaml.safe_load(compose)
+    doc = yaml.load(compose, Loader=_ComposeLoader)
     for name, service in doc["services"].items():
         if (tag := tags.get(service.get("image"))) is None:
             raise ValueError(f"service {name!r} runs {service.get('image')!r}, which this slot didn't load")
         service["image"] = tag
     return yaml.dump(doc, Dumper=_OneLineDumper, sort_keys=False, width=float("inf"))
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """Reads every mapping key, and each service a ``depends_on`` list names, as the string it is written as, so a
+    service named ``on`` or ``123`` stays that name rather than becoming a bool or a number."""
+
+
+def _construct_compose_mapping(loader: _ComposeLoader, node: yaml.MappingNode) -> dict:
+    loader.flatten_mapping(node)
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = key_node.value if isinstance(key_node, yaml.ScalarNode) else loader.construct_object(key_node, deep=True)
+        if key == "depends_on" and isinstance(value_node, yaml.SequenceNode):
+            mapping[key] = [item.value if isinstance(item, yaml.ScalarNode) else loader.construct_object(item, deep=True)
+                            for item in value_node.value]
+        else:
+            mapping[key] = loader.construct_object(value_node, deep=True)
+    return mapping
+
+
+_ComposeLoader.add_constructor("tag:yaml.org,2002:map", _construct_compose_mapping)
 
 
 def _without_interpolation(value: object) -> object:

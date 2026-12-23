@@ -274,3 +274,25 @@ def test_a_slot_reads_each_dollar_as_written_not_from_the_boxs_environment():
     probes = [(name, service["healthcheck"]["test"]) for name, service in default["services"].items()
               if "$$1" in str(service.get("healthcheck"))]
     assert probes and all(slot["services"][name]["healthcheck"]["test"] == test for name, test in probes)
+
+
+def test_a_slot_keeps_service_names_yaml_would_read_as_a_bool_or_a_number():
+    servers = [MCPServerConfig(image="mcp-slack", environment_name=name) for name in ("on", "off", "123")]
+    doc = yaml.load(render(mcp_servers=servers, stack_layout=SLOT, door_token=TOKEN, host_port=SLOT.host_port),
+                    Loader=yaml.BaseLoader)
+
+    assert {"on", "off", "123"} <= doc["services"].keys()
+    assert all(isinstance(name, str) for name in doc["services"])
+    hosts = {entry.split(":")[0] for entry in doc["services"]["on"]["extra_hosts"]}
+    assert {"off", "123"} <= hosts
+
+
+def test_a_slot_keeps_a_depends_on_list_naming_such_a_service():
+    compose = yaml.safe_dump({"services": {
+        "on": {"image": "a", "networks": ["env-network"]},
+        "app": {"image": "b", "networks": ["env-network"], "depends_on": ["on"]},
+    }}).replace("- 'on'", "- on").replace("'on':", "on:")
+    doc = yaml.load(slot_compose(compose, SLOT, door_image="gw", door_token=TOKEN), Loader=yaml.BaseLoader)
+
+    assert "on" in doc["services"]
+    assert doc["services"]["app"]["depends_on"] == ["on"]
