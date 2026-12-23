@@ -6,6 +6,7 @@ and S3 reads; `_real_run` swaps in a sandbox that actually executes the script."
 from __future__ import annotations
 
 import ast
+import base64
 import json
 import re
 import signal
@@ -24,6 +25,7 @@ from agentenv_protocol.client import control_headers
 from agent_env.artifact import FileArtifact
 from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniverse
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv, EnvNeedsSandbox
+from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import Sandbox, VmSandbox
 from agent_env.task_step.context import DeployedAgent, DeployedSandbox, StepContextError, TaskStepContext
@@ -119,6 +121,7 @@ def _vm_sandbox_mock():
     sandbox.host_port = MagicMock(side_effect=lambda port: port)
     sandbox.scoped_name = MagicMock(side_effect=lambda name: name)
     sandbox.url_on_host = MagicMock(side_effect=lambda url: Sandbox.url_on_host(sandbox, url))
+    sandbox.is_shared_box = AsyncMock(return_value=False)
     return sandbox
 
 
@@ -181,6 +184,9 @@ class _RealSandbox:
 
     def __init__(self, root):
         self.root = Path(root)
+
+    async def is_shared_box(self):
+        return False
 
     async def write_file_from_text(self, content, path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -346,6 +352,22 @@ async def test_a_script_on_an_envs_host_gets_the_envs_address_and_mcp_endpoint_a
 
 
 @pytest.mark.asyncio
+async def test_a_script_for_a_server_env_on_a_vm_runs_on_its_host():
+    ctx = _make_context(with_agent=False)
+    ctx.deployed_envs[0] = DeployedSandboxEnv(
+        env_id="env-x", env_version=1, sandbox_id="sb-env", env_provider_type="server",
+        environment_card_url=_CARD_URL, environment_card={"name": "srv"},
+    )
+    with _sandbox([(0, "", ""), (0, "2", ""), (0, "{}", "")], agent_mode=False) as sandbox:
+        sandbox.tunnel_urls = {18765: "https://abc.modal.host"}
+        await _step(env_id="env-x").execute(ctx)
+
+    assert _written_input(sandbox)["env"] == {
+        "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {},
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_script_for_an_env_in_a_container_sandbox_runs_in_that_container_and_reaches_the_env_there(tmp_path):
     sandbox = _ContainerEnvSandbox({18765: "https://abc.modal.host"})
     provider = MagicMock()
@@ -367,6 +389,131 @@ async def test_a_script_for_an_env_in_a_container_sandbox_runs_in_that_container
         "id": "env-x", "url": "http://127.0.0.1:18765", "mcp_url": "http://127.0.0.1:18765/mcp", "headers": {},
     }
     assert not any(command[0] in ("sudo", "docker") for command in sandbox.commands)
+
+
+_SLOT = StackLayout.for_slot(3)
+_SLOT_TUNNEL = "https://slot3.modal.host"
+
+
+def _slot_context(**record):
+    ctx = _make_context(with_agent=False)
+    ctx.deployed_envs[0] = DeployedGatewayEnv(
+        env_id="env-x", env_version=1, sandbox_id="sb-env", gateway_url=_SLOT_TUNNEL, environment_card_url=
+        f"{_SLOT_TUNNEL}/.well-known/agent-env.json", environment_card={"name": "env-x"}, control_token="s3cret",
+        stack_layout=_SLOT.to_record(), door_token="d00r", **record)
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_a_script_for_an_env_in_a_slot_runs_in_the_slots_gateway_container_and_reaches_the_gateway_on_loopback():
+    def answer(*command):
+        if command[-3:] == ("ps", "-q", "gateway"):
+            return 0, "gw-cid\n", ""
+        return {"wc": (0, "2", ""), "cat": (0, "{}", "")}.get(command[6], (0, "", ""))
+
+    with _sandbox([], agent_mode=False) as sandbox:
+        sandbox.exec_with_output = AsyncMock(side_effect=answer)
+        sandbox.tunnel_urls = {_SLOT.host_port(18765): _SLOT_TUNNEL}
+        await _step(env_id="env-x").execute(_slot_context())
+
+    commands = [call.args for call in sandbox.exec_with_output.await_args_list]
+    assert commands[0] == ("sudo", *_SLOT.compose_argv, "ps", "-q", "gateway")
+    assert all(command[:6] == ("sudo", "docker", "exec", "-u", "0", "gw-cid") for command in commands[1:])
+    sandbox.exec_script.assert_not_awaited()
+    sandbox.write_host_file.assert_not_awaited()
+    sandbox.write_file_from_text.assert_not_awaited()
+    sandbox.docker_cp.assert_not_awaited()
+    written = _written_in_container(commands)
+    assert set(written) >= {f"/tmp/agent_env_run_code/run-code-1/{name}" for name in ("input.json", "runner.py")}
+    env = json.loads(written["/tmp/agent_env_run_code/run-code-1/input.json"])["env"]
+    assert (env["url"], env["mcp_url"]) == ("http://127.0.0.1:18765", "http://127.0.0.1:18765/mcp")
+    assert env["headers"]["Authorization"] == "Bearer s3cret"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target, on_host", [
+    ({"env_id": "env-x"}, False),
+    ({"sandbox_name": "bundler"}, False),
+    ({}, True),
+    ({}, False),
+], ids=["env-on-the-host", "sandbox", "agent-on-the-host", "agent-container"])
+async def test_nothing_runs_on_a_shared_box_outside_an_envs_slot(target, on_host):
+    ctx = _make_context()
+    ctx.deployed_sandboxes = _sandbox_context().deployed_sandboxes
+    ctx.deployed_agents[0].on_host = on_host
+    with _sandbox([], agent_mode=False) as sandbox, patch(
+        "agent_env.providers.sandbox_providers.sandbox_provider.get_sandbox_provider",
+        return_value=MagicMock(get_sandbox=AsyncMock(return_value=sandbox)),
+    ):
+        sandbox.sandbox_id, sandbox.is_shared_box = "box-1", AsyncMock(return_value=True)
+        with pytest.raises(StepContextError, match="on shared box"):
+            await _step(**target).execute(ctx)
+
+    sandbox.exec_with_output.assert_not_awaited()
+    sandbox.exec_script.assert_not_awaited()
+    sandbox.write_host_file.assert_not_awaited()
+
+
+def _written_in_container(commands) -> dict[str, str]:
+    """Each file the commands wrote in the container, by path, by running what they ran."""
+    files: dict[str, bytes] = {}
+    for command in commands:
+        if command[6:8] == ("python3", "-c") and command[8] == _run_code_module._APPEND_B64:
+            path, mode, chunk = command[9:]
+            files[path] = (b"" if mode == "w" else files[path]) + base64.b64decode(chunk)
+    return {path: data.decode() for path, data in files.items()}
+
+
+class _RunsHere:
+    """A sandbox whose commands run on this machine, ``python3`` as this interpreter."""
+
+    async def exec_with_output(self, *command):
+        done = subprocess.run([sys.executable if part == "python3" else part for part in command], capture_output=True)
+        return done.returncode, done.stdout.decode(), done.stderr.decode()
+
+
+@pytest.mark.parametrize("content", ["é" * _run_code_module._SLOT_WRITE_CHUNK + "end", ""], ids=["many pieces", "empty"])
+@pytest.mark.asyncio
+async def test_a_file_written_in_a_slots_container_arrives_whole(tmp_path, content):
+    target = _run_code_module._SlotTarget(_RunsHere(), (), "gw-cid", _SLOT)
+    path = tmp_path / "f"
+    path.write_text("stale")
+
+    await target.write_file(str(path), content)
+
+    assert path.read_text(encoding="utf-8") == content
+
+
+@pytest.mark.asyncio
+async def test_a_file_in_a_folder_written_in_a_slots_container_gets_its_folder(tmp_path):
+    target = _run_code_module._SlotTarget(_RunsHere(), (), "gw-cid", _SLOT)
+    path = tmp_path / "src" / "pkg" / "run.py"
+
+    await target.write_file(str(path), "print(1)\n")
+
+    assert path.read_text(encoding="utf-8") == "print(1)\n"
+
+
+def test_an_address_of_an_env_in_a_slot_off_its_gateway_is_left_out():
+    sandbox = _vm_sandbox_mock()
+    sandbox.tunnel_urls = {_SLOT.host_port(18765): _SLOT_TUNNEL, _SLOT.host_port(3000): "https://site.modal.host"}
+    target = _run_code_module._SlotTarget(sandbox, (), "gw-cid", _SLOT)
+
+    assert target._in_slot("https://site.modal.host/app") is None
+    assert target._in_slot(f"{_SLOT_TUNNEL}x/mcp") is None
+    assert target._in_slot(f"{_SLOT_TUNNEL}/svc/a") == "http://127.0.0.1:18765/svc/a"
+
+
+@pytest.mark.parametrize("listed", [(1, "", "no such project"), (0, "", ""), (0, "a\nb\n", "")],
+                         ids=["lookup fails", "no container", "two containers"])
+@pytest.mark.asyncio
+async def test_a_script_for_an_env_in_a_slot_whose_gateway_cant_be_found_runs_nowhere(listed):
+    with _sandbox([listed], agent_mode=False) as sandbox:
+        with pytest.raises(StepContextError, match="slot s3, whose gateway container isn't running"):
+            await _step(env_id="env-x").execute(_slot_context())
+
+    assert sandbox.exec_with_output.await_count == 1
+    sandbox.exec_script.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -501,6 +648,7 @@ async def test_sandbox_target_names_a_sandbox_the_run_never_deployed():
 def _container_sandbox(*, vm_backed):
     sandbox = AsyncMock(spec=VmSandbox) if vm_backed else AsyncMock()
     sandbox.mode = "container"
+    sandbox.is_shared_box = AsyncMock(return_value=False)
     sandbox.container_name = "agent-local-1"
     # reset_dir's `rm -rf` + `mkdir -p`, then the script run, `wc -c`, then `cat`.
     sandbox.exec_with_output = AsyncMock(

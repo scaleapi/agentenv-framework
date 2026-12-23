@@ -6,6 +6,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import enum
 import functools
 import hashlib
 import logging
@@ -31,6 +32,7 @@ from agent_env.providers.sandbox_providers.modal_image_build import context_imag
 
 if TYPE_CHECKING:
     from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+    from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandbox
 
 logger = logging.getLogger(__name__)
 
@@ -103,12 +105,130 @@ def _tunnel_url(t) -> str:
     return f"https://{t.host}" + (f":{t.port}" if t.port != 443 else "")
 
 
-async def _terminate_by_id(client, sandbox_id: str) -> None:
+#: The Modal sandbox tag that marks a VM as a shared box, several tasks' slots on one VM; its value is the box's id.
+SHARED_BOX_TAG = "agent_env_shared_box"
+SHARED_BOX_TAG_READ_FAILED_EVENT = "agent_env.modal_shared_box_tag_read_failed"
+#: The Modal sandbox tag that says a shared box's walls between its slots passed their self-test; its value is the
+#: WALLS_VERSION they passed. Only ``modal_vm_sandbox._mark_walls_verified`` writes it.
+WALLS_TAG = "agent_env_walls"
+WALLS_VERSION = "walls-v1"
+_TAG_READ_ATTEMPTS, _TAG_READ_BACKOFF_SECONDS = 3, 1.0
+#: Set to 1 on every process that creates a shared box or may terminate or reattach to one. Unset, no shared box can
+#: be created and no handle reads its tags to ask whether it is one, so a terminate is unconditional as it was before
+#: shared boxes, and a Modal tag-API failure can't stop an ordinary sandbox from ending. Every process of a deployment
+#: must have it set before any of them creates a shared box, or one without it could end a box's every slot.
+SHARED_BOXES_ENV = "AGENT_ENV_SHARED_BOXES"
+
+
+def shared_boxes_enabled() -> bool:
+    return os.environ.get(SHARED_BOXES_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+class _Unread(enum.Enum):
+    UNREAD = "unread"
+
+
+#: A handle's ``shared_box_id`` before its tags are read: one this process reattached to by id.
+UNREAD = _Unread.UNREAD
+SharedBox = Optional[str] | _Unread
+
+
+class SharedBoxTerminateRefused(Exception):
+    """A terminate that would have ended a shared box, or a ``terminate_shared_box`` naming a box the sandbox isn't;
+    the sandbox was left running."""
+
+    def __init__(self, sandbox_id: str, box_id: Optional[str], ending_box: Optional[str] = None):
+        self.sandbox_id, self.box_id = sandbox_id, box_id
+        if ending_box is None:
+            why = f"is shared box {box_id!r}, which only terminate_shared_box ends"
+        else:
+            why = f"is {f'shared box {box_id!r}' if box_id else 'no shared box'}, not shared box {ending_box!r}"
+        super().__init__(f"Modal sandbox {sandbox_id} {why}; it was not terminated")
+
+
+class SharedBoxMismatch(LookupError):
+    """A sandbox reached as shared box ``expected`` is tagged as another box, or as none."""
+
+    def __init__(self, sandbox_id: str, box_id: Optional[str], expected: str):
+        self.sandbox_id, self.box_id, self.expected = sandbox_id, box_id, expected
+        found = f"shared box {box_id!r}" if box_id else "no shared box"
+        super().__init__(f"Modal sandbox {sandbox_id} is {found}, not shared box {expected!r}")
+
+
+async def _read_tags(sb: modal.Sandbox) -> dict[str, str]:
+    """``sb``'s tags, the read retried; one that keeps failing raises, and NotFoundError raises at once."""
+    attempt = 1
+    while True:
+        try:
+            return dict(await sb.get_tags.aio())
+        except modal.exception.NotFoundError:
+            raise
+        except Exception:
+            if attempt == _TAG_READ_ATTEMPTS:
+                raise
+        await asyncio.sleep(_TAG_READ_BACKOFF_SECONDS * 2 ** (attempt - 1))
+        attempt += 1
+
+
+async def _has_exited(sb: modal.Sandbox) -> bool:
+    with contextlib.suppress(Exception):
+        return await sb.poll.aio() is not None
+    return False
+
+
+async def _is_shared_box(handle: ModalSandbox | ModalVmSandbox) -> bool:
+    """Whether a handle's sandbox is a shared box, its tags read once if the handle hasn't; a read that fails raises.
+    With shared boxes off, an unread handle is no shared box and nothing is read."""
+    if handle.shared_box_id is UNREAD and not shared_boxes_enabled():
+        handle.shared_box_id = None
+    if handle.shared_box_id is UNREAD:
+        handle.shared_box_id = (await _read_tags(handle._sb)).get(SHARED_BOX_TAG)
+    return handle.shared_box_id is not None
+
+
+async def _terminate(sb: modal.Sandbox, box: SharedBox, *, ending_box: Optional[str] = None) -> None:
+    """Terminate ``sb`` when it is the shared box ``ending_box``, or, with none, when it is no shared box; else raise
+    SharedBoxTerminateRefused. Every Modal terminate goes through here but the cleanup of a create that failed, whose
+    sandbox holds no slots yet. ``box`` is what the caller knows of ``sb``; UNREAD reads its tags, and one gone already
+    counts as terminated, as does one whose tags can't be read but which has exited. Tags that can't be read on a
+    sandbox still running leave it running and raise. With shared boxes off, a terminate that ends no box reads
+    nothing and terminates."""
+    if box is UNREAD and ending_box is None and not shared_boxes_enabled():
+        box = None
+    if box is UNREAD:
+        try:
+            box = (await _read_tags(sb)).get(SHARED_BOX_TAG)
+        except modal.exception.NotFoundError:
+            logger.info("Modal sandbox %s was already gone at terminate", sb.object_id)
+            return
+        except Exception as e:
+            if await _has_exited(sb):
+                logger.info("Modal sandbox %s had already exited at terminate", sb.object_id)
+                return
+            logger.warning(f"Modal sandbox {sb.object_id} was not terminated: its tags, which say whether it's a "
+                           f"shared box, couldn't be read: {fmt_exc(e)}",
+                           extra={"event": SHARED_BOX_TAG_READ_FAILED_EVENT, "modal_sandbox_id": sb.object_id})
+            raise
+    if box != ending_box:
+        raise SharedBoxTerminateRefused(sb.object_id, box, ending_box)
+    await sb.terminate.aio()
+
+
+async def _terminate_by_id(client, sandbox_id: str, *, ending_box: Optional[str] = None) -> None:
     try:
         sb = await modal.Sandbox.from_id.aio(sandbox_id, client=client)
-        await sb.terminate.aio()
+        await _terminate(sb, UNREAD, ending_box=ending_box)
     except modal.exception.NotFoundError:
         logger.info("Modal sandbox %s was already gone at terminate", sandbox_id)
+
+
+async def _terminate_handle(handle: ModalSandbox | ModalVmSandbox) -> None:
+    """Terminate a handle's sandbox through ``_terminate``, keeping the shared box a refusal found on the handle."""
+    try:
+        await _terminate(handle._sb, handle.shared_box_id)
+    except SharedBoxTerminateRefused as refused:
+        handle.shared_box_id = refused.box_id
+        raise
 
 
 def _host_within(host: str, ceiling: str) -> bool:
@@ -240,8 +360,9 @@ class ModalSandbox(Sandbox):
     type = "modal"
 
     def __init__(self, sb: modal.Sandbox, tunnel_urls: dict[int, str], i6pn_address: Optional[str] = None,
-                 network_policy: NetworkPolicy | None = None):
+                 network_policy: NetworkPolicy | None = None, shared_box_id: SharedBox = UNREAD):
         self._sb = sb
+        self.shared_box_id = shared_box_id
         self.sandbox_id = sb.object_id
         self.tunnel_urls = tunnel_urls
         self.i6pn_address = i6pn_address
@@ -256,7 +377,10 @@ class ModalSandbox(Sandbox):
         return f"[{self.i6pn_address}]" if self.i6pn_address else None
 
     async def terminate(self) -> None:
-        await self._sb.terminate.aio()
+        await _terminate_handle(self)
+
+    async def is_shared_box(self) -> bool:
+        return await _is_shared_box(self)
 
     async def exit_status(self) -> Optional[int]:
         return await self._sb.poll.aio()
@@ -594,6 +718,7 @@ class ModalSandboxProvider(SandboxProvider):
                 tunnel_urls,
                 i6pn_address=i6pn_address,
                 network_policy=effective,
+                shared_box_id=None,
             )
             sandbox.booted_image = RanImage(image_name, booted_id, sandbox.type) if booted_id else asked(pulled)
             if vnc_port in tunnel_urls:
@@ -673,6 +798,11 @@ def _attribution_tags(attribution: Attribution) -> dict[str, str]:
             continue
         if not _MODAL_TAG_KEY.fullmatch(key):
             raise ValueError(f"attribution key {key!r} can't be a Modal tag: use 1-63 of a-z A-Z 0-9 . _ -")
+        if key == SHARED_BOX_TAG:
+            raise ValueError(f"attribution key {key!r} is the tag that marks a shared box; only create_shared_box sets it")
+        if key == WALLS_TAG:
+            raise ValueError(f"attribution key {key!r} is the tag that says a shared box's walls passed their "
+                             "self-test; only that self-test sets it")
         tags[key] = _modal_tag_value(value)
     return tags
 
