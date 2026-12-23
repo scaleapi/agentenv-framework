@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import functools
 import subprocess
+import sys
+import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,6 +23,7 @@ from agent_env.providers.env_providers.env_gateway_provider import (
     SidecarConfig,
 )
 from agent_env.providers.env_providers.shared_box_slot import TEARDOWN_RETRIES, tear_down_slot
+from agent_env.providers.env_providers import stack_layout
 from agent_env.providers.env_providers.slot_compose import DOOR_SERVICE_NAME
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 
@@ -472,44 +477,71 @@ esac
 
 
 @pytest.mark.parametrize("keeps, ok", [(False, True), (True, False)], ids=["removed", "still-there"])
-def test_a_slot_teardown_counts_a_network_already_gone_as_removed_but_not_one_still_there(tmp_path, keeps, ok):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for name, body in (("docker", _TEARDOWN_DOCKER), ("rm", "#!/bin/sh\n")):
-        (bin_dir / name).write_text(body)
-        (bin_dir / name).chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "KEEPS": "1" if keeps else "0", "UNTAGGED": str(tmp_path / "untagged")}
+def test_a_slot_teardown_counts_a_network_already_gone_as_removed_but_not_one_still_there(tmp_path, monkeypatch, keeps,
+                                                                                         ok):
+    env = {**_teardown_env(tmp_path, monkeypatch), "KEEPS": "1" if keeps else "0", "UNTAGGED": str(tmp_path / "untagged")}
 
     ran = subprocess.run(["bash", "-c", StackLayout.for_slot(7).teardown_script], env=env, capture_output=True)
 
     assert (ran.returncode == 0) is ok
 
 
-def _untag(tmp_path, **env) -> tuple[int, list[str]]:
-    """Run slot 7's teardown against a fake docker whose ``images`` lists ``SLOT_TAGS`` for slot 7's prefix only."""
+def _teardown_env(tmp_path, monkeypatch) -> dict[str, str]:
+    """An environment for running a slot teardown on this machine: the fake docker, an ``rm`` that only logs its
+    arguments to ``$RM_LOG`` when set, a ``flock`` that locks the shell's fd as util-linux's does, and the slots'
+    claim dirs under ``tmp_path``."""
+    monkeypatch.setattr(stack_layout, "CLAIMED_SLOTS_DIR", str(tmp_path / "claimed"))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("docker", _TEARDOWN_DOCKER), ("rm", "#!/bin/sh\n")):
+    stubs = {
+        "docker": _TEARDOWN_DOCKER,
+        "rm": '#!/bin/sh\n[ -z "$RM_LOG" ] || echo "$@" >> "$RM_LOG"\n',
+        "flock": f"#!{sys.executable}\nimport fcntl, sys\nfcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)\n",
+    }
+    for name, body in stubs.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
+    return {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+
+
+def test_a_claimless_teardown_waits_for_a_claim_in_progress_and_leaves_its_lease_until_then(tmp_path, monkeypatch):
+    env = {**_teardown_env(tmp_path, monkeypatch), "UNTAGGED": str(tmp_path / "untagged"),
+           "RM_LOG": str(tmp_path / "rm.log")}
+    slot = StackLayout.for_slot(7)
+    Path(slot.claim_dir).mkdir(parents=True)
+
+    with open(slot.claim_lock, "w") as claim_in_progress:
+        fcntl.flock(claim_in_progress, fcntl.LOCK_EX)
+        teardown = subprocess.Popen(["bash", "-c", slot.teardown_script], env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+        time.sleep(1)
+        assert teardown.poll() is None
+        assert not (tmp_path / "rm.log").exists()
+
+    assert teardown.wait(timeout=30) == 0
+    assert f"{slot.claim_dir}/lease" in (tmp_path / "rm.log").read_text()
+
+
+def _untag(tmp_path, monkeypatch, **env) -> tuple[int, list[str]]:
+    """Run slot 7's teardown against a fake docker whose ``images`` lists ``SLOT_TAGS`` for slot 7's prefix only."""
     untagged = tmp_path / "untagged"
-    ran = subprocess.run(["bash", "-c", StackLayout.for_slot(7).teardown_script], capture_output=True,
-                         env={"PATH": f"{bin_dir}:/usr/bin:/bin", "UNTAGGED": str(untagged), **env})
+    env = {**_teardown_env(tmp_path, monkeypatch), "UNTAGGED": str(untagged), **env}
+    ran = subprocess.run(["bash", "-c", StackLayout.for_slot(7).teardown_script], capture_output=True, env=env)
     return ran.returncode, untagged.read_text().split() if untagged.exists() else []
 
 
 SLOT_7_TAGS = "agentenv-slot-image/s7-aa:latest agentenv-slot-image/s7-bb:latest"
 
 
-def test_a_slot_teardown_removes_the_tags_its_loads_gave_its_images(tmp_path):
-    assert _untag(tmp_path, SLOT_TAGS=SLOT_7_TAGS) == (0, SLOT_7_TAGS.split())
+def test_a_slot_teardown_removes_the_tags_its_loads_gave_its_images(tmp_path, monkeypatch):
+    assert _untag(tmp_path, monkeypatch, SLOT_TAGS=SLOT_7_TAGS) == (0, SLOT_7_TAGS.split())
 
 
-def test_a_slot_teardown_counts_a_tag_already_gone_as_removed_but_not_one_still_there(tmp_path):
+def test_a_slot_teardown_counts_a_tag_already_gone_as_removed_but_not_one_still_there(tmp_path, monkeypatch):
     (tmp_path / "gone").mkdir()
     (tmp_path / "kept").mkdir()
-    assert _untag(tmp_path / "gone", SLOT_TAGS=SLOT_7_TAGS, GONE_TAG="agentenv-slot-image/s7-aa:latest")[0] == 0
-    assert _untag(tmp_path / "kept", SLOT_TAGS=SLOT_7_TAGS, KEEPS_TAG="1")[0] != 0
+    assert _untag(tmp_path / "gone", monkeypatch, SLOT_TAGS=SLOT_7_TAGS, GONE_TAG="agentenv-slot-image/s7-aa:latest")[0] == 0
+    assert _untag(tmp_path / "kept", monkeypatch, SLOT_TAGS=SLOT_7_TAGS, KEEPS_TAG="1")[0] != 0
 
 
 def test_a_slots_teardown_untags_only_images_under_its_own_prefix():

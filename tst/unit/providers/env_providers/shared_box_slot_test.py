@@ -50,7 +50,8 @@ def _box(*, walls_verified: bool = True) -> _RecordingVm:
 
 def _is_teardown(script: str, layout: StackLayout = SLOT_1) -> bool:
     """Whether ``script`` tears down ``layout``, for whatever claim."""
-    return script.startswith("set -eu\n") and script.endswith(layout.teardown_script.removeprefix("set -eu"))
+    removal = layout.teardown_script.partition("\ncd /\n")[1:]
+    return script.startswith("set -eu\n") and script.endswith("".join(removal))
 
 
 def _torn_down(vm: _RecordingVm, layout: StackLayout = SLOT_1) -> int:

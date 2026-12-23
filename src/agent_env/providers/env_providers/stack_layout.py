@@ -180,10 +180,12 @@ class StackLayout:
         such as one whose caller was cancelled, is refused when it arrives rather than granted after this teardown.
         Then it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
         so no deploy claims the slot partway through, and when another claim holds the lease it leaves the slot as it
-        is and succeeds, as that claim was only granted once ``claim``'s stack was gone. It holds the slot's teardown
-        lock (``claim_lock``) from before that check until it exits, as ``claim_slot`` does around a claim, so a
-        repeated teardown of ``claim`` (a retry while the first still runs) waits for the first to finish rather than
-        ending a stack claimed after it, and no claim is granted partway through.
+        is and succeeds, as that claim was only granted once ``claim``'s stack was gone.
+
+        Every teardown, with or without ``claim``, holds the slot's teardown lock (``claim_lock``) from its start until
+        it exits, as ``claim_slot`` does around a claim. So it runs wholly before or wholly after any claim: a claim
+        granted while it waits keeps its lease, and a repeated teardown (a retry while the first still runs) waits for
+        the first to finish rather than ending a stack claimed after it.
 
         Before it lists anything it kills every process working in ``app_dir``, such as a ``compose up`` of this slot
         whose caller was cancelled while the command ran on, and waits up to ``_STOP_WAIT_S`` for them to end, so no
@@ -198,10 +200,9 @@ class StackLayout:
         lease = shlex.quote(f"{self.claim_dir}/lease")
         if claim is not None:
             check_claim(claim)
-        held = [] if claim is None else [
-            f"mkdir -p {shlex.quote(self.claim_dir)}/revoked",
-            f"exec 9>{shlex.quote(self.claim_lock)}",
-            "flock 9",
+        locked = [f"mkdir -p {shlex.quote(self.claim_dir)}/revoked", f"exec 9>{shlex.quote(self.claim_lock)}", "flock 9"]
+        held = locked if claim is None else [
+            *locked,
             f": > {shlex.quote(self.revoked_path(claim))}",
             f"if mkdir {lease} 2>/dev/null; then printf %s {shlex.quote(claim)} > {lease}/claim",
             f'elif [ "$(cat {lease}/claim 2>/dev/null)" != {shlex.quote(claim)} ]; then '
