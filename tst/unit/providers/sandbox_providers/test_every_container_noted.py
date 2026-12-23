@@ -38,6 +38,7 @@ EXEMPT = {
     "env/envs/computer/utils/android_emulator.py:exported_base": BUILDS,
     "env/envs/computer/utils/android_emulator.py:install_packages": BUILDS,
     "env/envs/computer/utils/android_emulator.py:prepared": BUILDS,
+    "env/envs/computer/utils/android_emulator.py:resolve_wheels": BUILDS,
     "env/envs/computer/utils/android_emulator.py:unpack_deb": BUILDS,
     "env/envs/computer/utils/thin_disk.py:compose": DISKS,
     "env/envs/computer/utils/thin_disk.py:converted": DISKS,

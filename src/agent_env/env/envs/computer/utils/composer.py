@@ -330,11 +330,16 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         settings = _build_settings_with_defaults(env, base)
         downloads = [download for download in layer.install.downloads or [] if download.arch in (None, arch)]
         cpus, memory_mb = boot.DISK_SIZES["android"]
+        # A driver whose requirements pin the protocol, as a release's do, gets that one, never this checkout's too.
+        checkout = protocol and _pinned_protocol(context / layer.folder, layer.install) is None
+        venv_protocol = context / "protocol" if checkout else None
+        inputs = _android_inputs(context / layer.folder, layer.install.python, venv_protocol, base_key, arch)
         key = attempt.key = _key(base=base_key, context=_digest(context), build_settings=settings,
                                  install=layer.install.model_dump(mode="json"),
                                  emulator=emulator.model_dump(exclude={"sdk"}),
                                  prepare=builder.sha256_of(android_emulator.PREPARE),
                                  signing=builder.sha256_of(android_emulator.SIGNING),
+                                 lock=inputs,
                                  size=[cpus, memory_mb], layout=android_emulator.LAYOUT_VERSION, form="emulator",
                                  arch=arch, format=FORMAT)
         _, _, pinned = _stored(env, key)
@@ -376,10 +381,13 @@ def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: Compute
         python_folder = android_emulator.unpack_python(
             pinned_fetched(url, sha256, android_emulator.python_path(sha256), say), Path(work) / "python")
         android_emulator.downloaded(root / "composed" / "beside" / name, downloads, say)
-        # A driver whose requirements pin the protocol, as a release's do, gets that one, never this checkout's too.
-        checkout = protocol and _pinned_protocol(context / layer.folder, install) is None
-        android_emulator.install_packages(root / "composed" / "beside" / name, install.python,
-                                          context / "protocol" if checkout else None, python_folder, launcher_image)
+        wheels = None
+        if inputs is not None:
+            lock = _android_lock(env, inputs, context / layer.folder, layer.install.python, venv_protocol, arch, pair,
+                                 progress)
+            packages.stage_wheels(lock, Path(work), env.stored_id)
+            wheels = Path(work) / packages.staged_wheels(Path(layer.folder).name)
+        android_emulator.install_packages(root / "composed" / "beside" / name, wheels, python_folder, launcher_image)
         attempt.stage = "prepare"
         progress.at(pair, "composing", "booting the device once to ready it, its settings applied and its apps in"
                     + (", and to save the snapshot deploys boot from" if emulator.snapshot else ""))
@@ -548,6 +556,38 @@ def _composed_windows_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
                                       lock="windows-disk", key=key, made=made, build=build, registry=registry, say=say,
                                       labels={windows_disk.EXPIRES_LABEL: expires}, extra={"expires": expires})
     return attempt.result
+
+
+def _android_inputs(folder: Path, requirements: str | None, protocol: Path | None, base_key: str,
+                    arch: str) -> str | None:
+    """The digest of what the Android driver's venv is resolved from, its requirements in the staged layer ``folder``
+    and the protocol's source ``protocol`` when a checkout's is installed, which keys its image: known without
+    resolving, so an image a store or mirror holds is found on a machine that couldn't resolve it. None when the venv
+    adds nothing."""
+    venv = {} if requirements is None and protocol is None else {
+        folder.name: builder.sha256_of(folder / requirements) if requirements else None}
+    return packages.vm_bundle_inputs(shlex.join(android_emulator.RESOLVE), android_emulator.python()[1], venv,
+                                     protocol, base_key, arch, os_type="android")
+
+
+def _android_lock(env: ComputerEnv, inputs: str, folder: Path, requirements: str | None, protocol: Path | None,
+                  arch: str, pair: str, progress: _Progress) -> packages.Lock:
+    """The lock of the Android driver's venv of ``inputs`` (``_android_inputs``): the one stored for them, or one
+    resolved first, its wheels built in the launcher's container by the CPython the venv runs on. One resolve of given
+    inputs runs on a machine at once; another waits, then takes its lock."""
+    with holding_locks([f"android-resolve:{inputs}"], lambda: progress.at(
+            pair, "waiting", "waiting for the resolve of the same wheels under way on this machine")):
+        if (lock := packages.stored(inputs, env.stored_id)) is not None:
+            return lock
+        progress.at(pair, "resolving", "resolving the driver's Python packages")
+        url, sha256 = android_emulator.python()
+        with tempfile.TemporaryDirectory(prefix="agentenv-resolve-") as work:
+            python_folder = android_emulator.unpack_python(pinned_fetched(
+                url, sha256, android_emulator.python_path(sha256), lambda line: progress.say(f"{pair}: {line}")),
+                Path(work) / "python")
+            wheels = Path(work) / "wheels"
+            android_emulator.resolve_wheels(folder, requirements, protocol, python_folder, launcher(), wheels)
+            return packages.store_resolved(inputs, arch, {folder.name: wheels}, env.stored_id)
 
 
 def _vm_bundle_lock(env: ComputerEnv, base: ComputerArtifact, link: SandboxProvider, parts: list[macos_vm_bundle.Part],

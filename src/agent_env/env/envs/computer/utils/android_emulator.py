@@ -288,22 +288,40 @@ def unpack_python(tarball: Path, into: Path) -> Path:
     return into / "python"
 
 
-def install_packages(layer: Path, requirements: str | None, protocol: Path | None, python_folder: Path,
-                     launcher: str) -> None:
-    """The packages of the layer folder ``layer``'s ``requirements`` file, and the protocol from its source folder
-    ``protocol`` when this install runs from a checkout, installed into its ``venv/lib`` by base's CPython at
-    ``python_folder``, in ``launcher``'s image: linux/amd64, as the launcher that runs them is, whatever this machine
-    is."""
+#: How the driver venv's wheels are resolved; part of its lock's inputs, so a change resolves them again.
+RESOLVE = ["-m", "pip", "wheel", "--no-cache-dir", "--disable-pip-version-check", "--wheel-dir", "/wheels"]
+
+
+def resolve_wheels(layer: Path, requirements: str | None, protocol: Path | None, python_folder: Path, launcher: str,
+                   wheels: Path) -> None:
+    """The wheels of the layer folder ``layer``'s ``requirements`` file, and of the protocol from its source folder
+    ``protocol`` when it's staged, with all they depend on, built into ``wheels`` by base's CPython at
+    ``python_folder`` in ``launcher``'s image: linux/amd64, as the launcher that installs and runs them is. This is the
+    one step that reaches the package index; builds install from these wheels, by the lock that lists them."""
     wants = ([] if requirements is None else ["-r", f"/layer/{requirements}"]) + (
         [] if protocol is None else ["/protocol[computer,android]"])
     if not wants:
         return
-    mounts = ["-v", f"{python_folder}:/python:ro", "-v", f"{layer}:/layer"] + (
+    wheels.mkdir(parents=True, exist_ok=True)
+    mounts = ["-v", f"{python_folder}:/python:ro", "-v", f"{layer}:/layer:ro", "-v", f"{wheels}:/wheels"] + (
         [] if protocol is None else ["-v", f"{protocol}:/protocol"])
     subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "--user", f"{os.getuid()}:{os.getgid()}",
-                    "-e", "HOME=/tmp", *mounts, "--entrypoint", "/python/bin/python3", launcher,
-                    "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--target",
-                    "/layer/venv/lib", *wants],
+                    "-e", "HOME=/tmp", *mounts, "--entrypoint", "/python/bin/python3", launcher, *RESOLVE, *wants],
+                   check=True, capture_output=True, text=True)
+
+
+def install_packages(layer: Path, wheels: Path | None, python_folder: Path, launcher: str) -> None:
+    """The wheels in ``wheels``, the driver venv's lock staged, installed into the layer folder ``layer``'s
+    ``venv/lib`` by base's CPython at ``python_folder``, in ``launcher``'s image: linux/amd64, as the launcher that
+    runs them is, whatever this machine is. The network is closed and nothing beyond the lock's wheels is installed."""
+    files = [f"/wheels/{wheel.name}" for wheel in sorted(wheels.iterdir())] if wheels is not None else []
+    if not files:
+        return
+    subprocess.run(["docker", "run", "--rm", "--network=none", "--platform", "linux/amd64",
+                    "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
+                    "-v", f"{python_folder}:/python:ro", "-v", f"{layer}:/layer", "-v", f"{wheels}:/wheels:ro",
+                    "--entrypoint", "/python/bin/python3", launcher, "-m", "pip", "install", "--no-cache-dir",
+                    "--disable-pip-version-check", "--no-index", "--no-deps", "--target", "/layer/venv/lib", *files],
                    check=True, capture_output=True, text=True)
 
 
