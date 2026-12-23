@@ -630,6 +630,7 @@ class A2AAgent:
             resolved_env["LITELLM_BASE_URL"] = (provider or sandbox).url_from_sandbox(resolved_env["LITELLM_BASE_URL"])
 
         merged_env = await asyncio.to_thread(self._build_merged_env, resolved_env, a2a_port, credentials=credentials)
+        config.refuse_kept_model_key(merged_env.values(), f"Agent {self.id!r}")
         # Last, so no caller's env var stands in for it: the agent's extension routes take it from here on.
         control_token = new_control_token()
         merged_env[CONTROL_TOKEN_ENV] = control_token
@@ -754,11 +755,14 @@ class A2AAgent:
             url = resolved_env.get("LITELLM_BASE_URL") or self.default_env_vars.get("LITELLM_BASE_URL")
             if url and not config.is_model_endpoint(url):
                 raise ConfigError(f"Agent {self.id!r}: {no_key_for(url, AGENT_KEY_HOW)}")
-            resolved_env["LITELLM_API_KEY"] = config.get_litellm_api_key()
+            try:
+                resolved_env["LITELLM_API_KEY"] = config.get_sandbox_litellm_api_key(AGENT_KEY_HOW)
+            except ConfigError as e:
+                raise ConfigError(f"Agent {self.id!r}: {e}") from None
         if "LITELLM_BASE_URL" not in resolved_env and "LITELLM_BASE_URL" not in self.default_env_vars:
             resolved_env["LITELLM_BASE_URL"] = config.get_litellm_base_url()
         if MODEL_HEADERS_ENV not in resolved_env and MODEL_HEADERS_ENV not in self.default_env_vars:
-            headers = config.get_model_headers(
+            headers = config.get_sandbox_model_headers(
                 resolved_env.get("LITELLM_BASE_URL", self.default_env_vars.get("LITELLM_BASE_URL")))
             if headers:
                 resolved_env[MODEL_HEADERS_ENV] = json.dumps(headers)

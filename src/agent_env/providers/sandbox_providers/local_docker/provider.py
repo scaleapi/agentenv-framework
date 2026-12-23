@@ -528,7 +528,7 @@ class LocalSandbox(VmSandbox):
             stdin=stdin,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, _SANDBOX_ENV: self.sandbox_id},
+            env={**config.get_config().without_kept_model_key(os.environ), _SANDBOX_ENV: self.sandbox_id},
         )
 
     async def exec_with_output(self, *args: str) -> tuple[int, str, str]:

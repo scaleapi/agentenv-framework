@@ -472,8 +472,11 @@ def test_a_verifier_naming_its_target_wrong_is_refused(fields, problem):
 class _Config:
     """The two config reads ``_merged_env`` makes for the model endpoint, and no headers."""
 
-    def get_litellm_api_key(self):
+    def get_sandbox_litellm_api_key(self, how):
         return "sk-platform"
+
+    def refuse_kept_model_key(self, values, who):
+        pass
 
     def get_litellm_base_url(self):
         return "https://proxy.example"
@@ -483,6 +486,8 @@ class _Config:
 
     def get_model_headers(self, base_url):
         return {}
+
+    get_sandbox_model_headers = get_model_headers
 
 
 @pytest.fixture
