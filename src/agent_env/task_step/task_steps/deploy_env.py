@@ -256,6 +256,7 @@ class DeployEnvTaskStep(TaskStep):
         model_api_key = user_overrides.get("litellm_api_key")
         if model_api_key and _takes(env.deploy, "litellm_api_key"):
             deploy_kwargs["litellm_api_key"] = get_config().resolve_reference(model_api_key)
+            get_config().refuse_kept_model_key([deploy_kwargs["litellm_api_key"]], f"deploy_env '{self.id}'")
         if self.artifact_id is not None and _takes(env.deploy, "artifact_id"):
             deploy_kwargs["artifact_id"] = self.artifact_id
         if self.artifact_version is not None and _takes(env.deploy, "artifact_version"):

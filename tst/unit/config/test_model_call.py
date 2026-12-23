@@ -274,6 +274,26 @@ def test_a_url_elsewhere_needs_a_key_of_its_own(monkeypatch):
     assert (configured.model, configured.litellm_model) == ("claude-sonnet-4-6", "claude-sonnet-4-6")
 
 
+def test_a_url_elsewhere_is_refused_the_kept_key_however_it_is_named_and_sent_it_where_it_is_shared(monkeypatch):
+    secrets = {"own": "own-key", "configured": "configured-key"}
+    install_model_config(monkeypatch, secrets=secrets, base_url="https://gw.test/v1", api_key="configured-key")
+    shared = model_call.resolve_route("gpt-4.1-mini", api_key="secret:configured", api_base="https://other.test/v1",
+                                      who="j", key_how=_HOW)
+    assert (shared.call.api_key, shared.call.api_base) == ("configured-key", "https://other.test/v1")
+
+    install_model_config(monkeypatch, secrets=secrets, base_url="https://gw.test/v1", api_key="configured-key",
+                         share_key_with_sandboxes=False)
+    for named in ("configured-key", "secret:configured"):
+        with pytest.raises(ConfigError, match="other.test isn't the configured model endpoint.*sends nowhere else"):
+            model_call.resolve_route("gpt-4.1-mini", api_key=named, api_base="https://other.test/v1", who="j",
+                                     key_how=_HOW)
+    own = model_call.resolve_route("gpt-4.1-mini", api_key="secret:own", api_base="https://other.test/v1", who="j",
+                                   key_how=_HOW)
+    kept = model_call.resolve_route("claude-sonnet-4-6", api_key="secret:configured", api_base="https://gw.test/v1",
+                                    who="j", key_how=_HOW)
+    assert (own.call.api_key, kept.call.api_key) == ("own-key", "configured-key")
+
+
 def test_a_prefixed_name_with_no_endpoint_goes_by_its_provider(monkeypatch):
     _configure(monkeypatch, None)
 

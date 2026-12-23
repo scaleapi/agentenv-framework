@@ -28,6 +28,10 @@ model took longer than that over. A non-streaming `generateContent` call still s
 and so does the `/v1/chat/completions` bridge below. A model named with a provider prefix, such as `vertex_ai/global/gemini-3.1-pro-preview`, is handed to the
 CLI by its last segment, and the proxy translates its generate calls to `/v1/chat/completions` and back.
 
+When Google refuses a passthrough call with 400 `INVALID_THOUGHT_SIGNATURE` ("Corrupted thought signature", which
+the CLI ends the turn on), the proxy sends it once more with every thought signature in its history replaced by
+Google's documented stand-in `skip_thought_signature_validator`: the model loses its earlier reasoning, not the turn.
+
 A task's usage is what that proxy forwarded: every generate call the CLI made through its base URL (the main loop's,
 its subagents', its router, loop and next-speaker checks, compression, web tools and answered retries), each recorded in
 the trajectory as an `agentenv.model_call` event with its model, its counts and when it ended, and the task's `Usage` their sum, with each

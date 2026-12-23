@@ -128,10 +128,21 @@ class FakeNoKvm(FakeKvm):
 
 def _composed(tmp_path, monkeypatch, provider: SandboxProvider, held: dict[str, str] | None = None,
               driver_code: str = "class Phone: ...\n", downloads: list[Download] | None = None,
-              python: str | None = None) -> tuple[Env, list[str]]:
+              python: str | None = None, resolved: list[Path] | None = None) -> tuple[Env, list[str]]:
     """The env of the shipped android-13 and a phone driver of ``driver_code``, its amd64 emulator composed on
-    ``provider``, with an image store holding ``held``'s images by key; and the keys it looked up."""
+    ``provider``, with an image store holding ``held``'s images by key, and its venv's wheels resolved without docker,
+    each resolve's folder of requirements added to ``resolved``; and the keys it looked up."""
     looked_up: list[str] = []
+
+    def resolve_wheels(folder, requirements, protocol, python_folder, launcher, wheels):
+        (resolved if resolved is not None else []).append(folder)
+        wheels.mkdir(parents=True)
+        (wheels / "phone_deps-1.0-py3-none-any.whl").write_bytes(b"wheel")
+
+    monkeypatch.setattr(android_emulator, "resolve_wheels", resolve_wheels)
+    monkeypatch.setattr(android_emulator, "unpack_python", lambda tarball, into: into)
+    monkeypatch.setattr(composer, "pinned_fetched", lambda url, sha256, path, say: path)
+    monkeypatch.setattr(composer, "launcher", lambda: "launcher")
 
     def stored(env, key):
         looked_up.append(key)
@@ -157,7 +168,11 @@ def test_an_emulator_its_store_holds_is_reused_on_a_machine_without_kvm(local_st
                                                                          monkeypatch):
     _, (key,) = _composed(tmp_path, monkeypatch, FakeNoKvm())
 
-    env, _ = _composed(tmp_path, monkeypatch, FakeNoKvm(), held={key: f"registry.example/phone@{key}"})
+    # Found by what its venv is resolved from, so a machine that couldn't resolve it still finds it.
+    resolved: list[Path] = []
+    env, _ = _composed(tmp_path, monkeypatch, FakeNoKvm(), held={key: f"registry.example/phone@{key}"},
+                       resolved=resolved)
+    assert resolved == []
 
     result = env.metadata["composed"]["emulator"]["amd64"]
     assert (result["status"], result["reused"], result["image"]) == ("unverified", True, f"registry.example/phone@{key}")
@@ -187,6 +202,26 @@ def test_an_emulators_key_is_the_same_for_the_same_inputs_and_new_when_its_drive
 
     assert first == again != changed
     assert len({*first, *changed, *downloading, *one, *two}) == 5
+
+
+def test_an_emulators_venv_is_resolved_once_for_the_same_inputs_and_again_when_they_change(
+        local_stores, cli_routing, tmp_path, monkeypatch):
+    resolved: list[Path] = []
+    env, _ = _composed(tmp_path, monkeypatch, FakeNoKvm(), resolved=resolved)
+    quiet = SimpleNamespace(at=lambda *args: None, say=lambda line: None)
+    folder = tmp_path / "layer"
+    folder.mkdir()
+
+    def lock(requirements: str) -> None:
+        (folder / "requirements.txt").write_text(requirements)
+        inputs = composer._android_inputs(folder, "requirements.txt", None, "sha256:base", "amd64")
+        composer._android_lock(env, inputs, folder, "requirements.txt", None, "amd64", "emulator/amd64", quiet)
+
+    lock("adbutils==2.8.0\n")
+    lock("adbutils==2.8.0\n")
+    assert len(resolved) == 1
+    lock("adbutils==2.9.0\n")
+    assert len(resolved) == 2
 
 
 def test_a_drivers_downloads_are_fetched_by_sha256_and_put_at_their_place_in_its_folder(monkeypatch, tmp_path):
