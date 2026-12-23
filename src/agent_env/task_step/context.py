@@ -80,7 +80,7 @@ class AgentTurnInfraError(RuntimeError):
     run says nothing about the agent: its step fails once the run is recorded, and a ``retry_config`` can redo it."""
 
 _REDACTED_KEYS = {
-    "litellm_api_key", "judge_litellm_api_key", "usersim_api_key", "remote_tokens", "cf_access_client_secret",
+    "litellm_api_key", "role_api_keys", "usersim_api_key", "remote_tokens", "cf_access_client_secret",
     "model_headers", HEARTBEAT_KEY, SUSPEND_ON_WAIT_KEY,
 }
 
@@ -94,19 +94,19 @@ _CREDENTIAL_KEYS = frozenset(_REDACTED_KEYS | {
 def credential_key(key: str) -> bool:
     """Whether ``key`` names a credential agent-env handed out in the run, wherever it appears. Unlike storage, which
     keeps a bare reference to a redacted secret, what shows a run's values to a model withholds it whatever it holds."""
-    return key in _CREDENTIAL_KEYS
+    return key in _CREDENTIAL_KEYS or redacted_key(key)
 
 
 def redacted_key(key: str) -> bool:
     """Whether ``key`` names a secret kept out of storage, as a run's API key: a bare reference to one is kept, naming
     which secret a run used rather than what it ran."""
-    return key in _REDACTED_KEYS
+    return key in _REDACTED_KEYS or isinstance(key, str) and key.endswith("_litellm_api_key")
 
 
 def _is_redacted(key: str, value: Any) -> bool:
     """Whether ``key`` holds a secret kept out of storage. A bare ``env:`` / ``secret:`` reference names one rather
     than holding it, so it is kept; one with a ``?default`` may carry the secret itself, so it is not."""
-    return key in _REDACTED_KEYS and not (
+    return redacted_key(key) and not (
         isinstance(value, str) and value.startswith((ENV_REF_PREFIX, SECRET_REF_PREFIX)) and "?" not in value
     )
 
@@ -114,7 +114,7 @@ def _is_redacted(key: str, value: Any) -> bool:
 def _holds_redacted_key(value: Any) -> bool:
     """Whether ``value`` carries a ``_REDACTED_KEYS`` entry at any depth."""
     return isinstance(value, dict) and any(
-        k in _REDACTED_KEYS or _holds_redacted_key(v) for k, v in value.items()
+        redacted_key(k) or _holds_redacted_key(v) for k, v in value.items()
     )
 
 
@@ -122,7 +122,7 @@ def regraft_redacted_keys(source: dict, target: dict) -> None:
     """Copy every ``_REDACTED_KEYS`` value in ``source`` into ``target`` in place; the inverse
     of ``strip_redacted_keys`` for a context rebuilt from a stored document."""
     for k, v in source.items():
-        if k in _REDACTED_KEYS:
+        if redacted_key(k):
             target[k] = v
         elif isinstance(v, dict):
             child = target.get(k)

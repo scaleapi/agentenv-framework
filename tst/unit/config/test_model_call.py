@@ -326,3 +326,55 @@ def test_a_call_is_cut_off_by_a_cancel_or_a_timeout_even_one_a_retry_gave_up_on(
 
     assert all(model_call.cut_off(e) for e in (timeout, gave_up, asyncio.CancelledError()))
     assert not any(model_call.cut_off(e) for e in (refused, ValueError("bad answer")))
+
+
+@pytest.mark.asyncio
+async def test_complete_keeps_multimodal_message_and_request_options(monkeypatch):
+    _configure(monkeypatch, None)
+    route = model_call.resolve_route("openai/example", api_key="dummy", api_base=None, who="test", key_how=_HOW)
+    options = {"tools": [{"type": "function", "function": {"name": "paint"}}],
+               "modalities": ["image", "text"], "extra_body": {"seed": 7}}
+    message = {"role": "assistant", "content": None, "reasoning_content": "planning",
+               "images": [{"index": 0, "type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}],
+               "tool_calls": [{"type": "function", "id": "1", "function": {"name": "paint", "arguments": "{}"}}]}
+
+    async def respond(**kwargs):
+        assert {key: kwargs[key] for key in options} == options
+        return litellm.ModelResponse(choices=[{"message": message}], usage=litellm.Usage(prompt_tokens=2))
+
+    monkeypatch.setattr(litellm, "acompletion", respond)
+    reply = await model_call.complete(route, _USER, timeout=5, **options)
+    assert reply.content == "" and reply.reasoning_content == "planning"
+    assert reply.images == message["images"]
+    assert reply.tool_calls[0]["function"]["name"] == "paint"
+    assert reply.raw_response["choices"][0]["message"] == reply.raw_message
+    assert reply.raw_message["reasoning_content"] == "planning"
+
+
+@pytest.mark.asyncio
+async def test_explicit_wire_body_preserves_reply_and_uses_configured_prices(monkeypatch, endpoint):
+    config = install_model_config(monkeypatch, base_url=endpoint + "/v1", api_key="local")
+    monkeypatch.setattr(config, "_model_prices", StubPrices({"lab/m": {"input": 2, "output": 8}}, source="list"))
+    _Endpoint.usage = _OPENAI_USAGE
+    _Endpoint.top = {"service_tier": "default", "extra_field": "kept"}
+    route = model_call.resolve_route("lab/m", api_key=None, api_base=None, who="test", key_how=_HOW)
+    body = {"model": "lab/m", "messages": _USER, "seed": 9}
+    reply = await model_call.post_openai_compatible(route, "/chat/completions", body, timeout=10)
+    assert reply.raw_response["extra_field"] == "kept"
+    assert reply.raw_response["model"] == "lab/m"
+    assert reply.raw_message == {"role": "assistant", "content": "ok"}
+    assert reply.service_tier == "default" and reply.cost.source == "list"
+    assert reply.cost.usd == pytest.approx(0.0028)
+
+
+@pytest.mark.asyncio
+async def test_image_generation_keeps_data_usage_and_bill(monkeypatch, endpoint):
+    _configure(monkeypatch, endpoint)
+    _Endpoint.billed = "0.04"
+    _Endpoint.top = {"data": [{"b64_json": "YQ=="}]}
+    _Endpoint.usage = {"input_tokens": 7, "output_tokens": 5}
+    route = model_call.resolve_route("paint", api_key=None, api_base=None, who="test", key_how=_HOW)
+    reply = await model_call.generate_image(route, "a tree", timeout=10)
+    assert reply.images == [{"b64_json": "YQ=="}] and reply.raw_message is None
+    assert reply.usage == _Endpoint.usage and reply.endpoint_host == endpoint.removeprefix("http://")
+    assert reply.cost.usd == 0.04 and reply.cost.source == "provider"

@@ -558,7 +558,7 @@ class Config:
 
     def resolve_model(
         self,
-        role: model_config.ModelRole,
+        role: model_config.RoleName,
         *,
         step_params: str | None = None,
         run: str | None = None,

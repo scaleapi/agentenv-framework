@@ -1,3 +1,4 @@
+from .call_model import CallModelTaskStep
 from .mcp_cli_builder.build_mcp_cli import BuildMcpCliTaskStep
 from .deploy_agent import DeployAgentTaskStep
 from .deploy_env import DeployEnvTaskStep
@@ -23,5 +24,5 @@ from .add_skills import AddSkillsTaskStep
 from .apply_server_config import ApplyServerConfigStep, ConfigDirective
 from .verifiers.agent_prompt_response_verifier import AgentPromptResponseVerifierTaskStep
 
-__all__ = ["AddSkillsTaskStep", "ApplyServerConfigStep", "ConfigDirective", "AgentPromptResponseVerifierTaskStep", "BuildMcpCliTaskStep",
+__all__ = ["AddSkillsTaskStep", "ApplyServerConfigStep", "ConfigDirective", "AgentPromptResponseVerifierTaskStep", "BuildMcpCliTaskStep", "CallModelTaskStep",
     "DeployAgentTaskStep", "DeployEnvTaskStep", "EnvOutcomeVerifierTaskStep", "LoadArtifactTaskStep", "ModifyEnvToolAccessStep", "PromptAgentTaskStep", "RubricsVerifierTaskStep", "VerifyMCPEnvAssessmentStep", "VerifyMCPToolSchemaTaskStep", "VerifySpecConformanceTaskStep", "ValidationGateAggregatorStep", "VerifyUniverseLoadExportRoundtripStep", "CombineUniverseVerdictsStep", "VerifyEnvironmentCardStep", "VerifyCoreEnvironmentProtocolStep", "VerifyA2AAgentCardStep", "VerifyA2AAgentMCPStep", "VerifyCoreA2AProtocolStep", "VerifyA2ASkillConfigStep", "VerifyA2ATrajectoryStep", "ScoreAggregator"]

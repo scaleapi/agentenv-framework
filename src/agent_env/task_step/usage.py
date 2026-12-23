@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict
 from agentenv_protocol.a2a_agent import SERVICE_LEVEL_FIELDS, Usage, agreed_service_level, ttl_sum
 
 from agent_env.a2a_agent.protocol import read_usage
-from agent_env.config.model import ModelRole
+from agent_env.config.model import ModelRole, RoleName
 from agent_env.config.model_pricing import (
     Cost, CostStatus, PriceSource, ReportedBy, Tokens, configured_prices, price,
 )
@@ -319,11 +319,6 @@ def _unreported_calls(usage: Usage) -> int:
     """The calls a turn's usage says reported none, as the shipped agents put it in ``provider_details``."""
     value = usage.provider_details.get("unreported_calls")
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
-
-
-# A role a run's ledger records usage under: one core names (``ModelRole``), or the name of one a step outside core
-# names, as the ledger's roles are names.
-RoleName = ModelRole | str
 
 
 def _role_name(role: RoleName) -> str:

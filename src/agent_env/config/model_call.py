@@ -10,7 +10,9 @@ import io
 import math
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
+import httpx
 from agentenv_protocol.a2a_agent import Usage
 
 from agent_env.config.describe import is_secret_key, mask_value
@@ -46,6 +48,11 @@ class ModelReply:
     usage: Optional[dict]
     cost: Cost
     service_tier: Optional[str] = None
+    tool_calls: Optional[list[dict[str, Any]]] = None
+    reasoning_content: Optional[str] = None
+    images: Optional[list[Any]] = None
+    raw_message: Optional[dict[str, Any]] = None
+    raw_response: Optional[dict[str, Any]] = None
 
     def fields(self) -> dict[str, Any]:
         """The record of the call, beside its answer: ``usage``, ``model``, ``endpoint_host``, the cost's keys, and
@@ -103,7 +110,9 @@ def litellm_route(model: str, api_base: Optional[str], provider_of: Callable[...
 
 
 async def complete(route: ModelRoute, messages: list[dict], *, timeout: Optional[float],
-                   response_format: Optional[dict] = None, settings: Optional[dict[str, Any]] = None) -> ModelReply:
+                   response_format: Optional[dict] = None, settings: Optional[dict[str, Any]] = None,
+                   tools: Optional[list[dict[str, Any]]] = None, modalities: Optional[list[str]] = None,
+                   extra_body: Optional[dict[str, Any]] = None) -> ModelReply:
     """One chat completion by ``route``, raising what LiteLLM raises. ``settings`` are LiteLLM params for this call, such
     as ``reasoning_effort``, over the config's ``[model.params]``; a caller sends only those ``takes`` says the route
     takes."""
@@ -111,18 +120,75 @@ async def complete(route: ModelRoute, messages: list[dict], *, timeout: Optional
 
     request: dict[str, Any] = {ModelParam.MODEL: route.litellm_model, ModelParam.MESSAGES: messages,
                                ModelParam.TIMEOUT: timeout, **route.call.client_kwargs(), **(settings or {})}
-    if response_format is not None:
-        request[ModelParam.RESPONSE_FORMAT] = response_format
+    options = {"response_format": response_format, "tools": tools, "modalities": modalities, "extra_body": extra_body}
+    request.update({key: value for key, value in options.items() if value is not None})
     response = await litellm.acompletion(**request)
-    usage = getattr(response, "usage", None)
+    return _reply(route, _as_dict(response), _billed(getattr(response, "_hidden_params", None)))
+
+
+def _as_dict(value: Any) -> dict:
+    if isinstance(value, dict):
+        return value
+    return value.model_dump() if hasattr(value, "model_dump") else vars(value)
+
+
+def _reply(route: ModelRoute, raw: dict, billed: Optional[float], *, image: bool = False) -> ModelReply:
+    usage = raw.get("usage")
     usage = usage.model_dump() if hasattr(usage, "model_dump") else usage
     usage = usage if isinstance(usage, dict) else None
-    read = reply_usage(usage, getattr(response, "service_tier", None))
+    read = reply_usage(usage, raw.get("service_tier"))
     tokens = Tokens.of(read.to_dict(), one_call=True) if usage else None
-    cost = price(tokens, _billed(getattr(response, "_hidden_params", None)), model=route.model,
-                 prices=configured_prices(), reported_by=ReportedBy.PROVIDER)
-    return ModelReply(response.choices[0].message.content or "", route.model, route.endpoint_host, usage, cost,
-                      read.service_tier if read else None)
+    cost = price(tokens, billed, model=route.model, prices=configured_prices(), reported_by=ReportedBy.PROVIDER)
+    message = {} if image else _as_dict(_as_dict(raw["choices"][0])["message"])
+    images = raw.get("data") if image else message.get("images")
+    content = message.get("content") or ""
+    if isinstance(content, list):
+        images = images or [part["image_url"] for part in content if part.get("type") == "image_url"] or None
+        content = "".join(part["text"] for part in content if part.get("type") == "text")
+    return ModelReply(content, route.model, route.endpoint_host, usage, cost, read.service_tier if read else None,
+                      tool_calls=message.get("tool_calls"), reasoning_content=message.get("reasoning_content"),
+                      images=images, raw_message=None if image else message, raw_response=raw)
+
+
+async def post_openai_compatible(
+    route: ModelRoute, path: str, body: dict[str, Any], *, timeout: Optional[float],
+    settings: Optional[dict[str, Any]] = None, client: Optional[httpx.AsyncClient] = None,
+) -> ModelReply:
+    """Post a chat or image request without rewriting model names, message blocks or tool definitions.
+    The caller may share an HTTP client across calls. Only request settings become body fields."""
+    if not route.call.api_base or path not in ("/chat/completions", "/images/generations"):
+        raise ConfigError("A chat or image request needs a model endpoint and a supported path")
+    root = urlsplit(api_root(route.call.api_base))
+    url = root._replace(path=root.path + "/v1" + path).geturl()
+    params = {**route.call.params, **(settings or {})}
+    params.pop("custom_llm_provider", None)
+    headers = httpx.Headers(route.call.params.get("extra_headers"))
+    headers.update(params.pop("extra_headers", None) or {})
+    if route.call.api_key:
+        headers["Authorization"] = "Bearer " + route.call.api_key
+    extra = params.pop("extra_body", None) or {}
+    payload = {**params, **extra, **body, "model": route.model}
+    async with contextlib.AsyncExitStack() as stack:
+        if client is None:
+            client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
+        response = await client.post(url, json=payload, headers=headers, timeout=timeout, follow_redirects=False)
+        response.raise_for_status()
+        billed = _billed({"additional_headers": {
+            "llm_provider-x-litellm-response-cost": response.headers.get("x-litellm-response-cost")}})
+        return _reply(route, response.json(), billed, image=path == "/images/generations")
+
+
+async def generate_image(route: ModelRoute, prompt: str, *, timeout: Optional[float],
+                         settings: Optional[dict[str, Any]] = None) -> ModelReply:
+    """One image generation, preserving the provider's image data and usage."""
+    if route.call.api_base:
+        return await post_openai_compatible(route, "/images/generations", {"prompt": prompt},
+                                            timeout=timeout, settings=settings)
+    import litellm
+
+    response = await litellm.aimage_generation(model=route.litellm_model, prompt=prompt, timeout=timeout,
+                                                **{**route.call.client_kwargs(), **(settings or {})})
+    return _reply(route, _as_dict(response), _billed(getattr(response, "_hidden_params", None)), image=True)
 
 
 def sent_params(route: ModelRoute, settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -172,7 +238,7 @@ def cut_off(exc: BaseException) -> bool:
     import litellm
 
     return isinstance(exc, asyncio.CancelledError) or any(
-        isinstance(e, litellm.Timeout) for e in (exc, exc.__cause__))
+        isinstance(e, (litellm.Timeout, httpx.TimeoutException)) for e in (exc, exc.__cause__))
 
 
 def setup_errors() -> tuple[type[BaseException], ...]:
@@ -190,10 +256,20 @@ def _billed(hidden: object) -> Optional[float]:
     """What the endpoint billed for the call: a LiteLLM proxy's ``x-litellm-response-cost`` header, as LiteLLM reads
     it, never LiteLLM's own estimate, which its ``response_cost`` holds when the header is missing. None without the
     header, or for one that isn't a cost."""
-    from litellm.cost_calculator import get_response_cost_from_hidden_params
-
     if not isinstance(hidden, dict):
         return None
+    headers = hidden.get("additional_headers")
+    if isinstance(headers, dict):
+        raw = headers.get("llm_provider-x-litellm-response-cost")
+        if raw is None:
+            return None
+        try:
+            billed = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return billed if math.isfinite(billed) and billed >= 0 else None
+    from litellm.cost_calculator import get_response_cost_from_hidden_params
+
     try:
         billed = get_response_cost_from_hidden_params(hidden)
     except (TypeError, ValueError):

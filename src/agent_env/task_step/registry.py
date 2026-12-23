@@ -110,6 +110,7 @@ def _builtin_registry() -> dict[str, type["TaskStep"]]:
     from agent_env.task_step.task_steps.peer_agents import PeerAgentsTaskStep
     from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
     from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import AggregateVerifiersTaskStep
+    from agent_env.task_step.task_steps.call_model import CallModelTaskStep
     from agent_env.task_step.task_steps.run_code import RunCodeTaskStep
     from agent_env.task_step.task_steps.review import ReviewTaskStep
 
@@ -179,6 +180,7 @@ def _builtin_registry() -> dict[str, type["TaskStep"]]:
         _get_type(SnapshotEnvTaskStep): SnapshotEnvTaskStep,
         _get_type(SnapshotComputerEnvTaskStep): SnapshotComputerEnvTaskStep,
         _get_type(ComputerExecTaskStep): ComputerExecTaskStep,
+        _get_type(CallModelTaskStep): CallModelTaskStep,
         _get_type(RunCodeTaskStep): RunCodeTaskStep,
         _get_type(PeerAgentsTaskStep): PeerAgentsTaskStep,
         _get_type(VerifyA2ASnapshotStep): VerifyA2ASnapshotStep,

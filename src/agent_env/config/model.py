@@ -56,6 +56,7 @@ class ModelRole(StrEnum):
         return "user simulator" if self is ModelRole.USER_SIMULATOR else self.value
 
 
+RoleName = ModelRole | str
 ROLE_SYNONYMS: dict[str, ModelRole] = {"agent": ModelRole.SOLVER, "user": ModelRole.USER_SIMULATOR}
 
 # What a run's overrides name for each role, read by the steps that call the role's model and by an eval's intent lock,
@@ -77,19 +78,39 @@ def role_model_overrides(user_model: Optional[str] = None, judge_model: Optional
                                                             (ModelRole.JUDGE, judge_model)) if model}
 
 
-def run_model(role: ModelRole, overrides: Mapping[str, Any]) -> Optional[str]:
+_BUILTIN_ROLES = {**{role.value: role for role in ModelRole}, **ROLE_SYNONYMS}
+
+
+def _canonical_role(role: RoleName) -> RoleName:
+    return _BUILTIN_ROLES.get(role, role)
+
+
+def run_model(role: RoleName, overrides: Mapping[str, Any]) -> Optional[str]:
     """The model a run's ``overrides`` name for ``role``, None when they name none."""
-    return overrides.get(RUN_MODEL_KEYS[role]) or None
+    role = _canonical_role(role)
+    if isinstance(role, ModelRole):
+        return overrides.get(RUN_MODEL_KEYS[role]) or None
+    return overrides.get(f"{role}_model") or (overrides.get("role_models") or {}).get(role) or None
 
 
-def run_endpoint(role: ModelRole, overrides: Mapping[str, Any]) -> Optional[str]:
+def run_endpoint(role: RoleName, overrides: Mapping[str, Any]) -> Optional[str]:
     """The endpoint a run's ``overrides`` send ``role``'s calls to, None when they name none."""
-    return next((overrides[key] for key in RUN_ENDPOINT_KEYS[role] if overrides.get(key)), None)
+    role = _canonical_role(role)
+    if isinstance(role, ModelRole):
+        return next((overrides[key] for key in RUN_ENDPOINT_KEYS[role] if overrides.get(key)), None)
+    return (overrides.get(f"{role}_litellm_base_url") or (overrides.get("role_endpoints") or {}).get(role)
+            or overrides.get("litellm_base_url") or None)
 
 
-def run_api_key(role: ModelRole, overrides: Mapping[str, Any]) -> Optional[str]:
+def run_api_key(role: RoleName, overrides: Mapping[str, Any]) -> Optional[str]:
     """The key, or a reference to it, a run's ``overrides`` give ``role``'s calls, None when they give none."""
-    return next((overrides[key] for key in RUN_API_KEY_KEYS[role] if overrides.get(key)), None)
+    role = _canonical_role(role)
+    if isinstance(role, ModelRole):
+        return next((overrides[key] for key in RUN_API_KEY_KEYS[role] if overrides.get(key)), None)
+    return (overrides.get(f"{role}_litellm_api_key") or (overrides.get("role_api_keys") or {}).get(role)
+            or overrides.get("litellm_api_key") or None)
+
+
 JUDGE_FALLBACK_MODEL = "claude-sonnet-5-5"
 
 
@@ -109,7 +130,7 @@ class ModelSource(StrEnum):
 class ResolvedModel:
     """A role's model for one step and the layer it came from; both None when no layer names one."""
 
-    role: ModelRole
+    role: RoleName
     model: Optional[str]
     source: Optional[ModelSource]
 
@@ -176,14 +197,14 @@ class ModelConfig:
             headers=dict(headers),
         )
 
-    def role_model(self, role: str) -> Optional[str]:
+    def role_model(self, role: RoleName) -> Optional[str]:
         """``[model.roles]``'s model for ``role``, under its name or the synonym it had first; the map is open, so a
         plugin's own role is looked up by its name."""
-        canonical = ROLE_SYNONYMS.get(role, role)
+        canonical = _canonical_role(role)
         names = (canonical, *(synonym for synonym, named in ROLE_SYNONYMS.items() if named == canonical))
         return next((self.roles[name] for name in names if self.roles.get(name)), None)
 
-    def model_for_role(self, role: str, *, or_default: bool = True) -> Optional[str]:
+    def model_for_role(self, role: RoleName, *, or_default: bool = True) -> Optional[str]:
         """The ``[model.roles].<role>`` model, else ``default`` unless ``or_default`` is False."""
         return self.role_model(role) or (self.default if or_default else None)
 
@@ -263,7 +284,7 @@ class ModelConfig:
 
 
 def resolve_model(
-    role: ModelRole,
+    role: RoleName,
     *,
     step_params: Optional[str] = None,
     run: Optional[str] = None,
@@ -279,7 +300,7 @@ def resolve_model(
 
 
 def named_model(
-    role: ModelRole,
+    role: RoleName,
     *,
     step_params: Optional[str] = None,
     run: Optional[str] = None,
@@ -291,13 +312,13 @@ def named_model(
     for source, model in ((ModelSource.STEP_PARAMS, step_params), (ModelSource.RUN, run),
                           (ModelSource.STEP, step), (ModelSource.AGENT, agent)):
         if model:
-            return ResolvedModel(role, model, source)
+            return ResolvedModel(_canonical_role(role), model, source)
     return None
 
 
-def config_model(role: ModelRole, config: Optional[ModelConfig]) -> ResolvedModel:
-    """``role``'s model when no layer names one: ``[model.roles]``, then for the solver and the judge ``[model]
-    default``; a judge always has one, claude-sonnet-5-5 last."""
+def config_model(role: RoleName, config: Optional[ModelConfig]) -> ResolvedModel:
+    """Only the user simulator skips the default. Only the judge has a built-in fallback."""
+    role = _canonical_role(role)
     if config is not None:
         if model := config.role_model(role):
             return ResolvedModel(role, model, ModelSource.CONFIG_ROLE)
@@ -366,12 +387,15 @@ def without_credentials(value: Any, key: Optional[str] = None) -> Any:
     of a run's overrides: ``task_step.context.strip_redacted_keys`` drops the keys that hold secrets, this what a URL
     carries."""
     if isinstance(value, Mapping):
+        if key == "role_endpoints":
+            return {role: without_credentials(url, "litellm_base_url") for role, url in value.items()}
         return {k: without_credentials(v, k) for k, v in value.items()}
     if isinstance(value, list):
         return [without_credentials(v) for v in value]
     if not isinstance(value, str):
         return value
-    if key in RUN_ENDPOINT_OVERRIDES and (host := endpoint_host(value)):
+    endpoint = key in RUN_ENDPOINT_OVERRIDES or isinstance(key, str) and key.endswith("_litellm_base_url")
+    if endpoint and (host := endpoint_host(value)):
         return host
     try:
         parts = urlsplit(value)
