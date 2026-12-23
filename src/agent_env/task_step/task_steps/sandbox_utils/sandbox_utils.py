@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from agent_env.a2a_agent.protocol import TerminalResponse
 from agent_env.providers.sandbox_providers.sandbox_provider import build_sandbox_provider, get_sandbox_provider
+from agent_env.task_step.scrub import ScrubRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -20,23 +21,24 @@ _AGENT_CONTAINER_MARKER = "agent"
 _STREAM_TAIL_CHARS = 500
 
 
-def agent_error_text(error_message: Optional[str], response_text: Optional[str]) -> str:
-    """The agent's own failure text, bounded: its ``error_message``, else its response."""
-    return (error_message or response_text or "")[:_AGENT_ERROR_TEXT_LIMIT]
+def agent_error_text(error_message: Optional[str], response_text: Optional[str], secrets: ScrubRegistry) -> str:
+    """The agent's own failure text, bounded: its ``error_message``, else its response, scrubbed before the cut so no
+    part of a value survives it."""
+    return secrets.scrub(error_message or response_text or "")[:_AGENT_ERROR_TEXT_LIMIT]
 
 
-def ended_turn_error(state: Any, reply: TerminalResponse) -> str:
+def ended_turn_error(state: Any, reply: TerminalResponse, secrets: ScrubRegistry) -> str:
     """Why an A2A turn ended without completing, for a record: its state, then the agent's own error type and text
     (``state failed: error_type=api_error: ...``), so the cause survives the sandbox."""
     detail = ", ".join(f"{k}={v}" for k, v in (("error_type", reply.error_type), ("error_code", reply.error_code),
                                                 ("exception", reply.error_class)) if v)
-    text = agent_error_text(reply.error_message, reply.response_text)
+    text = agent_error_text(reply.error_message, reply.response_text, secrets)
     return ": ".join(part for part in (f"state {state}", detail, text) if part)
 
 
-async def fetch_container_logs(agent, tail: int = 500) -> Optional[str]:
+async def fetch_container_logs(agent, secrets: ScrubRegistry, tail: int = 500) -> Optional[str]:
     """Tail the docker logs of the agent's container, so a failed A2A task stays diagnosable
-    after its sandbox is reaped.
+    after its sandbox is reaped, each stream scrubbed (``secrets``) before it is cut to its tail.
 
     The agent's own container is the one named ``sandbox.container_name``. When none is, the
     containers are tailed up to ``_FALLBACK_CONTAINER_LIMIT``, agent-named ones first. Best
@@ -70,8 +72,8 @@ async def fetch_container_logs(agent, tail: int = 500) -> Optional[str]:
                     "sudo", "docker", "logs", "--tail", str(tail), cid,
                 )
                 parts = []
-                out_tail = (out or "").strip()[-_STREAM_TAIL_CHARS:]
-                err_tail = (err or "").strip()[-_STREAM_TAIL_CHARS:]
+                out_tail = secrets.scrub(out or "").strip()[-_STREAM_TAIL_CHARS:]
+                err_tail = secrets.scrub(err or "").strip()[-_STREAM_TAIL_CHARS:]
                 if out_tail:
                     parts.append(f"[stdout]\n{out_tail}")
                 if err_tail:

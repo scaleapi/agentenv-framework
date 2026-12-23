@@ -57,6 +57,29 @@ async def test_when_the_timeline_cannot_be_stored_the_record_keeps_its_last_even
 
 
 @pytest.mark.asyncio
+async def test_the_records_kept_small_redact_a_value_the_run_scrubs_before_they_cut_it(monkeypatch, tmp_path):
+    """The record's timeline tail and a hook's ``reply_to`` keep a text's first 300 characters: a value across that
+    cut is redacted whole first, or its head is kept where no scrub of the whole value finds it."""
+    secret = "sk-tail-0123456789abcdef"
+    rig = Rig(monkeypatch, tmp_path, agent=lambda n, texts, rig: (rig.message("q" * 292 + secret), "sent")[1],
+              answers=[{"outcome": "reply", "message": f"ok {i}"} for i in range(5)])
+    await rig.arm()
+    store = get_config().get_object_store()
+
+    def fail(*a, **kw):
+        raise OSError("bucket gone")
+
+    monkeypatch.setattr(type(store), "put", fail)
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    ctx = await rig.run(rig.step(max_wakes=3), ctx)
+
+    record, hooks = json.dumps(rig.record(ctx)), json.dumps(ctx.metadata[ao.HOOK_RECORDS_KEY])
+    assert "q" * 292 + "[redacte" in record and "q" * 292 + "[redacte" in hooks
+    assert secret[:8] not in record + hooks
+
+
+@pytest.mark.asyncio
 async def test_the_process_log_carries_no_one_s_words_only_the_timeline_does(monkeypatch, tmp_path, caplog):
     def agent(n, texts, rig):
         if n == 1:

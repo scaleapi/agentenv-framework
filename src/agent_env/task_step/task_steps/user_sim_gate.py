@@ -36,6 +36,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Awaitable, Callable, ClassVar, Optional
 
 from agent_env.config.model import ModelRole, run_api_key, run_endpoint
+from agent_env.task_step.scrub import ScrubRegistry
 
 if TYPE_CHECKING:
     from agent_env.config.model_call import ModelReply
@@ -282,13 +283,13 @@ class UserSimGate:
             judged = await self._judge(candidate, history, call_config, **extra)
         except Exception as e:  # never let the judge take the conversation down
             logger.warning(f"user-sim gate judge call failed ({type(e).__name__}: {e}); the message is sent")
-            verdict.judge_error = f"{type(e).__name__}: {e}"[: self.RECORDED_ERROR_CHARS]
+            verdict.judge_error = f"{type(e).__name__}: {e}"
             return verdict
         if judged is None:
             verdict.judge_error = "unparseable judge output"
             return verdict
         verdict.judge_in_role = judged["in_role"]
-        verdict.judge_reason = str(judged.get("reason", ""))[: self.RECORDED_REASON_CHARS]
+        verdict.judge_reason = str(judged.get("reason", ""))
         verdict.passed = judged["in_role"]
         return verdict
 
@@ -341,16 +342,33 @@ class GateVerdict:
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v not in (None, [])}
 
+    def recorded(self, secrets: ScrubRegistry) -> dict:
+        """The verdict as a record keeps it: ``secrets`` redacted, then its judge's reason and error cut to
+        ``UserSimGate.RECORDED_REASON_CHARS`` and ``RECORDED_ERROR_CHARS``, so no part of a value survives a cut."""
+        out = secrets.scrub(self.to_dict())
+        for key, chars in (("judge_reason", UserSimGate.RECORDED_REASON_CHARS),
+                           ("judge_error", UserSimGate.RECORDED_ERROR_CHARS)):
+            if key in out:
+                out[key] = out[key][:chars]
+        return out
+
 
 def rewrite_request(verdict: GateVerdict) -> str:
     """What the user-sim is told when its message was held back."""
-    why = "; ".join(verdict.reasons()) or "it reads as the assistant's message"
+    why = ("; ".join(reason[: UserSimGate.RECORDED_REASON_CHARS] for reason in verdict.reasons())
+           or "it reads as the assistant's message")
     return (
         "[Conversation system note, not from the assistant.] Your last message was not sent to the assistant, "
         f"because it reads as the assistant's reply rather than yours: {why}. You are the user. The assistant does "
         "the work and reports it; you ask, answer what you were asked, decide, push back, or end. Write your next "
         "message to the assistant again, as yourself, in the same reply format as before."
     )
+
+
+def recorded_reasons(reasons: list[str], secrets: ScrubRegistry) -> list[str]:
+    """``reasons`` as a record keeps them: ``secrets`` redacted, then each cut to
+    ``UserSimGate.RECORDED_REASON_CHARS``."""
+    return [secrets.scrub(reason)[: UserSimGate.RECORDED_REASON_CHARS] for reason in reasons]
 
 
 @dataclass

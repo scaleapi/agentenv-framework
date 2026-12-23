@@ -161,6 +161,25 @@ async def test_a_wake_that_fails_ends_only_itself_the_later_wakes_run_and_the_ju
 
 
 @pytest.mark.asyncio
+async def test_a_failed_turn_s_error_is_recorded_with_a_value_the_run_scrubs_redacted_before_it_is_cut(monkeypatch,
+                                                                                                       tmp_path):
+    secret = "sk-turn-0123456789abcdef"
+    rig = Rig(monkeypatch, tmp_path, agent=_agent({2: Fail("e" * 292 + secret)}))
+    await rig.arm()
+    _five_wakes(rig)
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    try:
+        await rig.run(rig.step(), ctx)
+    finally:
+        await rig.close()
+
+    [failed] = rig.record(ctx)["failed_turns"]
+    [event] = rig.events(ctx, "turn_failed")
+    assert failed["error"] == event["error"] == "e" * 292 + "[redacte"
+
+
+@pytest.mark.asyncio
 async def test_a_nudge_turn_that_fails_ends_only_its_wake_too(monkeypatch, tmp_path):
     def agent(n, texts, rig):
         if n == 1:

@@ -47,6 +47,7 @@ from agent_env.task_step.context import (
     TaskStepContext,
     TurnTrajectory,
 )
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.usage import StepUsage
 from agent_env.task_step import unended_agent_tasks
 from agent_env.entity.refs import EntityRef
@@ -57,7 +58,7 @@ from agent_env.task_step.task_steps.notification_delivery import delivered_parts
 from agent_env.task_step.task_steps.register_env_triggers import record_executor_usage
 from agent_env.task_step.task_steps.post_turn_hooks import PostTurnHooks, run_post_turn_hooks, validate_hook_specs
 from agent_env.task_step.task_steps.server_fault_logs import capture_server_fault_logs
-from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, run_gate
+from agent_env.task_step.task_steps.user_sim_gate import UserSimGate, judge_call_config, recorded_reasons, run_gate
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.user_sim_common import iso, person_of, task_zone, utc
 from agent_env.task_step.task_steps.agent.user_sim_common import attached, for_agent, opening_text, recorded_opening
@@ -734,7 +735,7 @@ class PromptAgentTaskStep(TaskStep):
             if atif_copies.replaces_native else None
         live_turns = (
             LiveTurns(*live, poll_interval_seconds=self.poll_interval_seconds, headers=agent.control_headers,
-                      format=formats.native, atif=live_atif)
+                      secrets=context.scrub_registry, format=formats.native, atif=live_atif)
             if live is not None else None
         )
         final_state: str = TaskState.completed.value
@@ -875,7 +876,7 @@ class PromptAgentTaskStep(TaskStep):
                 def record_turn() -> None:
                     recorded = conversation_store.add_a2a_task(
                         conversation_id=conversation_id,
-                        parts=current_user_parts,
+                        parts=context.scrub(current_user_parts),
                         a2a_task_id=target_a2a_task_id,
                         role="user",
                         **sent_clock,
@@ -926,7 +927,7 @@ class PromptAgentTaskStep(TaskStep):
 
                 conversation_store.complete_a2a_task(
                     conversation_id=conversation_id,
-                    parts=agent_response_parts,
+                    parts=context.scrub(agent_response_parts),
                     role="agent",
                     state=target_state,
                     **(await self._env_clock(clock_envs)),
@@ -936,6 +937,7 @@ class PromptAgentTaskStep(TaskStep):
                     read_native = functools.partial(
                         fetch_native_trajectory, target_url, traj_ext_cached, sent_task_id, trajectory_output_prefix,
                         target_a2a_task_id, card=card, sandbox_type=agent.sandbox_type, headers=agent.control_headers,
+                        secrets=context.scrub_registry,
                     )
                     stored = StoredTrajectory()
                     hook_url = None
@@ -961,7 +963,7 @@ class PromptAgentTaskStep(TaskStep):
 
                 final_task_id = sent_task_id
                 final_state = target_state
-                logger.info(f"Turn {turn+1}/{self.max_conversation_turns} agent response ({target_state}): {final_terminal.response_text[:120]}...")
+                logger.info(f"Turn {turn+1}/{self.max_conversation_turns} agent response ({target_state}): {context.scrub(final_terminal.response_text)[:120]}...")
 
                 if target_state == TaskState.failed:
                     conversation_store.mark_closed(conversation_id)
@@ -997,7 +999,7 @@ class PromptAgentTaskStep(TaskStep):
                     answer = await user_side.ask(turn + 1, final_terminal.response_text, agent_response_parts)
                 if answer is not None and "end" in answer:
                     if "message" in answer:
-                        conversation_store.add_a2a_task(conversation_id, parts=answer["message"],
+                        conversation_store.add_a2a_task(conversation_id, parts=context.scrub(answer["message"]),
                                                         a2a_task_id=uuid.uuid4().hex, role="user",
                                                         **(await self._env_clock(clock_envs)))
                     conversation_store.mark_closed(conversation_id)
@@ -1061,9 +1063,10 @@ class PromptAgentTaskStep(TaskStep):
                 "A2A task %s failed (agent=%s sandbox=%s error_type=%s exception=%s). "
                 "Raw A2A status message: %s",
                 final_task_id, self.agent_name, getattr(agent, "sandbox_id", None),
-                final_terminal.error_type, final_terminal.error_class, json.dumps(status_msg, default=str)[:4000],
+                final_terminal.error_type, final_terminal.error_class,
+                context.scrub(json.dumps(status_msg, default=str))[:4000],
             )
-            container_logs = await fetch_container_logs(agent)
+            container_logs = await fetch_container_logs(agent, context.scrub_registry)
             if container_logs:
                 logger.error(
                     "Agent container logs for failed A2A task %s (agent=%s):\n%s",
@@ -1073,7 +1076,7 @@ class PromptAgentTaskStep(TaskStep):
         final_error_for_response: Optional[str] = None
         if final_state == TaskState.failed:
             final_error_for_response = (
-                agent_error_text(final_terminal.error_message, final_terminal.response_text)
+                agent_error_text(final_terminal.error_message, final_terminal.response_text, context.scrub_registry)
                 or container_logs
                 or None
             )
@@ -1134,7 +1137,7 @@ class PromptAgentTaskStep(TaskStep):
             if sandbox_id:
                 detail_parts.append(f"agent_sandbox={sandbox_id}")
             detail = ", ".join(detail_parts)
-            body = agent_error_text(final_terminal.error_message, final_terminal.response_text)
+            body = agent_error_text(final_terminal.error_message, final_terminal.response_text, context.scrub_registry)
             if container_logs:
                 body = f"{body}\n{container_logs}" if body else container_logs
             if not body:
@@ -1378,7 +1381,7 @@ class PromptAgentTaskStep(TaskStep):
                     f"instance_id={instance_key}/{deployed.env_id}-{uuid.uuid4().hex[:8]}.json"
                 )
                 entry["object_url"] = await asyncio.to_thread(
-                    store.put, key, json.dumps(payload, indent=2, default=str).encode(),
+                    store.put, key, json.dumps(context.scrub(payload), indent=2, default=str).encode(),
                     content_type="application/json",
                 )
             except Exception as e:
@@ -1583,7 +1586,7 @@ class _UserSide:
             return {"text": None, "error": f"timeout: {e}"}
         self._record_usage(turn.reply)
         if turn.state != TaskState.completed:
-            return {"text": None, "error": ended_turn_error(turn.state, turn.reply)}
+            return {"text": None, "error": ended_turn_error(turn.state, turn.reply, self._context.scrub_registry)}
         term = turn.reply
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         return {"text": raw, "structured": term.structured_output if isinstance(term.structured_output, dict) else None,
@@ -1632,10 +1635,11 @@ class _UserSide:
             return None if "end" in reply else _text_of(reply["message"])
 
         def on_verdict(attempt: int, text: str, verdict) -> None:
-            self._record("user_sim_gate", {"turn": number, "attempt": attempt, "chars": len(text), **verdict.to_dict()})
+            self._record("user_sim_gate", {"turn": number, "attempt": attempt, "chars": len(text),
+                                           **verdict.recorded(self._context.scrub_registry)})
             if not verdict.passed:
                 logger.warning(f"Turn {number}: user-sim message failed the gate (attempt {attempt + 1}/"
-                               f"{gate.max_rewrites + 1}): {'; '.join(verdict.reasons())[:300]}")
+                               f"{gate.max_rewrites + 1}): {self._context.scrub('; '.join(verdict.reasons()))[:300]}")
 
         outcome = await run_gate(gate, _text_of(answer["message"]), self._history, rewrite,
                                  call_config=self._gate_call_config, on_verdict=on_verdict, user_note=hook_note,
@@ -1644,12 +1648,13 @@ class _UserSide:
         if not outcome.invalid:
             return latest["answer"]
         self._context.metadata.setdefault("user_sim_invalid", {})[self._step.id] = {
-            "turn": number, "reasons": outcome.reasons()}
+            "turn": number, "reasons": recorded_reasons(outcome.reasons(), self._context.scrub_registry)}
         if self._built_in is not None:
             self._built_in.withhold()
         if gate.on_fail == "fail":
             self.gate_failure = (f"user-sim message at turn {number} still reads as the assistant's after "
-                                 f"{gate.max_rewrites} rewrite(s): {'; '.join(outcome.reasons())[:500]}")
+                                 f"{gate.max_rewrites} rewrite(s): "
+                                 f"{self._context.scrub('; '.join(outcome.reasons()))[:500]}")
         return {"end": "user_sim_invalid"}
 
     def _judge_call(self, reply) -> None:
@@ -1700,7 +1705,7 @@ class _UserSide:
             message_text = parsed["message"]
             done = bool(parsed["done"])
         except (json.JSONDecodeError, KeyError) as e:
-            logger.warning(f"user-sim returned malformed output despite output_format ({e}); using raw text as next prompt; raw={raw_text[:200]!r}")
+            logger.warning(f"user-sim returned malformed output despite output_format ({e}); using raw text as next prompt; raw={self._context.scrub(raw_text)[:200]!r}")
             return {"message": [{"kind": "text", "text": raw_text}]}
         extras = {k: v for k, v in parsed.items() if k not in ("message", "done")}
         if extras:
@@ -1891,13 +1896,17 @@ class _BuiltInUserSim:
                                               "gate_rewrites") if k in summary})
         try:
             key = self._read_key(full["turn"])
-            summary["object_url"] = await asyncio.to_thread(
-                get_config().get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
-                content_type="application/json")
+            summary["object_url"] = await self._put_read(key, full)
             self._stored = (key, full)
         except Exception as e:
             logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {full['turn']} again: {e}")
             summary["store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+
+    async def _put_read(self, key: str, full: dict) -> str:
+        """Store the whole read ``full`` at ``key``, the run's values redacted, and return its url."""
+        return await asyncio.to_thread(get_config().get_object_store().put, key,
+                                       json.dumps(self._context.scrub(full), indent=1, default=str).encode(),
+                                       content_type="application/json")
 
     def _read_key(self, number: int) -> str:
         """A fresh object key for read ``number`` of this step."""
@@ -1918,9 +1927,7 @@ class _BuiltInUserSim:
             summary["first_answer"] = {"schema_errors": ans["first_answer"].get("schema_errors")}
         try:
             key = self._read_key(number)
-            summary["object_url"] = await asyncio.to_thread(
-                get_config().get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
-                content_type="application/json")
+            summary["object_url"] = await self._put_read(key, full)
             self._stored = (key, full)
         except Exception as e:
             logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {number}: {e}")
@@ -1937,9 +1944,7 @@ class _BuiltInUserSim:
             if "object_url" not in summary:
                 continue
             try:
-                summary["object_url"] = await asyncio.to_thread(
-                    get_config().get_object_store().put, self._read_key(full["turn"]),
-                    json.dumps(full, indent=1, default=str).encode(), content_type="application/json")
+                summary["object_url"] = await self._put_read(self._read_key(full["turn"]), full)
             except Exception as e:
                 logger.warning(f"prompt_agent '{self._step.id}': could not store user sim read {full['turn']} with its "
                                f"trajectories: {e}")
@@ -2037,9 +2042,10 @@ class StoredTrajectory(NamedTuple):
 
 async def fetch_native_trajectory(
     a2a_url: str, traj_ext: dict, a2a_server_task_id: str, trajectory_output_prefix: str, target_a2a_task_id: str,
-    *, sandbox_type: str | None, headers: Mapping[str, str], card: dict | None = None,
+    *, sandbox_type: str | None, headers: Mapping[str, str], secrets: ScrubRegistry, card: dict | None = None,
 ) -> StoredTrajectory:
-    """A turn's native trajectory, read by ``a2a_server_task_id`` and stored under ``target_a2a_task_id``. A card that
+    """A turn's native trajectory, read by ``a2a_server_task_id`` and stored under ``target_a2a_task_id``, scrubbed
+    when the agent returns it inline (``store_trajectory``). A card that
     offers formats is asked for its native one by name, so a run that prescribes none reads native whatever the card's
     default; one that offers none gets the read it always has."""
     get_method, get_path = A2AAgent.operation(traj_ext, "get")
@@ -2060,7 +2066,8 @@ async def fetch_native_trajectory(
         )
     fetched = await fetch_trajectory(a2a_url + get_path, {"task_id": a2a_server_task_id}, upload=upload, store=store,
                                      headers=headers, format=TrajectoryFormats.of(traj_ext).native)
-    url = await asyncio.to_thread(store_trajectory, fetched, trajectory_output_prefix, name=target_a2a_task_id)
+    url = await asyncio.to_thread(store_trajectory, fetched, trajectory_output_prefix, secrets=secrets,
+                                  name=target_a2a_task_id)
     return StoredTrajectory(url, fetched.format)
 
 
@@ -2074,6 +2081,7 @@ class UserSimTrajectories:
     def __init__(self, context: TaskStepContext, agent: DeployedAgent, a2a_url: str, prefix: Optional[str]) -> None:
         self._agent, self._a2a_url = agent, a2a_url
         self._prefix = f"{prefix.rstrip('/')}/user_sim/" if prefix else None
+        self._secrets = context.scrub_registry
         self._extension = A2AAgent.find_extension(agent.a2a_card or {}, A2AAgent.EXT_TRAJECTORY)
         self._copies = AtifCopies(context, agent, a2a_url, self._extension,
                                   prescribed=ATIF_FORMAT in prescribed_formats(context))
@@ -2131,7 +2139,7 @@ class UserSimTrajectories:
             return StoredTrajectory()
         return await fetch_native_trajectory(
             self._a2a_url, self._extension, task_id, self._prefix, message_id, card=self._agent.a2a_card or {},
-            sandbox_type=self._agent.sandbox_type, headers=self._agent.control_headers)
+            sandbox_type=self._agent.sandbox_type, headers=self._agent.control_headers, secrets=self._secrets)
 
 
 def _agent_text(solver_message: str, agent_parts: Optional[list[dict]]) -> str:

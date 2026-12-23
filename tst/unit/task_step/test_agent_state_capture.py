@@ -13,6 +13,8 @@ import json
 import httpx
 import pytest
 
+from agent_env.a2a_agent.object_transfer import FetchedTrajectory
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.snapshot_utils import agent_state_capture as mod
 
 from .capture_stubs import (
@@ -352,17 +354,28 @@ def test_uploads_under_the_prefix_with_a_unique_key(monkeypatch):
     rec = install_capture_stubs(monkeypatch)
     prefix = f"s3://{BUCKET}/prompt_agent_trajectories/prompt_id=p1/"
 
-    first = mod.upload_trajectory([{"a": 1}], prefix)
-    second = mod.upload_trajectory([{"a": 1}], prefix)
+    first = mod.upload_trajectory([{"a": 1}], prefix, secrets=ScrubRegistry())
+    second = mod.upload_trajectory([{"a": 1}], prefix, secrets=ScrubRegistry())
 
     assert first != second, "two uploads must not collide on one key"
     assert first.startswith(f"{prefix}trajectory-") and first.endswith(".json")
     assert json.loads(rec.object_store.puts[0][1]) == [{"a": 1}]
 
 
+def test_an_inline_trajectory_is_stored_with_the_runs_scrubbed_values_redacted(monkeypatch):
+    rec = install_capture_stubs(monkeypatch)
+    secrets = ScrubRegistry()
+    secrets.add("sk-trajectory-0123", "API_TOKEN")
+
+    mod.store_trajectory(FetchedTrajectory(inline=[{"said": "sk-trajectory-0123"}]), f"s3://{BUCKET}/traj/",
+                         secrets=secrets)
+
+    assert json.loads(rec.object_store.puts[0][1]) == [{"said": "[redacted:18]"}]
+
+
 def test_a_prefix_without_a_trailing_slash_still_nests(monkeypatch):
     install_capture_stubs(monkeypatch)
-    url = mod.upload_trajectory([], f"s3://{BUCKET}/traj")
+    url = mod.upload_trajectory([], f"s3://{BUCKET}/traj", secrets=ScrubRegistry())
     assert url.startswith(f"s3://{BUCKET}/traj/trajectory-")
 
 
@@ -371,4 +384,4 @@ def test_a_foreign_bucket_raises_rather_than_writing_to_the_configured_one(monke
     # Derived through the object store, not urlparse().path — otherwise this
     # silently writes to the configured bucket under the same key path.
     with pytest.raises(ValueError, match="not in the configured bucket"):
-        mod.upload_trajectory([], "s3://someone-elses-bucket/traj/")
+        mod.upload_trajectory([], "s3://someone-elses-bucket/traj/", secrets=ScrubRegistry())

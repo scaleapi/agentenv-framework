@@ -148,13 +148,13 @@ class VerifierTaskStep(TaskStep):
             status = (VerifierStatus.SKIPPED if verification.skipped is not None
                       else VerifierStatus.FAILED if verification.error is not None else VerifierStatus.GRADED)
             grade = self._grade(context, status, float(score) if status is VerifierStatus.GRADED else None,
-                                verification.criteria or [], error=_capped(verification.error),
+                                verification.criteria or [], error=_capped(context.scrub(verification.error)),
                                 skip=verification.skipped)
             grade.update(await self._output(context, verification.output))
         except Exception as exc:
             await self.settle(context)
             self._write_grade(context, self._grade(context, VerifierStatus.FAILED, None, [],
-                                                   error=_capped(f"{type(exc).__name__}: {exc}")))
+                                                   error=_capped(context.scrub(f"{type(exc).__name__}: {exc}"))))
             raise
         self._write_grade(context, grade)
         entry = {"results": verification.criteria, "score": score}
@@ -265,7 +265,7 @@ class VerifierTaskStep(TaskStep):
         which never fails the step."""
         if output is None:
             return {}
-        body = json.dumps(output).encode()
+        body = json.dumps(context.scrub(output)).encode()
         if len(body) <= OUTPUT_INLINE_BYTES:
             return {"verifier_output": output}
         try:

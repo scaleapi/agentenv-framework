@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from agent_env.config import get_config
+from agent_env.task_step.scrub import ScrubRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +29,11 @@ _POOL = ThreadPoolExecutor(max_workers=UPLOAD_CONCURRENCY, thread_name_prefix="j
 
 
 class Uploads:
-    """A judge run's uploads: each distinct body put once, in the background."""
+    """A judge run's uploads: each distinct body put once, in the background, the run's scrubbed values (``secrets``)
+    redacted from a JSON body or a staged text first."""
 
-    def __init__(self) -> None:
+    def __init__(self, secrets: ScrubRegistry) -> None:
+        self.secrets = secrets
         self._tasks: dict[str, asyncio.Future] = {}
         self._late: set[str] = set()
 
@@ -55,7 +58,7 @@ class Uploads:
 
     async def put_json(self, body: Any) -> dict[str, Any]:
         """``body`` as JSON (``put``), encoded and hashed off the event loop, since a call's input may be tens of MB."""
-        data, digest = await asyncio.to_thread(_encoded, body)
+        data, digest = await asyncio.to_thread(_encoded, self.secrets.scrub(body))
         return self.put(data, "application/json", digest)
 
     @staticmethod
@@ -93,9 +96,10 @@ class Uploads:
 
 
 class StagingRecorder:
-    """A judge's sandbox, every file written into it kept in its run's manifests (``manifests``, each entry the same
-    in each): a file written as text stored by its sha256 too (``Uploads.put``), one copied from a stored object named
-    by that object's URL."""
+    """A judge's sandbox, every file written into it with the run's scrubbed values redacted, as every record holds
+    them (a JSON file's as parsed values, so it stays JSON), and kept in its run's manifests (``manifests``, each entry the same in each): a file written as text stored by
+    its sha256 too (``Uploads.put``), and one copied from a stored object named by that object's URL, unless the object
+    is text holding a scrubbed value, which is written as its scrubbed text."""
 
     def __init__(self, sandbox: Any, manifests: tuple[list[dict[str, Any]], ...], uploads: Uploads) -> None:
         self._sandbox, self._manifests, self._uploads = sandbox, manifests, uploads
@@ -104,14 +108,27 @@ class StagingRecorder:
         return getattr(self._sandbox, name)
 
     async def write_file_from_text(self, text: str, path: str, **kwargs: Any) -> Any:
+        text = self._uploads.secrets.scrub_text(text)
         written = await self._sandbox.write_file_from_text(text, path, **kwargs)
         self._record({"path": path, **self._uploads.put(text.encode(), "text/plain; charset=utf-8")})
         return written
 
     async def write_file_from_object(self, object_url: str, path: str, **kwargs: Any) -> Any:
+        if self._uploads.secrets.held and (text := await self._held_text(object_url)) is not None:
+            return await self.write_file_from_text(text, path, **kwargs)
         written = await self._sandbox.write_file_from_object(object_url, path, **kwargs)
         self._record({"path": path, "object_url": object_url})
         return written
+
+    async def _held_text(self, object_url: str) -> Optional[str]:
+        """The stored object's text when it holds a scrubbed value; None when it isn't UTF-8 text, as a frame isn't, or
+        holds none."""
+        data = await asyncio.to_thread(lambda: get_config().get_object_store_at(object_url).get(object_url))
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return None if self._uploads.secrets.scrub(text) == text else text
 
     def _record(self, entry: dict[str, Any]) -> None:
         for manifest in self._manifests:

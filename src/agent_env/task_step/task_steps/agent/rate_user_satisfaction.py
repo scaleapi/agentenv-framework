@@ -56,6 +56,7 @@ from agent_env.env.gateway.constants import EXT_CLOCK_URI
 from agent_env.config.model import ModelRole
 from agent_env.store import get_config
 from agent_env.task_step.context import DeployedAgent, PromptResponse, StepContextError, TaskStepContext
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.task_steps.agent import user_sim_versions
 from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS_KEY, DeployUserSimAgentTaskStep
@@ -192,7 +193,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         trajectories = UserSimTrajectories(context, agent, agent.a2a_url or agent.api_url, session.trajectory_prefix)
 
         async def ask(text: str) -> dict:
-            got = await self._ask(agent, session, text, deadline, usage, trajectories)
+            got = await self._ask(agent, session, text, deadline, usage, trajectories, context.scrub_registry)
             calls.append(got)
             return got
 
@@ -224,7 +225,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
             key = (f"{config.get_artifact_key_prefix()}user_sim_ratings/instance_id={context.instance_id or 'adhoc'}/"
                    f"{run_id}-{self.id}-{uuid.uuid4().hex[:8]}.json")
             summary["object_url"] = await asyncio.to_thread(
-                config.get_object_store().put, key, json.dumps(full, indent=1, default=str).encode(),
+                config.get_object_store().put, key, json.dumps(context.scrub(full), indent=1, default=str).encode(),
                 content_type="application/json")
         except Exception as e:
             logger.warning(f"{self.type} '{self.id}': could not store the rating: {e}")
@@ -252,7 +253,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         return session
 
     async def _ask(self, agent: DeployedAgent, session: _Session, text: str, deadline: float,
-                   usage: StepUsage, trajectories: UserSimTrajectories) -> dict:
+                   usage: StepUsage, trajectories: UserSimTrajectories, secrets: ScrubRegistry) -> dict:
         """One user sim turn on ``text`` in the run's session, cut off at the step's ``deadline`` (time.monotonic()):
         ``{"text", "structured"}`` with its trajectory (``trajectories.read``), or ``{"text": None, "structured": None,
         "error"}``. Its usage goes into ``usage``, a turn cut off counting as one whose usage is unknown."""
@@ -275,7 +276,7 @@ class RateUserSatisfactionTaskStep(TaskStep):
         term = turn.reply
         usage.turn(ModelRole.USER_SIMULATOR, term)
         if turn.state != TaskState.completed and str(turn.state) != "completed":
-            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term)}
+            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term, secrets)}
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         structured = term.structured_output if isinstance(term.structured_output, dict) else None
         return {"text": raw, "structured": structured, **await trajectories.read(

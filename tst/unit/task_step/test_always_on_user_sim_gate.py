@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from agent_env.task_step.task_steps.user_sim_gate import UserSimGate
 from tst.unit.task_step.always_on_harness import Rig
 from tst.unit.task_step.test_prompt_agent_user_side import _SWAP, pattern_judge  # noqa: F401
 
@@ -54,6 +55,50 @@ async def test_an_answer_that_reads_as_the_assistants_is_held_back_and_the_rewri
     assert [r["message"] for r in gate["rewrites"]] == ["do those numbers hold up?"]
     assert "user_sim_invalid" not in ctx.metadata
     assert rig.record(ctx)["end_reason"] != "user_sim_invalid"
+
+
+
+@pytest.mark.asyncio
+async def test_a_gate_verdict_is_logged_with_the_runs_scrubbed_values_redacted(monkeypatch, tmp_path, caplog):
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": candidate != _SWAP, "reason": f"it reports {secret}"}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    rig = Rig(monkeypatch, tmp_path, agent=_messages_once, answers=[{"outcome": "reply", "message": _SWAP}],
+              user_texts=(_answer("reply", "do those numbers hold up?"),))
+    await rig.arm()
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await rig.run(_gated(rig), ctx)
+
+    [warning] = [r.getMessage() for r in caplog.records if "failed the gate" in r.getMessage()]
+    assert warning.endswith(f"it reports [redacted:{len(secret)}]")
+
+@pytest.mark.asyncio
+async def test_a_gate_reason_is_recorded_with_the_runs_scrubbed_values_redacted_before_it_is_cut(monkeypatch, tmp_path):
+    """The judge's reason is kept to 500 characters in each verdict, the invalid record and the run's error: a value
+    across that cut is redacted whole first, while the user sim's rewrite note still carries it raw."""
+    secret = "sk-gate-reason-0123"
+
+    async def judge(self, candidate, history, call_config, **_):
+        return {"in_role": False, "reason": "r" * 490 + secret}
+
+    monkeypatch.setattr(UserSimGate, "_judge", judge)
+    rig = Rig(monkeypatch, tmp_path, agent=_messages_once, answers=[{"outcome": "reply", "message": _SWAP}],
+              user_texts=(_answer("reply", _SWAP), _answer("reply", _SWAP)))
+    await rig.arm()
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    ctx = await rig.run(_gated(rig), ctx)
+
+    (read,) = rig.events(ctx, "user_sim_read")
+    recorded = json.dumps([read["user_sim_gate"]["verdicts"], ctx.metadata["user_sim_invalid"], rig.record(ctx)])
+    assert "r" * 490 + "[redacted:" in recorded and secret[:8] not in recorded
+    assert {v["judge_reason"] for v in read["user_sim_gate"]["verdicts"]} == {"r" * 490 + "[redacted:"}
+    assert any("r" * 490 + secret[:10] in call["parts"][0]["text"] for call in rig.user_calls)
 
 
 @pytest.mark.asyncio

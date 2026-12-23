@@ -8,15 +8,18 @@ starts or ends. A resolved value is never scanned again."""
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from agent_env.entity.paths import PATH, field_sites
+from agent_env.task_step.scrub import ScrubRegistry
 
 if TYPE_CHECKING:
+    from agent_env.task_step.context import TaskStepContext
     from agent_env.task_step.task_step import TaskStep
 
 
@@ -247,7 +250,7 @@ def template_warnings(step: TaskStep) -> list[str]:
 
 
 def _resolve(step: TaskStep, where: str, kind: TemplateKind, text: str, environ: Mapping[str, str],
-             failures: list[str]) -> tuple[str, list[dict[str, Any]]]:
+             failures: list[str], secrets: ScrubRegistry, key: str | int) -> tuple[str, list[dict[str, Any]]]:
     out: list[str] = []
     used: list[dict[str, Any]] = []
     for token in tokens(text):
@@ -261,6 +264,7 @@ def _resolve(step: TaskStep, where: str, kind: TemplateKind, text: str, environ:
             failures.append(_failure(step, where, token, ", which is not set on this host and has no default"))
         else:
             value = token.default if value is None else value
+            secrets.add(value, token.name, key)
             if kind is TemplateKind.HEADER and ("\r" in value or "\n" in value):
                 failures.append(_failure(step, where, token, ", whose value holds a CR or LF, which a header can't"))
             elif kind is TemplateKind.ENV and "\0" in value:
@@ -271,18 +275,33 @@ def _resolve(step: TaskStep, where: str, kind: TemplateKind, text: str, environ:
     return "".join(out), used
 
 
-def resolve_fields(step: TaskStep, data: dict, environ: Mapping[str, str]) -> dict[str, list[dict[str, Any]]]:
+def resolve_fields(step: TaskStep, data: dict, environ: Mapping[str, str],
+                   secrets: ScrubRegistry) -> dict[str, list[dict[str, Any]]]:
     """Resolve every declared field of ``data`` in place, and return what each reference read, by field path, as
-    ``{ref, default_used}`` with no value. Raises one ``TemplateError`` naming every reference that failed."""
+    ``{ref, default_used}`` with no value, giving ``secrets`` each env value, which it keeps when its name looks
+    secret. Raises one ``TemplateError`` naming every reference that failed."""
     failures: list[str] = []
     used: dict[str, list[dict[str, Any]]] = {}
     for where, kind, holder, key in list(declared_strings(type(step), data)):
-        holder[key], read = _resolve(step, where, kind, holder[key], environ, failures)
+        holder[key], read = _resolve(step, where, kind, holder[key], environ, failures, secrets, key)
         if read:
             used[where] = read
     if failures:
         raise TemplateError(failures)
     return used
+
+
+def register_run_secrets(steps: Iterable[TaskStep], context: TaskStepContext,
+                         environ: Mapping[str, str] = os.environ) -> None:
+    """Give ``context``'s scrub registry every env value the declared fields of ``steps``, with the run's
+    ``step_params`` over them, resolve to in ``environ``, skipping a reference that doesn't resolve there, so a value
+    one step resolves is scrubbed from every write the run makes, an earlier step's or a resumed run's included.
+    ``Task.run`` calls it at its start; a runner that runs steps outside it calls it before each."""
+    for step in steps:
+        if not getattr(type(step), "template_fields", None):
+            continue
+        for where, kind, holder, key in declared_strings(type(step), step.run_fields(context)):
+            _resolve(step, where, kind, holder[key], environ, [], context.scrub_registry, key)
 
 
 def seed_template(step: TaskStep, where: str, text: str, placeholders: re.Pattern[str], seed: Mapping[str, Any]) -> str:

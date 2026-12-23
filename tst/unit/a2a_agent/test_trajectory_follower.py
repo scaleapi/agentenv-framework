@@ -13,6 +13,7 @@ from agent_env.a2a_agent.trajectory_follower import (
     live_trajectory_endpoint,
 )
 from agent_env.store.object_store import LocalFilesystemObjectStore
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.snapshot_utils import live_trajectory
 from agent_env.task_step.snapshot_utils.live_trajectory import (
     LiveTrajectoryChunks,
@@ -228,14 +229,14 @@ async def test_a_client_error_is_raised():
 @pytest.mark.asyncio
 async def test_chunks_meta_and_end_are_stored_once(tmp_path):
     store = LocalFilesystemObjectStore(str(tmp_path))
-    chunks = LiveTrajectoryChunks(store, "prefix/", "turn")
+    chunks = LiveTrajectoryChunks(store, "prefix/", "turn", secrets=ScrubRegistry())
     batch = TrajectoryBatch(
         after=0, next=2, events=[{"i": 0}, {"i": 1}], format="test-events/1",
         state=TrajectoryState.COMPLETED, last=True,
     )
 
     await chunks(batch)
-    await LiveTrajectoryChunks(store, "prefix/", "turn")(batch)
+    await LiveTrajectoryChunks(store, "prefix/", "turn", secrets=ScrubRegistry())(batch)
 
     assert sorted(store.list("prefix/")) == [
         "prefix/turn/live/00000000-00000002.jsonl",
@@ -244,6 +245,44 @@ async def test_chunks_meta_and_end_are_stored_once(tmp_path):
     ]
     assert store.get(store.object_url("prefix/turn/live/00000000-00000002.jsonl")) == b'{"i":0}\n{"i":1}\n'
     assert json.loads(store.get(store.object_url("prefix/turn/live/end.json"))) == {"state": "completed", "next": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_from_each_page(tmp_path):
+    store = LocalFilesystemObjectStore(str(tmp_path))
+    secrets = ScrubRegistry()
+    secrets.add("sk-live-0123456789", "API_TOKEN")
+    batch = TrajectoryBatch(
+        after=0, next=1, events=[{"said": "sk-live-0123456789"}], format="test-events/1",
+        state=TrajectoryState.COMPLETED, last=True,
+    )
+
+    await LiveTrajectoryChunks(store, "prefix/", "turn", secrets=secrets)(batch)
+
+    assert store.get(store.object_url("prefix/turn/live/00000000-00000001.jsonl")) == b'{"said":"[redacted:18]"}\n'
+
+
+@pytest.mark.asyncio
+async def test_a_value_that_is_also_a_number_is_redacted_from_strings_and_leaves_each_page_json(tmp_path):
+    store = LocalFilesystemObjectStore(str(tmp_path))
+    secrets = ScrubRegistry()
+    secrets.add("12345678", "ACCOUNT_PASSWORD")
+    header = {"session_id": "s", "agent": {"name": "a", "pin": "12345678"}, "count": 12345678}
+    batch = TrajectoryBatch(
+        after=0, next=1, events=[{"step_id": 1, "said": "pin 12345678", "count": 12345678}], format="atif/1",
+        state=TrajectoryState.COMPLETED, last=True, header=header,
+    )
+
+    await LiveTrajectoryChunks(store, "prefix/", "turn", secrets=secrets)(batch)
+
+    def stored(name: str):
+        return store.get(store.object_url(f"prefix/turn/live/{name}")).decode()
+
+    assert json.loads(stored("00000000-00000001.jsonl")) == {
+        "step_id": 1, "said": "pin [redacted:8]", "count": 12345678}
+    assert json.loads(stored("00000000-00000001.0001.header.json")) == {
+        "session_id": "s", "agent": {"name": "a", "pin": "[redacted:8]"}, "count": 12345678}
+    assert json.loads(stored("meta.json"))["format"] == "atif/1" and json.loads(stored("end.json"))["next"] == 1
 
 
 @pytest.mark.asyncio
@@ -263,7 +302,7 @@ async def test_a_failing_write_is_retried_then_raised(monkeypatch, tmp_path):
     batch = TrajectoryBatch(after=0, next=1, events=[{"i": 0}], format=None, state=TrajectoryState.RUNNING, last=False)
 
     with pytest.raises(OSError):
-        await LiveTrajectoryChunks(store, "prefix/", "turn")(batch)
+        await LiveTrajectoryChunks(store, "prefix/", "turn", secrets=ScrubRegistry())(batch)
     assert len(attempts) == live_trajectory._WRITE_ATTEMPTS
 
 
@@ -302,7 +341,7 @@ async def test_a_failed_turn_stops_its_follower_without_draining_and_marks_it_en
 
     with pytest.raises(type(error)):
         async with following_live_trajectory(
-            _ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}
+            _ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}, secrets=ScrubRegistry()
         ) as turn:
             turn.follow("task-1")
             await asyncio.sleep(0.05)
@@ -329,7 +368,7 @@ async def test_a_cancelled_turn_is_marked_ended_after_the_events_it_stored(monke
 
     with pytest.raises(asyncio.CancelledError):
         async with following_live_trajectory(
-            _ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}
+            _ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}, secrets=ScrubRegistry()
         ) as turn:
             turn.follow("task-1")
             async with asyncio.timeout(5):
@@ -347,7 +386,7 @@ async def test_a_turn_the_follower_saw_end_keeps_its_state(monkeypatch, tmp_path
 
     with pytest.raises(RuntimeError):
         async with following_live_trajectory(
-            _ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}
+            _ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}, secrets=ScrubRegistry()
         ) as turn:
             turn.follow("task-1")
             async with asyncio.timeout(5):
@@ -380,7 +419,8 @@ async def test_a_turn_the_follower_stopped_before_its_end_is_marked_ended_in_the
     _agent_answering(monkeypatch, _page(0, [{"i": 0}, {"i": 1}], "running"), stops_with)
     store = LocalFilesystemObjectStore(str(tmp_path))
 
-    async with following_live_trajectory(_ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}) as turn:
+    async with following_live_trajectory(_ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={},
+                                         secrets=ScrubRegistry()) as turn:
         turn.follow("task-1")
         await _until_stored(store, "prefix/turn/live/00000000-00000002.jsonl")
         turn.ended("completed")
@@ -394,7 +434,8 @@ async def test_a_reported_task_state_ends_the_turn_as_its_trajectory_state(monke
     _agent_answering(monkeypatch, httpx.Response(404, json={"detail": "Unknown task"}))
     store = LocalFilesystemObjectStore(str(tmp_path))
 
-    async with following_live_trajectory(_ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={}) as turn:
+    async with following_live_trajectory(_ENDPOINT, store, "prefix/", "turn", poll_interval_seconds=0, headers={},
+                                         secrets=ScrubRegistry()) as turn:
         turn.follow("task-1")
         turn.ended(task_state)
 
@@ -409,7 +450,7 @@ def _next(store: LocalFilesystemObjectStore, turn: str) -> dict:
 async def test_each_turn_names_the_next_and_the_last_is_marked_last(monkeypatch, tmp_path):
     _agent_answering(monkeypatch, _page(0, [{"i": 0}], "completed"))
     store = LocalFilesystemObjectStore(str(tmp_path))
-    turns = LiveTurns(_ENDPOINT, store, "prefix/", poll_interval_seconds=0, headers={})
+    turns = LiveTurns(_ENDPOINT, store, "prefix/", poll_interval_seconds=0, headers={}, secrets=ScrubRegistry())
 
     for turn_id in ("turn-1", "turn-2"):
         async with turns.following(turn_id) as turn:
@@ -427,7 +468,7 @@ async def test_each_turn_names_the_next_and_the_last_is_marked_last(monkeypatch,
 async def test_a_turn_never_sent_is_not_linked_and_the_last_sent_is_marked_last(monkeypatch, tmp_path):
     _agent_answering(monkeypatch, _page(0, [{"i": 0}], "completed"))
     store = LocalFilesystemObjectStore(str(tmp_path))
-    turns = LiveTurns(_ENDPOINT, store, "prefix/", poll_interval_seconds=0, headers={})
+    turns = LiveTurns(_ENDPOINT, store, "prefix/", poll_interval_seconds=0, headers={}, secrets=ScrubRegistry())
     async with turns.following("turn-1") as turn:
         turn.follow("task-1")
         turn.ended("completed")
@@ -445,6 +486,6 @@ async def test_a_turn_never_sent_is_not_linked_and_the_last_sent_is_marked_last(
 async def test_a_step_that_sent_no_turn_marks_none(tmp_path):
     store = LocalFilesystemObjectStore(str(tmp_path))
 
-    await LiveTurns(_ENDPOINT, store, "prefix/", poll_interval_seconds=0, headers={}).end()
+    await LiveTurns(_ENDPOINT, store, "prefix/", poll_interval_seconds=0, headers={}, secrets=ScrubRegistry()).end()
 
     assert store.list("prefix/") == []

@@ -305,18 +305,21 @@ def _own_messages(context: TaskStepContext, prompt_response: PromptResponse, con
     sharing = [i for i, pr in enumerate(prompts)
                if pr.step_id != prompt_response.step_id and conversations.get(pr.step_id) == conversation_id]
     following = next((prompts[i] for i in sharing if i > index), None)
-    start = _first_message_index(prompt_response, stored) if any(i < index for i in sharing) else 0
-    end = len(stored) if following is None else _first_message_index(following, stored)
+    start = _first_message_index(context, prompt_response, stored) if any(i < index for i in sharing) else 0
+    end = len(stored) if following is None else _first_message_index(context, following, stored)
     if start is None or end is None or end <= start:
         return None
     return stored[start:end]
 
 
-def _first_message_index(prompt_response: PromptResponse, stored: list[dict]) -> Optional[int]:
-    """Where in ``stored`` the prompt's first message is, when exactly one user message matches it."""
+def _first_message_index(context: TaskStepContext, prompt_response: PromptResponse,
+                         stored: list[dict]) -> Optional[int]:
+    """Where in ``stored`` the prompt's first message is, when exactly one user message matches it; the conversation
+    is stored with the run's scrubbed values redacted, so the prompt's message is matched redacted too."""
     parts = (prompt_response.source_agent_per_turn_prompt_parts or [None])[0]
     if parts is None and prompt_response.prompt_text is not None:
         parts = [{"kind": "text", "text": prompt_response.prompt_text}]
+    parts = context.scrub(parts)
     found = [i for i, m in enumerate(stored) if parts and m.get("role") == "user" and m.get("parts") == parts]
     return found[0] if len(found) == 1 else None
 

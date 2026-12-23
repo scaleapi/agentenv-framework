@@ -217,6 +217,25 @@ async def test_a_run_that_prescribes_atif_has_each_turns_copy_as_its_trajectory_
 
 
 @pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_from_each_stored_copy(monkeypatch, tmp_path):
+    run = _Run(monkeypatch, tmp_path)
+
+    async def ask(user_side, number: int, reply: str, parts: list[dict]) -> dict:
+        return {"message": [{"kind": "text", "text": "use sk-atif-0123456789"}]}
+
+    monkeypatch.setattr(pa._UserSide, "ask", ask)
+    context = run.context()
+    context.scrub_registry.add("sk-atif-0123456789", "API_TOKEN")
+
+    response = await run.execute(context)
+
+    stored = [path.read_bytes() for path in run.root.rglob("*") if path.is_file()]
+    assert [atif["status"] for atif in _atifs(response)] == ["valid", "valid"]
+    assert not any(b"sk-atif" in data for data in stored)
+    assert b"use [redacted:18]" in run.store.get(_atifs(response)[1]["url"])
+
+
+@pytest.mark.asyncio
 async def test_a_run_that_prescribes_nothing_reads_and_stores_native_only(monkeypatch, tmp_path):
     run = _Run(monkeypatch, tmp_path)
     context = run.context(formats=None)
@@ -295,6 +314,28 @@ async def test_a_turn_whose_copy_and_native_trajectory_both_fail_has_none(monkey
     assert response.target_agent_per_turn_trajectory_object_urls == [None]
     assert response.target_agent_per_turn_trajectories == [{"format": None, "atif": _atifs(response)[0]}]
     assert response.agent_trajectory_object_url is None and response.error_type is None
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_from_an_invalid_copys_reason_before_it_is_cut(monkeypatch, tmp_path,
+                                                                                                caplog):
+    run = _Run(monkeypatch, tmp_path)
+    secret = "sk-reason-0123456789"
+    key = "k" * (292 - len("error outside-key extra.")) + secret
+
+    def stray_key(answer: dict) -> dict:
+        answer["trajectory"]["extra"][key] = 1
+        return answer
+
+    run.wire.rewrite_atif = stray_key
+    context = run.context()
+    context.scrub_registry.add(secret, "API_TOKEN")
+
+    response = await run.execute(context)
+
+    [first, second] = _atifs(response)
+    assert first["reason"] == second["reason"] == "error outside-key extra." + key[:268] + "[redacte"
+    assert "is invalid" in caplog.text and secret[:8] not in caplog.text
 
 
 @pytest.mark.asyncio

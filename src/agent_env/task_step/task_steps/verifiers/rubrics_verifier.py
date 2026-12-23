@@ -55,6 +55,7 @@ from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import is_local_id
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
 from agent_env.task_step.usage import StepUsage
 from agent_env.task_step.task_steps.verifiers.run_context import Run, load_run_context, render_run_context
@@ -275,12 +276,13 @@ def _render_fact(value: object) -> str:
         return str(value)
 
 
-def resolve_context_facts(facts: dict[str, str], metadata: dict) -> list[tuple[str, str]]:
+def resolve_context_facts(facts: dict[str, str], metadata: dict, secrets: ScrubRegistry) -> list[tuple[str, str]]:
     """Resolve ``{label: dotted path}`` against ``metadata`` into ``[(label, rendered value)]``, in order.
     A path walks dicts by key and lists by ASCII index; one that does not resolve renders as
     ``CONTEXT_FACT_NOT_AVAILABLE`` so the judge sees the fact was requested. A judge sees no credential: a path through
     one (``credential_key``, or the run's ``user_overrides``) renders as ``CONTEXT_FACT_NOT_AVAILABLE`` and a value
-    holding one renders without it, each with a warning. Never raises.
+    holding one renders without it, each with a warning. A value ``secrets`` scrubs is redacted once its credentials
+    are gone and before the fact is cut. Never raises.
     A bundle rewrites an id a path names to the one it gives that entity (``TaskStep.context_paths``)."""
     rendered: list[tuple[str, str]] = []
     for label, path in facts.items():
@@ -294,7 +296,7 @@ def resolve_context_facts(facts: dict[str, str], metadata: dict) -> list[tuple[s
             text = CONTEXT_FACT_NOT_AVAILABLE
         else:
             dropped: set[str] = set()
-            text = _render_fact(_without_credentials(value, dropped))
+            text = secrets.scrub(_render_fact(_without_credentials(value, dropped)))
             if dropped:
                 logger.warning("context_facts_for_judge %r: %s holds %s, which a judge isn't shown; it renders without "
                                "them", label, path, ", ".join(sorted(dropped)))
@@ -1263,10 +1265,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             compacted = _CompactedTrajectory.empty()
         elif atif is not None:
             compacted = await asyncio.to_thread(self._compact_atif_turn, atif[0], documents, filter_to_apply,
-                                                criteria=criteria, label_ids=label_ids)
+                                                criteria=criteria, label_ids=label_ids, secrets=context.scrub_registry)
         else:
             compacted = await asyncio.to_thread(self._compact_trajectory, prompt_response, filter_to_apply,
-                                                criteria=criteria, label_ids=label_ids)
+                                                criteria=criteria, label_ids=label_ids, secrets=context.scrub_registry)
         if not use_agent_judge:
             compacted.tool_result_files = []  # only an agent judge's container reads them; they can be large
         if self._spec().cites_evidence and not compacted.per_criterion:
@@ -1357,7 +1359,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     e for e in (context.metadata.get(LOADED_FILE_UNIVERSES) or [])
                     if e.get("agent_name") == self.agent_name
                 ]
-            context_facts = (resolve_context_facts(self.context_facts_for_judge, context.metadata)
+            context_facts = (resolve_context_facts(self.context_facts_for_judge, context.metadata,
+                                                   context.scrub_registry)
                              if self.context_facts_for_judge else [])
             image_blocks: list[dict] = []
             trajectory_inline: Optional[str] = None
@@ -1584,10 +1587,13 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         filter_to_apply: Optional[TrajectoryFilter],
         criteria: Optional[list[dict]] = None,
         label_ids: Optional[dict[str, str]] = None,
+        *,
+        secrets: ScrubRegistry,
     ) -> _CompactedTrajectory:
         """Compact per the filter and return every representation; judge-agnostic — the
         caller picks which one its judge path consumes. ``criteria`` / ``label_ids`` (criterion id ->
-        the key the judge sees) only matter to per-criterion frame selection."""
+        the key the judge sees) only matter to per-criterion frame selection. A screenshot compaction reads the run
+        with ``secrets`` redacted, before it cuts a line, and a compacted copy is stored with them redacted."""
         if not self.use_trajectory:
             return _CompactedTrajectory.empty()
 
@@ -1602,13 +1608,13 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         ctype = filter_to_apply.compaction_type if filter_to_apply else CompactionType.DEFAULT
 
         if filter_to_apply is not None and ctype == CompactionType.SCREENSHOT:
-            raw_text = self._read_trajectory_text(raw_uri)
+            raw_text = secrets.scrub_text(self._read_trajectory_text(raw_uri))
             return self._compact_screenshot(raw_text, raw_uri, filter_to_apply, criteria or [], label_ids or {})
 
         object_url, tool_files = raw_uri, []
         compact_object_url: Optional[str] = None
         if filter_to_apply and ctype == CompactionType.DEFAULT:
-            object_url, tool_files = self._filter_trajectory(raw_uri, filter_to_apply)
+            object_url, tool_files = self._filter_trajectory(raw_uri, filter_to_apply, secrets)
             # Return the URI; never write it back onto prompt_response. It's an appended
             # item in context.prompt_responses ($addToSet, immutable) — mutating it re-adds
             # a duplicate (hub renders the trajectory twice). Recorded on the result instead.
@@ -1644,8 +1650,9 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         return _CompactedTrajectory.for_screenshot(inline_text, image_blocks, container_object_url=raw_uri,
                                                    per_criterion=per_criterion and bool(image_blocks))
 
-    def _filter_trajectory(self, object_url: str, trajectory_filter: TrajectoryFilter) -> tuple[str, list[tuple[str, str]]]:
-        """Download the trajectory, apply the compact filter, and upload the compact version.
+    def _filter_trajectory(self, object_url: str, trajectory_filter: TrajectoryFilter,
+                           secrets: ScrubRegistry) -> tuple[str, list[tuple[str, str]]]:
+        """Download the trajectory, apply the compact filter, and upload the compact version, ``secrets`` redacted.
 
         Returns:
             (compact_object_url, tool_result_files) where tool_result_files is a list of
@@ -1657,7 +1664,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         spans = json.loads(config.get_object_store_at(object_url).get(object_url))
         filtered, tool_result_files = compact_otel_trajectory(spans, trajectory_filter)
         compact_key = f"{config.get_artifact_key_prefix()}compacted-trajectories/{uuid.uuid4().hex}.json"
-        compact_url = config.get_object_store().put(compact_key, json.dumps(filtered).encode(), content_type="application/json")
+        compact_url = config.get_object_store().put(compact_key, json.dumps(secrets.scrub(filtered)).encode(),
+                                                    content_type="application/json")
         return compact_url, tool_result_files
 
     async def _load_tool_result_files(
@@ -1749,24 +1757,26 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
     def _compact_atif_turn(self, source: TurnSource, documents: AtifDocuments,
                            filter_to_apply: Optional[TrajectoryFilter], criteria: list[dict],
-                           label_ids: dict[str, str]) -> _CompactedTrajectory:
+                           label_ids: dict[str, str], secrets: ScrubRegistry) -> _CompactedTrajectory:
         """``_compact_trajectory`` for a run of one atif/1 turn: its view's text, its DEFAULT compaction (written back
         as the native one is, for the entry to record), or its SCREENSHOT frames from the media its results name."""
         if filter_to_apply is not None and filter_to_apply.compaction_type == CompactionType.SCREENSHOT:
-            return self._compact_atif_screenshot(source, documents, filter_to_apply, criteria, label_ids)
+            return self._compact_atif_screenshot(source, documents, filter_to_apply, criteria, label_ids, secrets)
         text, files = self._atif_turn_content(source, documents, filter_to_apply)
         if filter_to_apply is None:
             return _CompactedTrajectory(inline_text=text)
         config = get_config()
         compact_key = f"{config.get_artifact_key_prefix()}compacted-trajectories/{uuid.uuid4().hex}.json"
-        compact_url = config.get_object_store().put(compact_key, text.encode(), content_type="application/json")
+        body = json.dumps(secrets.scrub(json.loads(text)), ensure_ascii=False) if secrets.held else text
+        compact_url = config.get_object_store().put(compact_key, body.encode(), content_type="application/json")
         return _CompactedTrajectory(inline_text=text, tool_result_files=files, compact_object_url=compact_url)
 
     def _compact_atif_screenshot(self, source: TurnSource, documents: AtifDocuments, tf: TrajectoryFilter,
-                                 criteria: list[dict], label_ids: dict[str, str]) -> _CompactedTrajectory:
+                                 criteria: list[dict], label_ids: dict[str, str],
+                                 secrets: ScrubRegistry) -> _CompactedTrajectory:
         """``_compact_screenshot`` for an atif/1 turn: the actions from its tool calls and the frames from its results'
-        image parts, each read from the document's media."""
-        view = documents.view(source)
+        image parts, each read from the document's media, the document read with ``secrets`` redacted."""
+        view = secrets.scrub(documents.view(source))
         transcript, frames = transcript_from_atif(view, lambda path: documents.media(source.url, path))
         per_criterion = tf.frame_strategy == FrameStrategy.PER_CRITERION
         if per_criterion:
@@ -1874,7 +1884,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         ``eval_prompt`` that each of the run's calls shares: on a Claude model it is sent as its own text block,
         marked for Anthropic's prompt cache, so the calls after the first read it from the cache; a prompt that
         doesn't start with it is sent whole. The step's own calls pass neither, so their request is unchanged; a
-        subclass opts in by overriding this and calling it with them."""
+        subclass opts in by overriding this and calling it with them. The judge reads the run with its scrubbed values
+        redacted, as every record holds it."""
+        eval_prompt, system = context.scrub(eval_prompt), context.scrub(system)
+        cached_prefix = context.scrub(cached_prefix)
         overrides = context.metadata.get("user_overrides", {})
         route = model_call.resolve_route(
             model, api_key=run_api_key(ModelRole.JUDGE, overrides),
@@ -2004,12 +2017,15 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         judge_agent,
         model: Optional[str],
         usage: StepUsage,
+        secrets: ScrubRegistry,
     ) -> dict:
-        """Send one evaluation prompt to an A2A judge and return its response. The turn's reported usage goes into
-        ``usage`` as soon as the judge replies, a failed reply's too; a turn cut off waiting for the reply (a time
-        limit, a cancel, a judge that stopped answering) goes in as a call of unknown usage."""
+        """Send one evaluation prompt to an A2A judge, the run's scrubbed values (``secrets``) redacted, and return its
+        response. The turn's reported usage goes into ``usage`` as soon as the judge replies, a failed reply's too; a
+        turn cut off waiting for the reply (a time limit, a cancel, a judge that stopped answering) goes in as a call
+        of unknown usage."""
         from agent_env.a2a_agent import protocol
 
+        eval_prompt = secrets.scrub(eval_prompt)
         host = getattr(judge_agent, "model_endpoint_host", None)
         sent = ({"sent": usage.agent_input(eval_prompt, getattr(judge_agent, "sandbox_id", None))}
                 if isinstance(usage, JudgeUsage) else {})
@@ -2045,7 +2061,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             usage.cut_off_call(ModelRole.JUDGE, model=model, endpoint_host=host, **sent)
             if self.judge_timeout_retries is None:
                 raise
-            raise await self._judge_timed_out(str(e), judge_a2a_url, judge_agent_card, task_id, judge_agent) from e
+            raise await self._judge_timed_out(str(e), judge_a2a_url, judge_agent_card, task_id, judge_agent,
+                                              secrets) from e
         state = result["status"]["state"]
         status_msg = (result.get("status") or {}).get("message") or {}
         tr = protocol.TerminalResponse.from_message(status_msg)
@@ -2056,7 +2073,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 "Judge A2A task %s failed (verifier=%s sandbox=%s error_type=%s exception=%s). "
                 "Raw A2A status message: %s",
                 task_id, self.verifier_id, sandbox_id,
-                tr.error_type, tr.error_class, json.dumps(status_msg, default=str)[:4000],
+                tr.error_type, tr.error_class, secrets.scrub(json.dumps(status_msg, default=str))[:4000],
             )
             detail = ", ".join(filter(None, [
                 f"error_type={tr.error_type}" if tr.error_type else None,
@@ -2064,10 +2081,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 f"task_id={task_id}",
                 f"judge_sandbox={sandbox_id}" if sandbox_id else None,
             ]))
-            body = agent_error_text(tr.error_message, tr.response_text)
+            body = agent_error_text(tr.error_message, tr.response_text, secrets)
             # Fetched here, inside execute()'s try, so it runs before the finally
             # terminates an auto-deployed judge sandbox.
-            container_logs = await fetch_container_logs(judge_agent)
+            container_logs = await fetch_container_logs(judge_agent, secrets)
             if container_logs:
                 logger.error(
                     "Judge container logs for failed A2A task %s (verifier=%s):\n%s",
@@ -2081,16 +2098,17 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             a2a_server_task_id=task_id,
             sandbox_type=getattr(judge_agent, "sandbox_type", None),
             headers=judge_agent.control_headers,
+            secrets=secrets,
         )
         return {"response": tr.response_text, "trajectory_object_url": judge_trajectory_url}
 
     async def _judge_timed_out(self, why: str, judge_a2a_url: str, judge_agent_card: dict, task_id: str,
-                               judge_agent: Any) -> JudgeTimeoutError:
+                               judge_agent: Any, secrets: ScrubRegistry) -> JudgeTimeoutError:
         """The error for a judge call that ran out of time, carrying the judge's trajectory so far."""
         url = await self._fetch_judge_trajectory(judge_a2a_url=judge_a2a_url, judge_agent_card=judge_agent_card,
                                                  a2a_server_task_id=task_id,
                                                  sandbox_type=getattr(judge_agent, "sandbox_type", None),
-                                                 headers=judge_agent.control_headers)
+                                                 headers=judge_agent.control_headers, secrets=secrets)
         logger.warning("Verifier '%s': judge task %s ran out of its %ss (%s); its trajectory so far: %s",
                        self.verifier_id, task_id, self.judge_timeout_seconds, why, url)
         return JudgeTimeoutError(f"Judge A2A task {task_id} ran out of its {self.judge_timeout_seconds}s: {why} "
@@ -2119,9 +2137,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         a2a_server_task_id: str,
         sandbox_type: Optional[str],
         headers: Mapping[str, str],
+        secrets: ScrubRegistry,
     ) -> Optional[str]:
-        """Best-effort capture of the judge's own reasoning trajectory, via the same
-        EXT_TRAJECTORY extension `prompt_agent` uses, keyed by the A2A task id. Retries
+        """Best-effort capture of the judge's own reasoning trajectory, stored scrubbed (``store_trajectory``), via the
+        same EXT_TRAJECTORY extension `prompt_agent` uses, keyed by the A2A task id. Retries
         the fetch up to DEFAULT_MAX_RETRIES times; never raises — a fetch failure is a
         log line, not a broken run."""
         from agent_env.a2a_agent import A2AAgent
@@ -2167,7 +2186,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     judge_a2a_url + get_path, {"task_id": a2a_server_task_id}, upload=upload, store=store,
                     headers=headers,
                 )
-                return await asyncio.to_thread(store_trajectory, fetched, prefix)
+                return await asyncio.to_thread(store_trajectory, fetched, prefix, secrets=secrets)
             except Exception as exc:
                 last_exc = exc
                 if attempt < self.DEFAULT_MAX_RETRIES:
@@ -2265,15 +2284,18 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                     judge_agent=judge_agent,
                     model=agent_model,
                     usage=usage,
+                    secrets=context.scrub_registry,
                 )
             else:
                 data = await self._judge_directly(prompt, model=model, context=context, image_blocks=image_blocks,
                                                   usage=usage)
 
-            logger.info(f"Judge response: {data['response'][:200]}...")
+            # Scrubbed before anything parses or cuts it, so no part of a value it quotes reaches a record.
+            response = context.scrub_registry.scrub_text(data["response"])
+            logger.info(f"Judge response: {response[:200]}...")
             judge_trajectory_url = data.get("trajectory_object_url")
 
-            results, discrepancy = spec.diagnose_response(data["response"], criteria)
+            results, discrepancy = spec.diagnose_response(response, criteria)
             if discrepancy is None:
                 assert results is not None
                 bulk = _bulk_verdicts(results) if reject_bulk_verdicts else None
@@ -2284,7 +2306,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 logger.warning(
                     "Judge returned bulk verdicts (attempt %d/%d, verifier_id=%s): %d/%d rows share %r, %d short",
                     attempt, self.DEFAULT_MAX_RETRIES, self.verifier_id, bulk["shared_count"], bulk["rows"],
-                    bulk["shared_justification"][:_BULK_LOGGED_EXCERPT_CHARS], bulk["short_count"],
+                    context.scrub(bulk["shared_justification"])[:_BULK_LOGGED_EXCERPT_CHARS], bulk["short_count"],
                 )
                 discrepancy_log.append(bulk)
                 prompt = _bulk_verdicts_correction(eval_prompt, bulk)
@@ -2295,8 +2317,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 attempt,
                 self.DEFAULT_MAX_RETRIES,
                 self.verifier_id,
-                discrepancy,
+                context.scrub(str(discrepancy)),
             )
+            if discrepancy.parse_error:
+                logger.error(f"Raw response: {response[:500]}")
             discrepancy_log.append(discrepancy.to_dict())
             if attempt == self.DEFAULT_MAX_RETRIES:
                 if discrepancy.non_finite_score_ids or discrepancy.row_problems:
@@ -2308,7 +2332,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
             prompt = spec.format_correction_prompt(
                 eval_prompt=eval_prompt,
-                previous_response=data["response"],
+                previous_response=response,
                 discrepancy=discrepancy,
             )
 

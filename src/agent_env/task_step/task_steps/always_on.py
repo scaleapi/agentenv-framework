@@ -187,7 +187,7 @@ from agent_env.task_step.task_steps.prompt_agent import (
     resend_tool_settings,
     user_sim_key,
 )
-from agent_env.task_step.task_steps.user_sim_gate import judge_call_config, run_gate
+from agent_env.task_step.task_steps.user_sim_gate import judge_call_config, recorded_reasons, run_gate
 from agent_env.task_step.task_steps.agent.user_sim_common import iso as _iso, person_of, task_zone, utc as _utc
 from agent_env.task_step.task_steps.agent.user_sim_common import attached, file_name, for_agent, recorded_opening
 from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY
@@ -930,8 +930,10 @@ class _Run:
 
     def _cut_off(self, limit: str, turn: str, error: str, stopped: Optional[str] = None) -> dict:
         """A turn (``turn``: "wake" or "nudge") ended at ``limit``: the wake ends there and the run goes on; the next
-        wake tells the agent (``cut_off_notice``)."""
-        entry = {"wake": self.wakes, "turn": turn, "limit": limit, "error": (error or "")[:TURN_ERROR_CHARS],
+        wake tells the agent (``cut_off_notice``). Its error is recorded with the run's scrubbed values redacted before
+        it is cut."""
+        entry = {"wake": self.wakes, "turn": turn, "limit": limit,
+                 "error": self.ctx.scrub(error or "")[:TURN_ERROR_CHARS],
                  **({"stopped": stopped} if stopped else {})}
         self.log("wake_cut_off", **entry)
         self.cut_offs.append(entry)
@@ -1467,13 +1469,13 @@ class _Run:
         """Write the agent's message_user texts not yet in the conversation, as one agent message."""
         if self.chat_pending:
             parts, self.chat_pending = self.chat_pending, []
-            conversation_store.complete_a2a_task(conversation_id=self.conversation_id, parts=parts, role="agent",
-                                                 **(await self.step._env_clock(self.clock_envs)))
+            conversation_store.complete_a2a_task(conversation_id=self.conversation_id, parts=self.ctx.scrub(parts),
+                                                 role="agent", **(await self.step._env_clock(self.clock_envs)))
 
     async def _chat_user(self, parts: list[dict]) -> None:
         """Write a user turn: what she said, after what the agent sent before it."""
         await self._chat_flush()
-        conversation_store.add_a2a_task(conversation_id=self.conversation_id, parts=parts,
+        conversation_store.add_a2a_task(conversation_id=self.conversation_id, parts=self.ctx.scrub(parts),
                                         a2a_task_id=uuid.uuid4().hex, role="user",
                                         **(await self.step._env_clock(self.clock_envs)))
 
@@ -1634,7 +1636,8 @@ class _Run:
         record = TurnTrajectory(format=None, atif=None, wake=self.wakes, nudge=nudge)  # which turn: k needn't be wake k
         native = functools.partial(fetch_native_trajectory, self.target_url, extension, task_id,
                                    step._trajectory_prefix(), msg_id, card=card, sandbox_type=self.agent.sandbox_type,
-                                   headers=self.agent.control_headers) if extension else _no_trajectory
+                                   headers=self.agent.control_headers,
+                                   secrets=self.ctx.scrub_registry) if extension else _no_trajectory
         index = len(self.per_turn_trajectory_urls)
         self.per_turn_trajectories.append(record)
         self.copies.turn(index, task_id, msg_id, record, native=native)
@@ -1820,9 +1823,10 @@ class _Run:
                             went_on: bool) -> None:
         """A failed agent turn, in the timeline (``turn_failed``) and the run's record (``failed_turns``): its wake,
         which turn, its error_type, error_code and message, and whether the run went on after it; one it went on from
-        is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``)."""
+        is told at the next wake (``failed_turn_notice``), which its entry then names (``told_in_wake``). Its message is
+        recorded with the run's scrubbed values redacted before it is cut."""
         entry = {"wake": self.wakes, "turn": turn, "error_type": error_type, "error_code": error_code,
-                 "error": (error or "")[:TURN_ERROR_CHARS], "went_on": went_on}
+                 "error": self.ctx.scrub(error or "")[:TURN_ERROR_CHARS], "went_on": went_on}
         self.log("turn_failed", **entry, **({"in_a_row": self.failed_in_a_row} if error_type != INFRA_ERROR else {}))
         self.failed_turns.append(entry)
         if went_on:
@@ -1930,7 +1934,7 @@ class _Run:
             # Not delivered until a wake carries it, which sets user_reads_at; one never delivered (her last read's
             # reply, or one still held at the end) keeps delivered False and no user_reads_at, so a check can't count
             # it as received.
-            hook.update(delivered=False, deliver_at=_iso(deliver), reply_to=_cut(reply_to))
+            hook.update(delivered=False, deliver_at=_iso(deliver), reply_to=_cut(self.ctx.scrub(reply_to)))
             self.held.append({"deliver_at": deliver, "text": ans["message"], "done": outcome == "done",
                               "hook": hook})
         self.hook_records.append(hook)
@@ -2001,10 +2005,10 @@ class _Run:
             return None
 
         def on_verdict(attempt: int, text: str, verdict) -> None:
-            verdicts.append({"attempt": attempt, "chars": len(text), **verdict.to_dict()})
+            verdicts.append({"attempt": attempt, "chars": len(text), **verdict.recorded(self.ctx.scrub_registry)})
             if not verdict.passed:
                 logger.warning(f"always_on wake {self.wakes}: user-sim answer failed the gate (attempt {attempt + 1}/"
-                               f"{gate.max_rewrites + 1}): {'; '.join(verdict.reasons())[:300]}")
+                               f"{gate.max_rewrites + 1}): {self.ctx.scrub('; '.join(verdict.reasons()))[:300]}")
 
         outcome = await run_gate(gate, ans["message"], self.gate_history, rewrite, call_config=self.gate_call_config,
                                  instructions=self.user_sim_prompt, on_verdict=on_verdict,
@@ -2017,10 +2021,11 @@ class _Run:
         if not outcome.invalid:
             return latest["ans"], record
         reasons = outcome.reasons() + (["its rewrite sent nothing in its place"] if latest["dropped"] else [])
-        self.ctx.metadata.setdefault("user_sim_invalid", {})[self.step.id] = {"wake": self.wakes, "reasons": reasons}
+        self.ctx.metadata.setdefault("user_sim_invalid", {})[self.step.id] = {
+            "wake": self.wakes, "reasons": recorded_reasons(reasons, self.ctx.scrub_registry)}
         if gate.on_fail == "fail":
             self.error = (f"user-sim answer at wake {self.wakes} still reads as the assistant's after "
-                          f"{gate.max_rewrites} rewrite(s): {'; '.join(reasons)[:500]}")
+                          f"{gate.max_rewrites} rewrite(s): {self.ctx.scrub('; '.join(reasons))[:500]}")
             self.error_type = "user_sim_error"  # a failed user sim: the run is redone
             self.end_reason = self.end_reason or "user_sim_error"
         self.end_reason = self.end_reason or "user_sim_invalid"
@@ -2048,7 +2053,8 @@ class _Run:
         user_task_id, term = turn.task_id, turn.reply
         self.usage.turn(ModelRole.USER_SIMULATOR, term)
         if turn.state != TaskState.completed and str(turn.state) != "completed":
-            return {"text": None, "structured": None, "error": ended_turn_error(turn.state, term)}
+            return {"text": None, "structured": None,
+                    "error": ended_turn_error(turn.state, term, self.ctx.scrub_registry)}
         raw = next((p["text"] for p in turn.message.get("parts") or [] if p.get("kind") == "text"), term.response_text)
         structured = term.structured_output
         if structured is None:
@@ -2180,7 +2186,7 @@ class _Run:
                                **self.user_setup},
                   "end_time": _iso(self.end) if self.end else None, "time_zone": self.zone,
                   "multi_day": self.multi_day, "real_seconds": round(time.time() - self.t0_real, 1),
-                  "timeline_events": len(self.timeline), "pending_at_end": _bounded(self.pending)}
+                  "timeline_events": len(self.timeline), "pending_at_end": _bounded(self.ctx.scrub(self.pending))}
         record["settings"] = {"stay_quiet": step.stay_quiet, "nudge": step.nudge, "wake_reminder": step.wake_reminder,
                               "clock": self.clock,
                               "rules_via": "system_prompt" if self.rules_in_system_prompt else "first_wake",
@@ -2208,15 +2214,16 @@ class _Run:
             store = get_config().get_object_store()
             key = (f"{get_config().get_artifact_key_prefix()}always_on_timeline/"
                    f"instance_id={ctx.instance_id or 'adhoc'}/{step.id}-{uuid.uuid4().hex[:8]}.json")
-            full = {**record, "timeline": self.timeline}
+            full = ctx.scrub({**record, "timeline": self.timeline})
             record["object_url"] = await asyncio.to_thread(store.put, key,
                                                            json.dumps(full, indent=1, default=str).encode(),
                                                            content_type="application/json")
         except Exception as e:
             logger.warning(f"always_on: could not store the timeline: {e}")
             record["timeline_store_error"] = f"{type(e).__name__}: {str(e)[:300]}"
-            record["timeline_tail"] = [_small({k: v for k, v in event.items() if k not in BULKY_EVENT_FIELDS})
-                                       for event in self.timeline[-TIMELINE_TAIL:]]
+            record["timeline_tail"] = [
+                _small(ctx.scrub({k: v for k, v in event.items() if k not in BULKY_EVENT_FIELDS}))
+                for event in self.timeline[-TIMELINE_TAIL:]]
 
     def _append_prompt_response(self, final_text: str) -> None:
         step, ctx = self.step, self.ctx

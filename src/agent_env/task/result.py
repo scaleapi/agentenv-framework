@@ -328,10 +328,10 @@ def grade_version(steps: Sequence[TaskStep], context: TaskStepContext, *, headli
                   now: Optional[datetime] = None) -> dict[str, Any]:
     """The run's grading as one entry of ``result``: the result, its cause, the step that gave it and the failures it
     stands despite under ``RESULT_RULES_VERSION``, the scores they were decided on, each named grade's
-    ``GRADE_FIELDS``, and when."""
+    ``GRADE_FIELDS``, and when; the run's scrubbed values redacted, as from every record."""
     decision = decide(steps, context, error, cancelled, headlines=headlines)
     grades = context.metadata.get(GRADES_KEY) or {}
-    return {
+    return context.scrub({
         "result_rules_version": RESULT_RULES_VERSION,
         "result": str(decision.result),
         "cause": None if decision.cause is None else str(decision.cause),
@@ -341,7 +341,7 @@ def grade_version(steps: Sequence[TaskStep], context: TaskStepContext, *, headli
         "grades": {name: {field: grade.get(field) for field in GRADE_FIELDS}
                    for name, grade in grades.items() if isinstance(grade, dict)},
         "at": (now or datetime.now(timezone.utc)).isoformat(),
-    }
+    })
 
 
 def record_run_result(instance_id: str, steps: Sequence[TaskStep], context: TaskStepContext, *,

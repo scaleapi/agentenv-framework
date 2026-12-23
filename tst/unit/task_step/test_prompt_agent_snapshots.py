@@ -122,7 +122,7 @@ def _install(monkeypatch, workspace=None, *, trajectory_reason=None, upload=True
     monkeypatch.setattr(mod, "read_partial_trajectory", fake_trajectory)
     if upload:
         monkeypatch.setattr(
-            mod, "upload_trajectory", lambda traj, prefix: f"{prefix}trajectory-x.json"
+            mod, "upload_trajectory", lambda traj, prefix, **_: f"{prefix}trajectory-x.json"
         )
     return ws
 
@@ -500,7 +500,7 @@ async def test_a_failure_after_the_bundle_landed_degrades_to_partial(monkeypatch
     series = _series()
     ctx = context()
 
-    def explode(traj, prefix):
+    def explode(traj, prefix, **_):
         raise RuntimeError("upload died")
 
     monkeypatch.setattr(mod, "upload_trajectory", explode)
@@ -624,7 +624,7 @@ async def test_the_reads_share_one_capture_budget(monkeypatch):
 
     monkeypatch.setattr(mod, "capture_workspace", slow_workspace)
     monkeypatch.setattr(mod, "read_partial_trajectory", traj)
-    monkeypatch.setattr(mod, "upload_trajectory", lambda t, p: f"{p}t.json")
+    monkeypatch.setattr(mod, "upload_trajectory", lambda t, p, **_: f"{p}t.json")
 
     # Budget well above the 1s floor `remaining()` clamps to, so the remainder is
     # observable rather than swallowed by that floor.

@@ -250,10 +250,12 @@ class AtifCopies:
             raise _Unavailable("invalid_trajectory_id")
         store = get_config().get_object_store()
         folder = trajectory_prefix_key(store, atif_folder(self._context, self._agent.agent_name))
-        url = await _put(store, f"{folder}{document_name(trajectory_id)}", document)
-        aux_url = None if body.get("aux") is None else await _put(store, f"{folder}turns/{name}/aux.json", body["aux"])
+        scrub = self._context.scrub
+        url = await _put(store, f"{folder}{document_name(trajectory_id)}", scrub(document))
+        aux_url = None if body.get("aux") is None else await _put(
+            store, f"{folder}turns/{name}/aux.json", scrub(body["aux"]))
         turn_context_url = None if body.get("turn_context") is None else await _put(
-            store, f"{folder}turns/{name}/turn_context.json", body["turn_context"])
+            store, f"{folder}turns/{name}/turn_context.json", scrub(body["turn_context"]))
         root = profile_of(document)
         newer = _newer(document.get("schema_version"), SCHEMA_VERSION) or _newer(root.get("version"), PROFILE_VERSION)
         try:
@@ -273,14 +275,14 @@ class AtifCopies:
         status = NEWER if newer else INVALID if errors else VALID
         if status == INVALID:
             logger.warning(f"agent '{self._agent.agent_name}': the atif/1 copy of task {task_id} is invalid "
-                           f"(continuing): {errors[0]}")
+                           f"(continuing): {scrub(str(errors[0]))}")
         steps = document.get("steps")
         last = steps[-1] if isinstance(steps, list) and steps and isinstance(steps[-1], Mapping) else {}
         adapter = root.get("adapter")
         return AtifRecord(
             url=url, task_id=task_id, through_step=last.get("step_id") if isinstance(last.get("step_id"), int) else None,
             status=status, rules=sorted({finding.rule for finding in errors}),
-            reason=str(errors[0])[:_REASON_CHARS] if errors else None, validator_version=_VALIDATOR_VERSION,
+            reason=scrub(str(errors[0]))[:_REASON_CHARS] if errors else None, validator_version=_VALIDATOR_VERSION,
             adapter_version=adapter.get("version") if isinstance(adapter, Mapping) else None,
             aux_url=aux_url, turn_context_url=turn_context_url,
         )

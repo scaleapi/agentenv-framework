@@ -257,6 +257,41 @@ def test_stdout_and_stderr_are_kept_under_the_fixture_prefix(local_stores, monke
     ]
 
 
+class _Leaking(_Sandbox):
+    """A sandbox whose verifier command prints a value the run scrubs and exits 2."""
+
+    async def exec_with_output(self, *args) -> tuple[int, str, str]:
+        if "timeout --kill-after" in args[-1]:
+            return 2, "out sk-verify-0123456789", "err sk-verify-0123456789"
+        return await super().exec_with_output(*args)
+
+
+def test_a_value_the_run_scrubs_is_redacted_from_the_output_its_log_and_its_error(local_stores, monkeypatch, caplog):
+    configure()
+    provider = SimpleNamespace(get_sandbox=lambda sandbox_id: asyncio.sleep(0, result=_Leaking()))
+    monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
+    uploaded: list[str] = []
+
+    def record(text, artifact_id, description, object_url):
+        uploaded.append(text)
+        return SimpleNamespace(id=artifact_id, version=1, object_url=object_url)
+
+    monkeypatch.setattr(Step, "_upload_text_artifact", staticmethod(record))
+    ctx = TaskStepContext()
+    ctx.metadata["deployed_docker_containers"] = [{"container_name": "c", "sandbox_name": "h"}]
+    ctx.deployed_sandboxes.append(DeployedSandbox(sandbox_name="h", sandbox_id="sb-1", sandbox_mode="vm"))
+    ctx.scrub_registry.add("sk-verify-0123456789", "API_TOKEN")
+    caplog.set_level("INFO")
+
+    with pytest.raises(RuntimeError) as raised:
+        asyncio.run(_step(command="true").execute(ctx))
+
+    assert uploaded == ["out [redacted:20]", "err [redacted:20]"]
+    [recorded] = ctx.metadata["verifications"].values()
+    assert (recorded["stdout_head"], recorded["stderr_head"]) == ("out [redacted:20]", "err [redacted:20]")
+    assert "sk-verify" not in caplog.text + str(raised.value) and "err [redacted:20]" in str(raised.value)
+
+
 def test_stdout_and_stderr_upload_off_the_event_loop(local_stores, monkeypatch):
     configure()
     provider = SimpleNamespace(get_sandbox=lambda sandbox_id: asyncio.sleep(0, result=_Sandbox()))
@@ -358,8 +393,9 @@ def _recorded(monkeypatch, sandbox, step):
     return recorded
 
 
-def _executed(monkeypatch, sandbox, step, raises=None):
-    """The context ``step`` leaves after running against ``sandbox``, having raised ``raises`` when given."""
+def _executed(monkeypatch, sandbox, step, raises=None, scrubbed=()):
+    """The context ``step`` leaves after running against ``sandbox``, having raised ``raises`` when given, in a run that
+    scrubs each of ``scrubbed``."""
     configure()
     provider = SimpleNamespace(get_sandbox=lambda sandbox_id: asyncio.sleep(0, result=sandbox))
     monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
@@ -373,6 +409,8 @@ def _executed(monkeypatch, sandbox, step, raises=None):
     ctx = TaskStepContext()
     ctx.metadata["deployed_docker_containers"] = [{"container_name": "c", "sandbox_name": "h"}]
     ctx.deployed_sandboxes.append(DeployedSandbox(sandbox_name="h", sandbox_id="sb-1", sandbox_mode="vm"))
+    for value in scrubbed:
+        ctx.scrub_registry.add(value, "API_TOKEN")
     if raises is None:
         asyncio.run(step.execute(ctx))
     else:
@@ -399,6 +437,18 @@ def test_reward_comes_from_this_verifier_run(local_stores, monkeypatch, agent_fi
 
     assert recorded["score"] == expected_score
     assert recorded["results"][0]["result"] is (expected_score == 1.0)
+
+
+def test_a_reward_that_spells_a_value_the_run_scrubs_is_graded_as_written_and_recorded_redacted(local_stores,
+                                                                                                monkeypatch):
+    sandbox = _ContainerSandbox({}, lambda files: files.update({"/logs/verifier/reward.txt": '"1.00000000"'}) or 0)
+
+    ctx = _executed(monkeypatch, sandbox, _step(command="bash /tests/test.sh", reward_path="/logs/verifier/reward.txt"),
+                    scrubbed=["1.00000000"])
+
+    recorded = ctx.metadata["verifications"]["scrape"]
+    assert recorded["score"] == 1.0 and recorded["results"][0]["result"] is True
+    assert recorded["extracted_files"]["/logs/verifier/reward.txt"] == "[redacted:10]"
 
 
 @pytest.mark.parametrize("reward_path", ["/logs/verifier/reward.txt", None], ids=["reward-mode", "exit-code-mode"])
@@ -608,11 +658,11 @@ def _writes(written, exit_code=0):
     return run
 
 
-def _graded(monkeypatch, written, *, exit_code=0, planted=None, links=(), raises=None, **fields):
+def _graded(monkeypatch, written, *, exit_code=0, planted=None, links=(), raises=None, scrubbed=(), **fields):
     """The grade and legacy entry a Harbor-style test run that writes ``written`` leaves, and the container."""
     sandbox = _ContainerSandbox(planted or {}, _writes(written, exit_code), links=links)
     step = _harbor_tests(**fields)
-    ctx = _executed(monkeypatch, sandbox, step, raises=raises)
+    ctx = _executed(monkeypatch, sandbox, step, raises=raises, scrubbed=scrubbed)
     return ctx.metadata["grades"]["scrape"], ctx.metadata["verifications"]["scrape"], sandbox, ctx, step
 
 
@@ -626,6 +676,15 @@ def test_a_reward_json_map_gives_a_row_per_key_and_grades_their_mean(local_store
     assert _rows(grade) == [("a", 1.0, True), ("b", 0.0, False)]
     assert (grade["verifier_status"], grade["score"], grade["passed"]) == ("graded", 0.5, False)
     assert entry["score"] == 0.5 and entry["extracted_files"] == {REWARD_JSON: {"a": 1, "b": 0}}
+
+
+def test_a_reward_file_is_graded_as_written_and_recorded_with_a_value_the_run_scrubs_redacted(local_stores,
+                                                                                                monkeypatch):
+    grade, entry, *_ = _graded(monkeypatch, {REWARD_JSON: '{"sk-verify-0123456789": 1}'},
+                               scrubbed=["sk-verify-0123456789"])
+
+    assert _rows(grade) == [("sk-verify-0123456789", 1.0, True)]
+    assert entry["extracted_files"] == {REWARD_JSON: {"[redacted:20]": 1}}
 
 
 @pytest.mark.parametrize(("written", "rows"), [
@@ -680,6 +739,21 @@ def test_under_zero_an_unusable_reward_is_one_row_scoring_0(local_stores, monkey
     assert _rows(grade) == [("reward", 0.0, False)] and reason in grade["verifier_criteria"][0]["message"]
     assert (grade["verifier_status"], grade["score"], entry["score"]) == ("graded", 0.0, 0.0)
     assert recorded_scores([step], ctx) == {"scrape": 0.0}
+
+
+@pytest.mark.parametrize("on_invalid_reward", ["fail", "zero"])
+@pytest.mark.parametrize(("written", "left_out"), [
+    ("x" * 90 + "sk-verify-0123456789", ["sk-v", "0123456789"]),
+    ("sk-'both\"-0123456789", ["both", "0123456789"]),
+], ids=["cut", "escaped"])
+def test_an_unusable_reward_is_quoted_scrubbed_so_no_part_of_a_value_survives(local_stores, monkeypatch, written,
+                                                                              left_out, on_invalid_reward):
+    value = written.lstrip("x")
+    grade, *_ = _graded(monkeypatch, {REWARD_JSON: written}, scrubbed=[value], on_invalid_reward=on_invalid_reward)
+
+    said = (grade["verifier_error_reasoning"] if on_invalid_reward == "fail"
+            else grade["verifier_criteria"][0]["message"])
+    assert "isn't JSON" in said and "[redact" in said and not any(part in said for part in left_out)
 
 
 def test_a_reward_outside_0_to_1_fails_the_grade_under_fail_and_is_clamped_under_zero(local_stores, monkeypatch):

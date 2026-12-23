@@ -165,6 +165,32 @@ async def test_a_turn_the_harness_ended_at_its_own_time_limit_is_cut_off_without
 
 
 @pytest.mark.asyncio
+async def test_a_cut_off_turn_s_error_is_recorded_with_a_value_the_run_scrubs_redacted_before_it_is_cut(monkeypatch,
+                                                                                                        tmp_path):
+    secret = "sk-limit-0123456789abcdef"
+
+    def agent(n, texts, rig):
+        if n == 1:
+            return Fail(MAX_TURNS_ERROR.ljust(292, "e") + secret)
+        rig.quiet()
+        return ""
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    await rig.arm()
+    _alert_later(rig)
+    ctx = rig.context()
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+    try:
+        ctx = await rig.run(rig.step(continue_after_wake_limit=True), ctx)
+    finally:
+        await rig.close()
+
+    [cut] = rig.record(ctx)["cut_off_wakes"]
+    [event] = rig.events(ctx, "wake_cut_off")
+    assert cut["error"] == event["error"] == MAX_TURNS_ERROR.ljust(292, "e") + "[redacte"
+
+
+@pytest.mark.asyncio
 async def test_a_turn_cut_off_at_its_time_limit_counts_in_the_usage_as_a_turn_with_none_reported(monkeypatch,
                                                                                                  tmp_path):
     rig = Rig(monkeypatch, tmp_path, agent=_slow_first_turn)

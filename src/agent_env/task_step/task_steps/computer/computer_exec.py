@@ -217,8 +217,8 @@ class ComputerExecTaskStep(TaskStep):
                   "background": self.background,
                   "exit_code": answer.get("exit_code"), "timed_out": bool(answer.get("timed_out")),
                   "truncated": bool(answer.get("truncated")),
-                  "stdout": _tail(answer.get("stdout") or "", RECORDED_CHARS),
-                  "stderr": _tail(answer.get("stderr") or "", RECORDED_CHARS)}
+                  "stdout": _tail(context.scrub(answer.get("stdout") or ""), RECORDED_CHARS),
+                  "stderr": _tail(context.scrub(answer.get("stderr") or ""), RECORDED_CHARS)}
         context.metadata.setdefault(RECORDS_KEY, {})[self.id] = record
         shown = shlex.join(self.command_argv()) + (" as root" if self.scope == "system" else "")
         if record["timed_out"]:

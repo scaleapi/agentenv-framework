@@ -56,7 +56,7 @@ class JudgeUsage(StepUsage):
         self.staged: list[dict[str, Any]] = []
         self.loaded: list[dict[str, Any]] = []
         self.sources: Optional[list[dict[str, Any]]] = None
-        self.uploads = Uploads()
+        self.uploads = Uploads(context.scrub_registry)
         self._staged_in: dict[str, list[dict[str, Any]]] = {}
         self._deferred: list[tuple[dict[str, Any], AgentInput]] = []
 

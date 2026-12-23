@@ -35,6 +35,7 @@ from agentenv_protocol.atif import FORMAT as ATIF
 from agent_env.a2a_agent.trajectory_follower import TrajectoryBatch, follow_trajectory
 from agent_env.store.base import ObjectAlreadyExistsError
 from agent_env.store.object_store import ObjectStore
+from agent_env.task_step.scrub import ScrubRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -63,11 +64,12 @@ class LiveAtif:
 
 
 class LiveTrajectoryChunks:
-    """The ``follow_trajectory`` sink that stores one turn's pages."""
+    """The ``follow_trajectory`` sink that stores one turn's pages, the run's scrubbed values (``secrets``) redacted."""
 
-    def __init__(self, store: ObjectStore, prefix_key: str, turn_id: str, *, atif: Optional[LiveAtif] = None,
-                 stop: Optional[asyncio.Event] = None) -> None:
+    def __init__(self, store: ObjectStore, prefix_key: str, turn_id: str, *, secrets: ScrubRegistry,
+                 atif: Optional[LiveAtif] = None, stop: Optional[asyncio.Event] = None) -> None:
         self._store = store
+        self._secrets = secrets
         self._directory = f"{prefix_key}{turn_id}/live/"
         self._format_written = False
         self._stored = 0
@@ -96,14 +98,14 @@ class LiveTrajectoryChunks:
                 meta.update(schema_version=batch.schema_version, profile_version=batch.profile_version,
                             session_id=header.get("session_id"), trajectory_id=header.get("trajectory_id"),
                             media_base=self._atif.media_base if self._atif else None)
-            await self._put("meta.json", json.dumps(meta).encode(), "application/json")
+            await self._put("meta.json", self._json(meta), "application/json")
             self._format_written = True
         if batch.last:
             await self.end(batch.state)
 
     async def _store_events(self, batch: TrajectoryBatch) -> None:
-        body = b"".join(json.dumps(event, separators=(",", ":")).encode() + b"\n" for event in batch.events)
-        await self._put(f"{batch.after:08d}-{batch.next:08d}.jsonl", body, "application/x-ndjson")
+        await self._put(f"{batch.after:08d}-{batch.next:08d}.jsonl", _lines(self._secrets.scrub(batch.events)),
+                        "application/x-ndjson")
         self._stored = batch.next
 
     async def _store_atif(self, batch: TrajectoryBatch) -> None:
@@ -111,7 +113,7 @@ class LiveTrajectoryChunks:
         while the turn runs, a pull of the media these new steps name."""
         name = f"{batch.after:08d}-{batch.next:08d}"
         if batch.events:
-            await self._put(f"{name}.jsonl", _lines(batch.events), "application/x-ndjson")
+            await self._put(f"{name}.jsonl", _lines(self._secrets.scrub(batch.events)), "application/x-ndjson")
         if batch.header is not None:
             self._session = batch.header.get("session_id", self._session)
             await self._header("", name, batch.header)
@@ -134,7 +136,7 @@ class LiveTrajectoryChunks:
                  and isinstance(step.get("step_id"), int) and step["step_id"] > last]
         name = f"{last:08d}-{(steps[-1]['step_id'] if steps else last):08d}"
         if steps:
-            await self._put(f"{where}{name}.jsonl", _lines(steps), "application/x-ndjson")
+            await self._put(f"{where}{name}.jsonl", _lines(self._secrets.scrub(steps)), "application/x-ndjson")
             self._sub_steps[where] = steps[-1]["step_id"]
         await self._header(where, name, {k: v for k, v in sub.items() if k not in ("steps", "subagent_trajectories")})
         found = [{"steps": steps}] if steps else []
@@ -143,7 +145,7 @@ class LiveTrajectoryChunks:
         return found
 
     async def _header(self, where: str, name: str, header: Mapping[str, Any]) -> None:
-        body = json.dumps(header, separators=(",", ":"), sort_keys=True).encode()
+        body = self._json(header, separators=(",", ":"), sort_keys=True)
         digest = hashlib.sha256(body).hexdigest()
         seen, versions = self._headers.get(where, (None, 0))
         if digest != seen:
@@ -164,8 +166,13 @@ class LiveTrajectoryChunks:
         if self._storing is not None:
             await asyncio.wait({self._storing})
         end = {"state": state.value, "next": self._stored, **({"stopped": self._stopped} if self._stopped else {})}
-        await self._put("end.json", json.dumps(end).encode(), "application/json")
+        await self._put("end.json", self._json(end), "application/json")
         self._ended = True
+
+    def _json(self, value: Any, **dumps: Any) -> bytes:
+        """``value`` as JSON, the run's values redacted in its strings before it is written, so a value that is also a
+        bare number leaves the page JSON."""
+        return json.dumps(self._secrets.scrub(value), **dumps).encode()
 
     async def _put(self, name: str, body: bytes, content_type: str) -> None:
         await _put(self._store, self._directory + name, body, content_type)
@@ -185,11 +192,13 @@ class LiveTurn:
         poll_interval_seconds: float,
         previous_turn_id: str | None,
         headers: Mapping[str, str],
+        secrets: ScrubRegistry,
         format: str | None = None,
         atif: Optional[LiveAtif] = None,
     ) -> None:
         self._endpoint = endpoint
         self._headers = headers
+        self._secrets = secrets
         self._format = format
         self._atif = atif
         self._store = store
@@ -209,7 +218,8 @@ class LiveTurn:
             self.links.append(
                 asyncio.create_task(_in_passing(linking, self._previous_turn_id, f"linked to turn {self._turn_id}"))
             )
-        sink = LiveTrajectoryChunks(self._store, self._prefix_key, self._turn_id, atif=self._atif, stop=self.stop)
+        sink = LiveTrajectoryChunks(self._store, self._prefix_key, self._turn_id, secrets=self._secrets,
+                                    atif=self._atif, stop=self.stop)
         self.sinks.append(sink)
         self.followers.append(
             asyncio.create_task(
@@ -236,6 +246,7 @@ async def following_live_trajectory(
     *,
     poll_interval_seconds: float,
     headers: Mapping[str, str],
+    secrets: ScrubRegistry,
     previous_turn_id: str | None = None,
     format: str | None = None,
     atif: Optional[LiveAtif] = None,
@@ -250,7 +261,7 @@ async def following_live_trajectory(
     logged and never fails the turn. The media pulls a turn's atif/1 pages started are cancelled once it ends: the
     turn's copy pulls what's left, off the turn's path."""
     turn = LiveTurn(endpoint, store, prefix_key, turn_id, poll_interval_seconds=poll_interval_seconds,
-                    previous_turn_id=previous_turn_id, headers=headers, format=format, atif=atif)
+                    previous_turn_id=previous_turn_id, headers=headers, secrets=secrets, format=format, atif=atif)
     stopped_as = TrajectoryState.FAILED
 
     try:
@@ -293,9 +304,11 @@ class LiveTurns:
     with ``atif``."""
 
     def __init__(self, endpoint: str, store: ObjectStore, prefix_key: str, *, poll_interval_seconds: float,
-                 headers: Mapping[str, str], format: str | None = None, atif: Optional[LiveAtif] = None) -> None:
+                 headers: Mapping[str, str], secrets: ScrubRegistry, format: str | None = None,
+                 atif: Optional[LiveAtif] = None) -> None:
         self._endpoint = endpoint
         self._headers = headers
+        self._secrets = secrets
         self._format = format
         self._atif = atif
         self._store = store
@@ -313,6 +326,7 @@ class LiveTurns:
             turn_id,
             poll_interval_seconds=self._poll_interval_seconds,
             headers=self._headers,
+            secrets=self._secrets,
             previous_turn_id=self._last_sent,
             format=self._format,
             atif=self._atif,

@@ -240,6 +240,24 @@ async def test_the_run_keeps_a_small_summary_of_each_read_and_stores_the_whole_r
 
 
 @pytest.mark.asyncio
+async def test_each_stored_read_has_the_runs_scrubbed_values_redacted_and_the_user_sim_reads_them(monkeypatch):
+    secret = "sk-live-0123456789abcdef"
+    peers = Peers(monkeypatch, {AGENT: [text(f"your key is {secret}"), text("ok"), text("bye")],
+                                USER: [said("reply", f"got {secret}, thanks"), said("done", "thanks")]})
+    ctx = await _context(monkeypatch)
+    ctx.scrub_registry.add(secret, "API_TOKEN")
+
+    await _step().execute(ctx)
+
+    stored = [get_config().get_object_store().get(r["object_url"]).decode() for r in _reads(ctx)]
+    assert len(stored) == 2 and all(secret not in s for s in stored)
+    assert f"[redacted:{len(secret)}]" in stored[0]
+    sent = {origin: json.dumps([body for _, url, body, _ in peers.raw if url.startswith(origin)])
+            for origin in (USER, AGENT)}
+    assert f"your key is {secret}" in sent[USER] and f"got {secret}, thanks" in sent[AGENT]
+
+
+@pytest.mark.asyncio
 async def test_each_user_sim_turn_records_its_trajectory_as_always_on_does(monkeypatch):
     Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("done")]})
     ctx = await _context(monkeypatch)
@@ -248,7 +266,7 @@ async def test_each_user_sim_turn_records_its_trajectory_as_always_on_does(monke
                                                      {"uri": A2AAgent.EXT_TRAJECTORY, "params": {}}]}}
     fetched = []
 
-    async def fetch(url, ext, task_id, prefix, name, *, sandbox_type, headers, card=None):
+    async def fetch(url, ext, task_id, prefix, name, *, sandbox_type, headers, secrets, card=None):
         fetched.append((url, task_id, prefix, sandbox_type))
         return StoredTrajectory(f"{prefix}{name}.json")
 

@@ -144,6 +144,28 @@ async def test_raising_task_marks_the_run_failed(docs, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [True, False])
+async def test_a_value_the_run_scrubs_is_redacted_from_its_error_and_its_log(docs, monkeypatch, caplog, raises):
+    async def leak(kw):
+        kw["context"].scrub_registry.add("sk-runner-0123456789", "API_TOKEN")
+        if raises:
+            raise RuntimeError("saw sk-runner-0123456789")
+        kw["context"].metadata["failed_steps"] = [{"step_id": "s", "error": "saw sk-runner-0123456789"}]
+    _install_task(monkeypatch, _FakeTask(on_run=leak))
+    caplog.set_level("INFO")
+
+    runner = LocalRunner(workers=1)
+    await runner.start()
+    handle = await runner.submit("t1", 1)
+    try:
+        rec = await _drain(runner, handle.run_id)
+    finally:
+        await runner.stop()
+    assert rec.status is RunStatus.FAILED and "saw [redacted:20]" in rec.error
+    assert "sk-runner" not in rec.error + caplog.text and "saw [redacted:20]" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_missing_task_fails_the_run_not_the_runner(docs, monkeypatch):
     from agent_env.task import Task
     monkeypatch.setattr(Task, "get", classmethod(lambda cls, tid, ver=None: None))

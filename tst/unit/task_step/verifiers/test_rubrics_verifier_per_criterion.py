@@ -19,6 +19,7 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format im
     per_criterion_grounding,
 )
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator, aggregate_score
+from agent_env.task_step.scrub import ScrubRegistry
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import (
     CONTEXT_FACT_MAX_CHARS,
     CONTEXT_FACT_NOT_AVAILABLE,
@@ -37,6 +38,8 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter impo
     TrajectoryFilter,
     TrajectoryText,
 )
+
+NO_SECRETS = ScrubRegistry()
 
 _JPEG = "/9j/" + "A" * 300
 _BUDGET = 8
@@ -237,6 +240,76 @@ async def test_execute_attaches_labelled_per_criterion_frames_with_an_action_log
     assert entry["results"][0]["frame"] == "[table-reserved] action 14"                      # ...inside labels too
     assert entry["checks"][0]["frame"] == "[party-size] action 6"
     assert type(entry["results"]) is list
+
+
+_SECRET = "sk-judge-0123456789abcdef"
+
+
+def _run_quoting(value: str) -> str:
+    """``_raw_run`` with the agent's words and one call's arguments ending in ``value``, each across its cut."""
+    spans = json.loads(_raw_run())
+    spans[0]["attributes"]["gen_ai.completion"] = json.dumps({"content": [{"type": "text", "text": "x" * 190 + value}]})
+    spans[5] = _span("gui_type", {"text": "y" * 90 + value})
+    return json.dumps(spans)
+
+
+@pytest.mark.asyncio
+async def test_a_value_the_run_scrubs_is_redacted_before_the_action_log_cuts_a_line_quoting_it(monkeypatch):
+    """The action log cuts the agent's words at 200 characters and a call's arguments at 110: a value across either
+    cut is redacted whole first, or its head reaches the judge and the record where no scrub of the whole value finds
+    it."""
+    v = _verifier()
+    captured = _capture_judge(monkeypatch, v, _passing_rows)
+    monkeypatch.setattr(v, "_read_trajectory_text", lambda uri: _run_quoting(_SECRET))
+    ctx = _ctx()
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    await v.execute(ctx)
+
+    text = captured["eval_prompt"]
+    assert 'agent said: "' + "x" * 190 + "[redacted:" in text and "y" * 90 + "[redacted:" in text
+    assert _SECRET[:8] not in json.dumps([text, captured["image_blocks"], ctx.to_dict()])
+
+
+@pytest.mark.asyncio
+async def test_a_judge_reply_quoting_a_value_the_run_scrubs_is_redacted_before_its_reasoning_is_cut(monkeypatch):
+    """A reply's reasoning is kept to its first 2,000 characters: a value across that cut is redacted whole first, or
+    its head is saved where no scrub of the whole value finds it."""
+    v = _verifier()
+    monkeypatch.setattr(v, "_read_trajectory_text", lambda uri: _raw_run())
+    rows = [{"id": cid, "frame": "[c1] action 14", "evidence_status": "visible", "justification": "seen",
+             "score": 1.0} for cid in ("c1", "c2")]
+    reply = json.dumps({"reasoning": "z" * 1990 + _SECRET, "checks": [], "results": rows})
+
+    async def judge(prompt, *, model, context, image_blocks, usage):
+        return {"response": reply}
+    monkeypatch.setattr(v, "_judge_directly", judge)
+    ctx = _ctx()
+    ctx.scrub_registry.add(_SECRET, "API_TOKEN")
+    await v.execute(ctx)
+
+    entry = ctx.metadata["verifications"]["vid"]
+    assert entry["score"] == 1.0 and entry["reasoning"] == "z" * 1990 + "[redacted:"
+    assert _SECRET[:8] not in json.dumps(ctx.to_dict())
+
+
+@pytest.mark.asyncio
+async def test_a_run_holding_a_value_the_run_scrubs_as_a_number_keeps_its_screenshots(monkeypatch):
+    """A digit-only value is redacted in strings and kept as a number. A span's completion is a JSON string that holds
+    the frame, so it is redacted as parsed values: scrubbed as text, the number would leave it unparseable and its
+    frame unread."""
+    value = "12345678"
+    spans = json.loads(_raw_run())
+    for span in spans[1:]:
+        completion = json.loads(span["attributes"]["gen_ai.completion"])
+        span["attributes"]["gen_ai.completion"] = json.dumps({**completion, "count": int(value)})
+    v = _verifier()
+    captured = _capture_judge(monkeypatch, v, _passing_rows)
+    monkeypatch.setattr(v, "_read_trajectory_text", lambda uri: json.dumps(spans))
+    ctx = _ctx()
+    ctx.scrub_registry.add(value, "ACCOUNT_PASSWORD")
+    await v.execute(ctx)
+
+    assert len([b for b in captured["image_blocks"] if b["type"] == "image_url"]) == _BUDGET
 
 
 async def _frame_labels(monkeypatch, v: RubricsVerifierTaskStep) -> list[str]:
@@ -446,7 +519,7 @@ def test_resolve_context_facts_walks_dicts_and_lists_and_marks_what_does_not_res
     facts = {**_FACTS, "count": "n", "long value": "long",
              "index past the end": "verifications.mechanical-flail.taps.7.target",
              "key under a scalar": "n.child", "key under a list": "verifications.mechanical-flail.taps.target"}
-    resolved = dict(resolve_context_facts(facts, meta))
+    resolved = dict(resolve_context_facts(facts, meta, NO_SECRETS))
     assert list(resolved) == list(facts)                                             # requested order kept
     assert resolved["autocomplete fragments"] == '{"alpha": ["ca", "caf"], "zeta": 1}'   # compact JSON, sorted keys
     assert resolved["first tap"] == '"Café"'                                          # list index; not ascii-escaped
@@ -455,12 +528,12 @@ def test_resolve_context_facts_walks_dicts_and_lists_and_marks_what_does_not_res
         assert resolved[label] == CONTEXT_FACT_NOT_AVAILABLE
     assert len(resolved["long value"]) == CONTEXT_FACT_MAX_CHARS + 1 and resolved["long value"].endswith("…")
     assert resolved["long value"].startswith('"xxx')
-    assert resolve_context_facts({}, meta) == []
+    assert resolve_context_facts({}, meta, NO_SECRETS) == []
 
 
 def test_resolve_context_facts_renders_values_json_cannot_sort_or_serialise():
     meta = {"mixed": {"a": 1, 1: 2}, "odd": {(1, 2): 3}}
-    resolved = dict(resolve_context_facts({"m": "mixed", "o": "odd"}, meta))
+    resolved = dict(resolve_context_facts({"m": "mixed", "o": "odd"}, meta, NO_SECRETS))
     assert resolved["m"] == '{"a": 1, "1": 2}'                                    # keys that cannot be sorted together: stored order
     assert resolved["o"] == "{(1, 2): 3}"                                         # not JSON at all: str()
 

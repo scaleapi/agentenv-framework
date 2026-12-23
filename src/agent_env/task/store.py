@@ -901,13 +901,13 @@ class TaskInstanceStore:
         """Terminal failure write, a CAS guarded on ``status != completed`` (so a sibling step that finished
         mid-cancel isn't overwritten) and, given ``attempt_epoch``, on no later attempt owning the instance. The usage
         of every step the context holds joins the ledger, even when a guard refuses the rest."""
-        safe = context.to_safe_dict()
+        safe, message = context.to_safe_dict(), context.scrub(str(error))
         failed = (dataclasses.asdict(TaskStepResult(step_id=failing_step_id, status=TaskStepStatus.FAILURE))
                   if failing_step_id is not None else None)
 
         def fields(doc: dict) -> dict:
             completed = doc.get("completed_steps", [])
-            return {"status": "failed", "error": str(error), "context": safe, "completed_at_utc": completed_at_utc,
+            return {"status": "failed", "error": message, "context": safe, "completed_at_utc": completed_at_utc,
                     **({"completed_steps": completed + [failed]} if failed is not None and failed not in completed
                        else {})}
 

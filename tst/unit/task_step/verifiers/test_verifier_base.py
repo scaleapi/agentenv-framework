@@ -1,5 +1,6 @@
 """VerifierTaskStep: the named grade it writes beside a verifier's legacy entries, for each way verify can end."""
 import asyncio
+import contextlib
 import hashlib
 import json
 import threading
@@ -257,6 +258,21 @@ def test_a_large_output_goes_to_the_object_store_from_a_worker_thread(monkeypatc
     assert context.metadata["verifications"]["check"]["log"] == output["log"]
 
 
+def test_a_large_output_is_stored_with_the_runs_scrubbed_values_redacted(monkeypatch):
+    store = _Store()
+    _with_store(monkeypatch, store)
+    secret = "sk-output-0123456789"
+    output = {"log": secret + "x" * verifier_module.OUTPUT_INLINE_BYTES}
+    context = TaskStepContext(instance_id="i1")
+    context.scrub_registry.add(secret, "API_TOKEN")
+
+    grade = _run(_Toy(outcome=Verification(score=1, output=output)), context).metadata["grades"]["check"]
+
+    [(body, _)] = store.puts.values()
+    assert json.loads(body) == {"log": f"[redacted:{len(secret)}]" + "x" * verifier_module.OUTPUT_INLINE_BYTES}
+    assert grade["verifier_output_ref"]["sha256"] == hashlib.sha256(body).hexdigest()
+
+
 def test_an_output_the_store_refuses_stays_inline_and_the_step_still_passes(monkeypatch):
     _with_store(monkeypatch, _Store(fail=True))
     output = {"log": "x" * (verifier_module.OUTPUT_INLINE_BYTES + 1)}
@@ -345,6 +361,20 @@ def test_a_long_error_is_cut_with_its_length():
     reasoning = context.metadata["grades"]["check"]["verifier_error_reasoning"]
     assert len(reasoning) < verifier_module.REASONING_CHARS + 40
     assert reasoning.endswith(f"… ({len('RuntimeError: ') + 9000} characters)")
+
+
+@pytest.mark.parametrize("raised", [True, False])
+def test_an_error_is_scrubbed_before_it_is_cut_so_no_part_of_a_value_survives(raised):
+    secret = "sk-error-0123456789"
+    text = "x" * (verifier_module.REASONING_CHARS - len("RuntimeError: ") - 5) + secret + " and more"
+    context = TaskStepContext()
+    context.scrub_registry.add(secret, "API_TOKEN")
+
+    with pytest.raises(RuntimeError) if raised else contextlib.nullcontext():
+        _run(_Toy(outcome=RuntimeError(text) if raised else Verification(error=text)), context)
+
+    reasoning = context.metadata["grades"]["check"]["verifier_error_reasoning"]
+    assert not any(secret[:n] in reasoning for n in range(4, len(secret) + 1)) and "[reda" in reasoning
 
 
 def test_settings_a_subclass_adds_are_compacted_too():
