@@ -165,7 +165,7 @@ dev = [
     "zstandard>=0.23",
     "griffelib==2.3.0",  # the plugin API check; exact, since what it reports as a break changes between releases
     "tomli-w==1.2.0",  # the Codex agent's config writer, which only its image installs; its tests import it
-    "hypothesis>=6.100",  # the property tests of the judge score parse
+    "hypothesis>=6.100",  # the property tests of the judge score parse and of the ATIF builder's adapter helpers
     "moto>=5.0.0",
     "psycopg2-binary>=2.9.0",  # the gateway server module's driver; outside its container only the tests import it
     "regex>=2023.12.25",  # the gateway's trigger predicates, matched under a timeout; outside its container only the tests import it
