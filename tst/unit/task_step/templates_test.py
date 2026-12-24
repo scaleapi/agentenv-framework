@@ -11,7 +11,7 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import agent_env.task.store as store_mod
-from agent_env.config import set_document_store
+from agent_env.config import reset_config, set_document_store
 from agent_env.store import LocalSqliteDocumentStore
 from agent_env.task.lint import Severity, lint, refuses
 from agent_env.task.outcome import FailureCause, classify_failure
@@ -312,6 +312,22 @@ async def test_resolve_templates_returns_a_copy_and_records_what_it_read_never_a
     monkeypatch.setenv("TPL_B", "set")
     await step.resolve_templates(context)
     assert context.metadata["templates"]["s"]["env.W"] == [{"ref": "env:TPL_B", "default_used": False}]
+
+
+@pytest.mark.asyncio
+async def test_a_template_reads_only_the_variables_the_host_lets_a_reference_name(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text('[references]\nenv = ["TPL_A"]\n')
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("TPL_A", "a")
+    monkeypatch.setenv("TPL_HOST", SENTINEL)
+    reset_config()
+    try:
+        step = _Templated("s", env={"V": "${env:TPL_A}", "W": "${env:TPL_HOST?fallback}"})
+        assert (await step.resolve_templates(TaskStepContext()))["env"] == {"V": "a", "W": "fallback"}
+        with pytest.raises(TemplateError, match="TPL_HOST"):
+            await _Templated("s", env={"V": "${env:TPL_HOST}"}).resolve_templates(TaskStepContext())
+    finally:
+        reset_config()
 
 
 @pytest.mark.asyncio

@@ -516,7 +516,8 @@ class ModalSandboxProvider(SandboxProvider):
         if self._client is None:
             from agent_env.config import get_config
             if self._credential_refs is not None:
-                token_id, token_secret = (get_config().resolve_reference(ref) for ref in self._credential_refs)
+                token_id, token_secret = (
+                    get_config().resolve_reference(ref, trusted=True) for ref in self._credential_refs)
             else:
                 token_id, token_secret = get_config().get_modal_credentials()
             self._client = await modal.Client.from_credentials.aio(token_id, token_secret)

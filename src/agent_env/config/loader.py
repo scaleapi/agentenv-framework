@@ -124,19 +124,20 @@ def read_config_file(path: Path) -> dict:
         raise ConfigError(f"config.toml at {path} is not valid UTF-8: {e}") from e
 
 
-def interpolate(value: Any, *, secret_resolver: Optional[SecretResolver] = None) -> Any:
+def interpolate(value: Any, *, secret_resolver: Optional[SecretResolver] = None,
+                env_resolver: SecretResolver = os.getenv) -> Any:
     """Resolve ``env:NAME`` / ``secret:KEY`` string references (each with an optional
     ``?default`` suffix), recursing into dicts/lists; pass any other value through
     unchanged. ``secret:`` needs a ``secret_resolver``; when none is available (e.g.
     while building the secret store itself) a ``secret:`` reference fails loud."""
     if isinstance(value, dict):
-        return {k: interpolate(v, secret_resolver=secret_resolver) for k, v in value.items()}
+        return {k: interpolate(v, secret_resolver=secret_resolver, env_resolver=env_resolver) for k, v in value.items()}
     if isinstance(value, list):
-        return [interpolate(v, secret_resolver=secret_resolver) for v in value]
+        return [interpolate(v, secret_resolver=secret_resolver, env_resolver=env_resolver) for v in value]
     if not isinstance(value, str):
         return value
     if value.startswith(ENV_REF_PREFIX):
-        return _resolve_ref(ENV_REF_PREFIX, value, os.getenv)
+        return _resolve_ref(ENV_REF_PREFIX, value, env_resolver)
     if value.startswith(SECRET_REF_PREFIX):
         if secret_resolver is None:
             raise ConfigError(f"Cannot resolve {value!r}: no secret store is available for secret: references here")

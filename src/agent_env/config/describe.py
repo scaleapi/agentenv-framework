@@ -39,6 +39,7 @@ from agent_env.config.runtime import (
     RESOLVED_KEYS,
     Config,
     validated_agents_section,
+    validated_references_section,
 )
 
 MASK = "***"
@@ -284,6 +285,8 @@ _FILE_SECTIONS: tuple[FileSection, ...] = (
     FileSection("envs", ("envs",), "env.registry", {"impls": None, **_resolved_keys("envs")}),
     FileSection("artifacts", ("artifacts",), "artifact.registry", {"impls": None, "type_aliases": None}),
     FileSection("task_steps", ("task_steps",), "task_step.registry", {"impls": None}),
+    FileSection("references", ("references",), "config.runtime", {"env": None, "store": None},
+                validated_references_section),
     FileSection("model_prices", ("model_prices",), "config.runtime", _SEAM),
     FileSection("gateway", ("gateway",), "providers.env_providers.env_gateway_provider",
                 {"console_frame_ancestors": None}),
