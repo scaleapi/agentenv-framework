@@ -742,9 +742,8 @@ class LoadArtifactTaskStep(TaskStep):
 
             async def _download_signed(signed_url: str, download) -> tuple[str | None, type[BaseException] | None]:
                 """How the download of ``signed_url`` failed, as text that cannot hold the URL, or the kind of
-                non-error (a cancellation) that ended it; both None when it loaded. Returned and not raised, so
-                what the sandbox raised, whose text holds the signed URL in a form of its choosing, is neither
-                chained to what the step raises next nor logged."""
+                cancellation that ended it. Returned and not raised: what the sandbox raised holds the signed URL
+                in a form of its choosing, and must be neither chained to what the step raises next nor logged."""
                 fetching = _FETCHING_SIGNED.set(signed_url)
                 try:
                     await download(signed_url)
@@ -760,7 +759,7 @@ class LoadArtifactTaskStep(TaskStep):
                 it does not download; True when the signed URL loaded. ``unsigned_because`` is why a store that
                 was asked gave no signed URL."""
                 tried = f"The object store could not sign it ({unsigned_because})." if unsigned_because else None
-                if signed_url is not None and signed_url != url:
+                if signed_url and signed_url != url:
                     failure, ending = await _download_signed(signed_url, download)
                     if ending is not None:
                         raise ending()

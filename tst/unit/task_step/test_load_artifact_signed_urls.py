@@ -331,6 +331,27 @@ async def test_a_failed_download_of_an_unsigned_url_raises_what_the_sandbox_rais
 
 
 @pytest.mark.asyncio
+async def test_an_empty_answer_from_the_store_is_no_signed_url(tmp_path, monkeypatch):
+    class _EmptyStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
+            return ""
+
+    monkeypatch.chdir(tmp_path)
+    configure(object_store=_EmptyStore(str(tmp_path / "objects")))
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PUBLIC], destination_path="/work/inputs"
+    )
+
+    try:
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            await step.execute(_context(_http_sandbox(403), monkeypatch))
+    finally:
+        reset_config()
+
+    assert not getattr(failure.value, "__notes__", None)
+
+
+@pytest.mark.asyncio
 async def test_the_local_sandbox_keeps_the_signature_out_of_its_log_and_error(tmp_path, monkeypatch, caplog):
     class _LoopbackStore(LocalFilesystemObjectStore):
         def signed_fetch_url(self, url, *, task_instance_id=None):
