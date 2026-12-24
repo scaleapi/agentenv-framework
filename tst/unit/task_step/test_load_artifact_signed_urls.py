@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from unittest.mock import AsyncMock
@@ -15,6 +16,8 @@ from agent_env.providers.sandbox_providers import sandbox as sandbox_module
 from agent_env.providers.sandbox_providers import sandbox_provider as sp_mod
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.store.routing import LocalRunObjectStore
+from agent_env.task.outcome import error_text
+from agent_env.task_step.task_steps import load_artifact
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
@@ -541,6 +544,8 @@ async def test_when_the_signed_and_the_plain_download_both_fail_the_error_says_a
 
     assert failure.value.__notes__ == ["A signed URL for it was tried first and failed with LookupError."]
     assert failure.value.__context__ is None
+    stored = error_text(failure.value)
+    assert stored == "403 Forbidden\nA signed URL for it was tried first and failed with LookupError."
 
 
 @pytest.mark.asyncio
@@ -576,6 +581,90 @@ async def test_a_signed_load_says_so_in_the_log(signing_store, monkeypatch, capl
     assert f"through a signed URL: {PRIVATE} -> /work/inputs/report.pdf" in caplog.text
     assert f"through a signed URL: {PUBLIC}" not in caplog.text
     assert "signature=abc" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_signed_download_is_logged_with_its_status_and_no_error_text(signing_store, monkeypatch, caplog):
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    with caplog.at_level(logging.WARNING), pytest.raises(httpx.HTTPStatusError) as failure:
+        await step.execute(_context(_http_sandbox(403), monkeypatch))
+
+    assert "through its signed URL (HTTPStatusError, HTTP 403)" in caplog.text
+    assert failure.value.__notes__ == ["A signed URL for it was tried first and failed with HTTPStatusError, HTTP 403."]
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_fails_after_a_signed_download_is_raised_and_not_downloaded_again(signing_store, monkeypatch):
+    class _NoContainer(_Vm):
+        async def docker_cp(self, source, destination, *, remove_source=False):
+            raise LookupError("No such container: db")
+
+    vm = _NoContainer()
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", container_name="db", urls=[PRIVATE],
+        destination_path="/work/inputs",
+    )
+
+    ctx = _context(vm, monkeypatch, mode="vm")
+    ctx.metadata["deployed_docker_containers"] = [{"container_name": "db", "sandbox_name": "bundler"}]
+
+    with pytest.raises(LookupError, match="No such container"):
+        await step.execute(ctx)
+
+    assert len([script for script in vm.scripts if script.startswith("curl")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_grouped_with_an_error_that_holds_the_signed_url_ends_the_load_without_it(
+    signing_store, monkeypatch
+):
+    sandbox = _sandbox()
+
+    async def _cancelled_group(url, dest, **kwargs):
+        raise BaseExceptionGroup(f"fetch {url}", [asyncio.CancelledError(), RuntimeError(url)])
+
+    sandbox.write_file_from_url.side_effect = _cancelled_group
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    with pytest.raises(asyncio.CancelledError) as ended:
+        await step.execute(_context(sandbox, monkeypatch))
+
+    assert sandbox.write_file_from_url.await_count == 1
+    assert "signature=abc" not in repr(ended.value)
+    assert ended.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_hangs_while_signing_is_given_up_on(tmp_path, monkeypatch, caplog):
+    release = threading.Event()
+
+    class _HungStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
+            release.wait(5)
+            return SIGNED
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(load_artifact, "_SIGNING_TIMEOUT_S", 0.1)
+    configure(object_store=_HungStore(str(tmp_path / "objects")))
+    sandbox = _sandbox()
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            await step.execute(_context(sandbox, monkeypatch))
+    finally:
+        release.set()
+        reset_config()
+
+    sandbox.write_file_from_url.assert_awaited_once_with(PRIVATE, "/work/inputs/report.pdf")
+    assert "could not sign" in caplog.text and "TimeoutError" in caplog.text
 
 
 def test_a_store_signs_nothing_by_default(tmp_path):

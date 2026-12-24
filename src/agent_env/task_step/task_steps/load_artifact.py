@@ -40,6 +40,28 @@ _FETCHING_SIGNED: ContextVar[str | None] = ContextVar("load_artifact_fetching_si
 _URL_QUERY_RE = re.compile(r"(?i)(https?://[^\s?#]+)\?\S*")
 
 
+_SIGNING_TIMEOUT_S = 30.0
+_CURL_EXIT_RE = re.compile(r"curl: \((\d+)\)")
+
+
+def _failure_kind(error: Exception) -> str:
+    """The error's type, with the HTTP status or curl exit code when it has one: no text of the error's own."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return f"{type(error).__name__}, HTTP {status}"
+    curl_exit = _CURL_EXIT_RE.search(str(error))
+    return f"{type(error).__name__}, curl exit {curl_exit.group(1)}" if curl_exit else type(error).__name__
+
+
+def _first_non_error(group: BaseExceptionGroup) -> BaseException:
+    for error in group.exceptions:
+        if isinstance(error, BaseExceptionGroup):
+            return _first_non_error(error)
+        if not isinstance(error, Exception):
+            return error
+    return group
+
+
 def _without_url_queries(text: str, signed_url: str) -> str:
     """``text`` without the query of ``signed_url``, where a signed URL carries its signature, and with the
     query of each URL in it redacted: a redirect or the client's own spelling of the URL keeps the signature
@@ -433,12 +455,18 @@ class LoadArtifactTaskStep(TaskStep):
             f"curl -fsSL {CURL_RETRY_FLAGS} {shlex.quote(url)} -o {shlex.quote(destination_path)}"
         )
 
-    async def _load_url_into_container(self, sandbox, container: str, url: str, destination_path: str) -> None:
+    async def _load_url_into_container(
+        self, sandbox, container: str, url: str, destination_path: str, *, download=None
+    ) -> None:
         """Download ``url`` onto the VM host, then copy it into ``container`` at ``destination_path``:
-        ``write_file_from_url`` reaches only the sandbox's own agent container."""
+        ``write_file_from_url`` reaches only the sandbox's own agent container. ``download``, given the host
+        path, does the download in place of a plain fetch of ``url``."""
         vm_temp = f"/tmp/_load_url_{uuid.uuid4().hex[:8]}"
         try:
-            await self._load_url_onto_vm(sandbox, url, vm_temp)
+            if download is None:
+                await self._load_url_onto_vm(sandbox, url, vm_temp)
+            else:
+                await download(vm_temp)
             await sandbox.exec_script(
                 f"docker exec -u 0 {shlex.quote(container)} mkdir -p {shlex.quote(posixpath.dirname(destination_path))}"
             )
@@ -714,28 +742,40 @@ class LoadArtifactTaskStep(TaskStep):
                 logger.warning(f"No object store to sign URLs ({type(error).__name__}); fetching each as written")
                 store = None
 
-            async def _fetch(fetch_url: str, dest: str) -> None:
-                if onto_vm_host or agent_on_host:
-                    await self._load_url_onto_vm(sandbox, fetch_url, dest)
-                elif self.container_name is not None:
-                    await self._load_url_into_container(
-                        sandbox, sandbox.scoped_name(self.container_name), fetch_url, dest
-                    )
-                else:
-                    await sandbox.write_file_from_url(fetch_url, dest, **into_container(agent_container))
-
-            async def _fetch_signed(signed_url: str, dest: str) -> str | None:
-                """The type of error the download failed with; None when it loaded. Returned and not raised, so the
+            async def _download_signed(signed_url: str, download) -> tuple[str | None, type[BaseException] | None]:
+                """How the download of ``signed_url`` failed, as text that cannot hold the URL, and the kind of
+                non-error (a cancellation) that ended it; both None when it loaded. Returned and not raised, so the
                 sandbox's error, whose text holds the signed URL in a form of its choosing, is neither chained to
                 what the step raises next nor logged."""
                 fetching = _FETCHING_SIGNED.set(signed_url)
                 try:
-                    await _fetch(signed_url, dest)
+                    await download(signed_url)
                 except Exception as error:
-                    return type(error).__name__
+                    return _failure_kind(error), None
+                except BaseExceptionGroup as group:
+                    return None, type(_first_non_error(group))
                 finally:
                     _FETCHING_SIGNED.reset(fetching)
-                return None
+                return None, None
+
+            async def _download(url: str, signed_url: str | None, download) -> bool:
+                """Download through ``signed_url`` when there is one, and ``url`` as written when there is none or
+                it does not download; True when the signed URL loaded."""
+                if signed_url is None or signed_url == url:
+                    await download(url)
+                    return False
+                failure, ended_by = await _download_signed(signed_url, download)
+                if ended_by is not None:
+                    raise ended_by()
+                if failure is None:
+                    return True
+                logger.warning(f"Could not load {url} through its signed URL ({failure}); fetching it as written")
+                try:
+                    await download(url)
+                except Exception as error:
+                    error.add_note(f"A signed URL for it was tried first and failed with {failure}.")
+                    raise
+                return False
 
             async def _load_one(url: str, filename: str) -> None:
                 async with semaphore:
@@ -743,28 +783,40 @@ class LoadArtifactTaskStep(TaskStep):
                     signed_url = None
                     if store is not None:
                         try:
-                            signed_url = await asyncio.to_thread(
-                                store.signed_fetch_url, url, task_instance_id=context.instance_id
+                            signed_url = await asyncio.wait_for(
+                                asyncio.to_thread(store.signed_fetch_url, url, task_instance_id=context.instance_id),
+                                _SIGNING_TIMEOUT_S,
                             )
                         except Exception as error:
                             logger.warning(
                                 f"The object store could not sign {url} ({type(error).__name__}); fetching it as written"
                             )
-                    if signed_url is None or signed_url == url:
-                        await _fetch(url, dest)
-                        logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
-                        return
-                    failure = await _fetch_signed(signed_url, dest)
-                    if failure is None:
-                        logger.info(f"Loaded URL into {target_desc} through a signed URL: {url} -> {dest}")
-                        return
-                    logger.warning(f"Could not load {url} through its signed URL ({failure}); fetching it as written")
-                    try:
-                        await _fetch(url, dest)
-                    except Exception as error:
-                        error.add_note(f"A signed URL for it was tried first and failed with {failure}.")
-                        raise
-                    logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
+                    if onto_vm_host or agent_on_host:
+                        signed = await _download(
+                            url, signed_url, lambda fetch_url: self._load_url_onto_vm(sandbox, fetch_url, dest)
+                        )
+                    elif self.container_name is not None:
+                        signed = False
+
+                        async def _onto_host(vm_temp: str) -> None:
+                            nonlocal signed
+                            signed = await _download(
+                                url, signed_url, lambda fetch_url: self._load_url_onto_vm(sandbox, fetch_url, vm_temp)
+                            )
+
+                        await self._load_url_into_container(
+                            sandbox, sandbox.scoped_name(self.container_name), url, dest, download=_onto_host
+                        )
+                    else:
+                        signed = await _download(
+                            url,
+                            signed_url,
+                            lambda fetch_url: sandbox.write_file_from_url(
+                                fetch_url, dest, **into_container(agent_container)
+                            ),
+                        )
+                    how = " through a signed URL" if signed else ""
+                    logger.info(f"Loaded URL into {target_desc}{how}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
             context.metadata.setdefault(LOADED_URLS, []).append({
