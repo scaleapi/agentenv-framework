@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 from dataclasses import dataclass, field
 
 import click
@@ -20,6 +21,8 @@ from agent_env.task.task import substitute_seed_in_steps
 from agent_env.task_step.context import TaskStepContext
 
 POLL_SECONDS = 2.0
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -131,12 +134,20 @@ def _echo_step(run: SubmittedRun, step_id: str, passed: bool, step_lines) -> Non
     vid = getattr(step, "verifier_id", None)
     if not passed or not (step_lines or vid):
         return
-    context = _step_context(run.instance, step_id)
-    if step_lines:
-        for line in step_lines(step, context):
-            _echo(run.tag, line, "green")
-    elif (score := context.metadata.get("verifications", {}).get(vid, {}).get("score")) is not None:
-        _echo(run.tag, f"score (verifier_id={vid}): {score}", "green")
+    try:
+        context = _step_context(run.instance, step_id)
+        if step_lines:
+            lines = list(step_lines(step, context))
+        else:
+            score = context.metadata.get("verifications", {}).get(vid, {}).get("score")
+            lines = [f"score (verifier_id={vid}): {score}"] if score is not None else []
+    except Exception as e:
+        logger.debug("Could not show the output of step %s", step_id, exc_info=True)
+        _echo(run.tag, f"Could not show the output of step {step_id} ({type(e).__name__}); still following the run",
+              "yellow")
+        return
+    for line in lines:
+        _echo(run.tag, line, "green")
 
 
 def _step_context(instance: TaskInstance, step_id: str) -> TaskStepContext:
