@@ -3,6 +3,7 @@ not only the ones ArtifactStore builds, so a control plane sharing a bucket keep
 
 import asyncio
 import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -60,6 +61,17 @@ def test_the_validator_fixtures_are_written_under_the_prefix(prefixed, tmp_path)
     assert fixtures.png_object_uri == store.object_url("fx/a2a_validator/probe_fixtures/solver-v3/red.png")
     image = A2AAgentValidator._upload_install_test_image_fixture(_AGENT)
     assert image.bundle_object_url.startswith(store.object_url("fx/a2a_validator/install_test_image/"))
+
+
+def test_agents_validated_in_the_same_second_write_their_install_images_apart(prefixed, tmp_path, monkeypatch):
+    set_object_store(SigningObjectStore(str(tmp_path / "signing")))
+    monkeypatch.setattr(time, "time", lambda: 1_796_054_513.0)
+    other = SimpleNamespace(id="judge", version=3)
+
+    first = A2AAgentValidator._upload_install_test_image_fixture(_AGENT)
+    second = A2AAgentValidator._upload_install_test_image_fixture(other)
+
+    assert first.bundle_object_url != second.bundle_object_url
 
 
 def test_a_default_trajectory_prefix_is_under_the_prefix_and_an_explicit_one_is_kept(prefixed):
