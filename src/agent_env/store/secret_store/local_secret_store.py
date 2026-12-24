@@ -43,8 +43,8 @@ class LocalSecretStore(SecretStore):
         return None if value is None else str(value)
 
     def referenceable(self, name: str) -> bool:
-        """False for a name this store answers from the process environment, or would if it were set, that
-        ``[references] env`` does not list: the answer must not tell whether such a variable is set."""
+        """When this store reads the process environment, false for a name that is set there, or that this store
+        does not hold, unless ``[references] env`` lists it."""
         from_env = self._use_env and (name in os.environ or name not in self._values)
         return not from_env or get_config().env_referenceable(name)
 

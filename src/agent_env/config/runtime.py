@@ -422,7 +422,6 @@ class Config:
         return dict(environ) if allowed is None else {name: environ[name] for name in allowed if name in environ}
 
     def _listed(self, kind: str, name: str) -> bool:
-        """Whether ``[references] <kind>`` lists ``name`` or is absent."""
         allowed = validated_references_section(self.section("references")).get(kind)
         return allowed is None or name in allowed
 
