@@ -197,8 +197,8 @@ class ObjectStore(ABC):
 
     def snapshot_credentials_env(self) -> dict[str, str]:
         """Environment variables handing credentials to an env service that uploads its own
-        snapshot bundle under ``agentenv-snapshots/``. The shared credentials by default; a
-        store that can issue narrower ones, which can only write there, overrides this."""
+        snapshot bundle to this store: they must let it write the bundle and outlast the export.
+        The shared credentials by default; a store that can issue narrower ones overrides this."""
         return self.shared_credentials_env()
 
     def grants_reach(self, sandbox_type: str | None) -> bool:

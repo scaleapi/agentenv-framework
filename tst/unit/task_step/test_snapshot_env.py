@@ -1029,15 +1029,13 @@ async def test_export_reads_the_child_env_from_the_stored_card(monkeypatch, tmp_
 
 @pytest.mark.asyncio
 async def test_a_service_gets_the_stores_snapshot_credentials_not_its_shared_ones(monkeypatch, tmp_path):
-    from agent_env.task_step.task_steps import snapshot_env as mod
-
     s3_ext = {"uri": "urn:agentenv:add-s3-credentials/v1",
               "params": {"endpoint": "/agentenv/ext/add_s3_credentials", "methods": {"add_s3_credentials": {"method": "POST"}}}}
     record = _carded(await _card({"mcp-gdrive": [s3_ext]}))
     sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "file", "file": {"uri": "export-snapshot", "name": "gdrive.zip"}}]})
     _fake_aws(monkeypatch, {"AWS_ACCESS_KEY_ID": "NARROW", "AWS_SECRET_ACCESS_KEY": "NSK", "AWS_SESSION_TOKEN": "NT"})
 
-    await mod.SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "gdrive", str(tmp_path / "export-tmp"), 30, record)
+    await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "gdrive", str(tmp_path / "export-tmp"), 30, record)
 
     assert json.loads(sent[0].content) == {"aws_access_key_id": "NARROW", "aws_secret_access_key": "NSK",
                                            "aws_session_token": "NT", "region_name": None, "bucket": "bucket"}
