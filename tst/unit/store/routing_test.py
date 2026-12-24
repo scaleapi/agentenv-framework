@@ -694,6 +694,7 @@ def test_an_agent_deployed_in_an_at_local_run_gets_none_of_the_configured_stores
         assert agent._build_merged_env({}, 8000)["AWS_ACCESS_KEY_ID"] == "configured-id"
         set_object_store(routed)
         assert routed.shared_credentials_env() == {}
+        assert routed.snapshot_credentials_env() == {}
         assert "AWS_ACCESS_KEY_ID" not in agent._build_merged_env({}, 8000)
     finally:
         reset_config()

@@ -195,6 +195,12 @@ class ObjectStore(ABC):
         it overrides this, and the workloads get whatever scope those credentials carry."""
         return {}
 
+    def snapshot_credentials_env(self) -> dict[str, str]:
+        """Environment variables handing credentials to an env service that uploads its own
+        snapshot bundle to this store: they must let it write the bundle and outlast the export.
+        The shared credentials by default; a store that can issue narrower ones overrides this."""
+        return self.shared_credentials_env()
+
     def grants_reach(self, sandbox_type: str | None) -> bool:
         """Whether an agent in a sandbox of ``sandbox_type`` (None: unknown) can use this store's
         grants. True by default, for grants that are public HTTPS URLs."""
