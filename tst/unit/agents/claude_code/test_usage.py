@@ -261,8 +261,52 @@ def test_a_run_that_hangs_after_its_result_keeps_the_usage_it_reported(monkeypat
                                                                timeout_s=0.2, web_tools=True)))
 
     after, before = results
-    assert after.error and (after.run_usage, after.model_usage, after.unreported_calls) == (RESULTS_2, TALLY_2, 0)
+    assert (after.run_usage, after.model_usage, after.unreported_calls) == (RESULTS_2, TALLY_2, 0)
     assert before.error and (before.run_usage, before.unreported_calls) == ([], 1)
+
+
+def _said(message_id, *blocks, parent=None):
+    return _event(type="assistant", parent_tool_use_id=parent, session_id="s",
+                  message={"id": message_id, "content": list(blocks)})
+
+
+def test_a_turn_cut_off_at_its_deadline_after_answering_keeps_its_answer_and_trajectory(monkeypatch):
+    """A `-p` run prints its `result` events only as it exits, so a run still waiting on background work, or working
+    on what that work reported, has none when the deadline comes: the answer is the last turn the model ended, and
+    what it streamed is kept."""
+    text = lambda t: {"type": "text", "text": t}  # noqa: E731
+    call = {"type": "tool_use", "id": "t1", "name": "Agent", "input": {}}
+    printed = (_event(type="system", subtype="init", session_id="s")
+               + _said("m1", text("Launching a helper.")) + _said("m1", call)
+               + _said("m2", text("LAUNCHED"))
+               + _said("h1", text("helper narration"), parent="t1")
+               + _event(type="system", subtype="task_notification", status="completed", session_id="s")
+               + _said("m3", text("The helper reported.")) + _said("m3", call)).encode()
+
+    async def hung(*cmd, **kwargs):
+        return FakeCLI(printed, 0, hang=True)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", hung)
+    result = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, timeout_s=1,
+                                                  web_tools=True))
+
+    assert result.error is None and result.cut_at_deadline
+    assert result.response == "LAUNCHED"
+    assert len(result.trajectory) == 8 and result.run_usage == []
+
+
+def test_a_turn_cut_off_before_it_answered_is_still_a_timeout(monkeypatch):
+    printed = (_event(type="system", subtype="init", session_id="s")
+               + _said("m1", {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}})).encode()
+
+    async def hung(*cmd, **kwargs):
+        return FakeCLI(printed, 0, hang=True)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", hung)
+    result = asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, timeout_s=1,
+                                                  web_tools=True))
+
+    assert result.error and "timed out" in result.error and not result.cut_at_deadline and result.response == ""
 
 
 def test_the_atif_turn_record_counts_the_turn_apart_from_its_cache_and_not_at_all_when_its_a_lower_bound():
