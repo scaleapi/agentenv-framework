@@ -865,8 +865,8 @@ def _serve_filepart_uri(monkeypatch, uri):
 
 @pytest.mark.asyncio
 async def test_export_service_to_file_returns_an_object_url_as_the_services_upload(monkeypatch, tmp_path):
-    """A FilePart uri with any scheme but http(s) is the service's own upload: handed back as-is,
-    nothing streamed or written."""
+    """A FilePart uri with any scheme but http(s), under the store's snapshot prefix, is the service's
+    own upload: handed back, nothing streamed or written."""
     store = FakeObjectStore()
     set_object_store(store)
     uploaded = store.put("agentenv-snapshots/0a1b/gdrive.zip", b"PK\x03\x04")
@@ -882,7 +882,6 @@ async def test_export_service_to_file_returns_an_object_url_as_the_services_uplo
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["artifacts/file/other-run/1/data.zip", "agentenv-snapshots-old/gdrive.zip"])
 async def test_export_service_to_file_refuses_an_object_url_outside_the_snapshot_prefix(monkeypatch, tmp_path, key):
-    """A service names only an object under the prefix it uploads snapshots to, not any object the store holds."""
     store = FakeObjectStore()
     set_object_store(store)
     _serve_filepart_uri(monkeypatch, store.put(key, b"PK\x03\x04"))
@@ -900,6 +899,18 @@ async def test_export_service_to_file_refuses_an_object_url_in_another_root(monk
     bundle = tmp_path / "bundle.zip"
     bundle.write_bytes(b"PK\x03\x04")
     _serve_filepart_uri(monkeypatch, store.put_file_at("fake://shared/agentenv-snapshots/0a1b/gdrive.zip", str(bundle)))
+
+    with pytest.raises(ValueError, match="is not an object in"):
+        await SnapshotEnvTaskStep._export_environment_to_file("https://gw", "gdrive", str(tmp_path / "export-tmp"), 30)
+
+
+@pytest.mark.asyncio
+async def test_export_service_to_file_refuses_a_look_alike_prefix_in_a_local_store(monkeypatch, tmp_path):
+    from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
+
+    store = LocalFilesystemObjectStore(str(tmp_path / "objects"))
+    set_object_store(store)
+    _serve_filepart_uri(monkeypatch, store.put("agentenv-snapshots-old/gdrive.zip", b"PK\x03\x04"))
 
     with pytest.raises(ValueError, match="not under"):
         await SnapshotEnvTaskStep._export_environment_to_file("https://gw", "gdrive", str(tmp_path / "export-tmp"), 30)

@@ -605,15 +605,15 @@ class SnapshotEnvTaskStep(TaskStep):
                         raise ValueError(
                             f"FilePart for '{environment_name}' has neither bytes nor uri"
                         )
-                    # Any url but http(s) is an object the service uploaded itself — hand
-                    # it back as-is; export_one registers it directly (no download). Its
-                    # last segment carries the shape (e.g. gdrive.zip).
+                    # Any url but http(s) is an object the service uploaded itself, under the
+                    # store's snapshot prefix — hand it back; export_one registers it directly
+                    # (no download). Its last segment carries the shape (e.g. gdrive.zip).
                     scheme = urlparse(uri).scheme
                     if scheme and scheme not in ("http", "https"):
-                        snapshots = get_config().get_object_store().object_url(f"{_SNAPSHOT_KEY_PREFIX}/")
-                        if not uri.startswith(snapshots):
+                        if not get_config().get_object_store().get_object_key(uri).startswith(f"{_SNAPSHOT_KEY_PREFIX}/"):
                             raise ValueError(
-                                f"FilePart for '{environment_name}' names {uri!r}, which is not under {snapshots}"
+                                f"FilePart for '{environment_name}' names {uri!r}, which is not under the "
+                                f"object store's {_SNAPSHOT_KEY_PREFIX}/"
                             )
                         return uri
                     # A relative uri (e.g. "export-snapshot") means "stream it from
