@@ -14,6 +14,7 @@ from typing import Any, Callable, ClassVar, Optional
 from urllib.parse import unquote, urlparse
 
 from agent_env.artifact import Artifact, EnvironmentArtifact, EnvironmentUniverseArtifact
+from agent_env.config import get_config
 from agent_env.env.env import Env
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import into_container
@@ -672,15 +673,20 @@ class LoadArtifactTaskStep(TaskStep):
             else:
                 target_desc = "agent"
 
+            object_store = get_config().get_object_store()
+
             async def _load_one(url: str, filename: str) -> None:
                 async with semaphore:
                     dest = f"{destination}/{filename}"
+                    fetch_url = await asyncio.to_thread(object_store.signed_fetch_url, url) or url
                     if onto_vm_host or agent_on_host:
-                        await self._load_url_onto_vm(sandbox, url, dest)
+                        await self._load_url_onto_vm(sandbox, fetch_url, dest)
                     elif self.container_name is not None:
-                        await self._load_url_into_container(sandbox, sandbox.scoped_name(self.container_name), url, dest)
+                        await self._load_url_into_container(
+                            sandbox, sandbox.scoped_name(self.container_name), fetch_url, dest
+                        )
                     else:
-                        await sandbox.write_file_from_url(url, dest, **into_container(agent_container))
+                        await sandbox.write_file_from_url(fetch_url, dest, **into_container(agent_container))
                     logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
