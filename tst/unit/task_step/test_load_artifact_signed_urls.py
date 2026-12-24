@@ -304,7 +304,7 @@ async def test_a_failed_http_download_names_the_url_as_written(
     ):
         await step.execute(_context(_http_sandbox(403), monkeypatch))
 
-    assert "403" in str(failure.value) and PRIVATE in str(failure.value)
+    assert "HTTPStatusError" in str(failure.value) and "403" in str(failure.value) and PRIVATE in str(failure.value)
     assert "signature=abc" not in str(failure.value)
     assert "signature=abc" not in caplog.text
 
@@ -335,7 +335,7 @@ async def test_the_local_sandbox_keeps_the_signature_out_of_its_log_and_error(tm
     monkeypatch.setattr(sandbox_module, "CURL_RETRY_FLAGS", "--retry 0")
     configure(object_store=_LoopbackStore(str(tmp_path / "objects")))
     step = LoadArtifactTaskStep(
-        id="load", version=None, sandbox_name="bundler", urls=["http://127.0.0.1:9/report.pdf"],
+        id="load", version=None, sandbox_name="bundler", urls=["http://127.0.0.1:9/my report.pdf"],
         destination_path=str(tmp_path / "inputs"),
     )
 
@@ -345,7 +345,7 @@ async def test_the_local_sandbox_keeps_the_signature_out_of_its_log_and_error(tm
     finally:
         reset_config()
 
-    assert "http://127.0.0.1:9/report.pdf?<redacted>" in caplog.text
+    assert "http://127.0.0.1:9/my report.pdf?<redacted>" in caplog.text
     assert "signature=abc" not in caplog.text
     assert "signature=abc" not in str(failure.value)
 

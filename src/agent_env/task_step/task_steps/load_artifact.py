@@ -36,13 +36,17 @@ LOADED_FILE_UNIVERSES = "loaded_file_artifact_universes"
 LOADED_ENVIRONMENT_ARTIFACTS = "loaded_environment_artifacts"
 LOADED_URLS = "loaded_urls"
 
-_FETCHING_SIGNED: ContextVar[bool] = ContextVar("load_artifact_fetching_signed", default=False)
+_FETCHING_SIGNED: ContextVar[str | None] = ContextVar("load_artifact_fetching_signed", default=None)
 _URL_QUERY_RE = re.compile(r"(?i)(https?://[^\s?#]+)\?\S*")
 
 
-def _without_url_queries(text: str) -> str:
-    """``text`` with the query of each URL in it redacted: a signed URL carries its signature there, and a
-    redirect or the client's own spelling of the URL keeps the signature while changing the rest."""
+def _without_url_queries(text: str, signed_url: str) -> str:
+    """``text`` without the query of ``signed_url``, where a signed URL carries its signature, and with the
+    query of each URL in it redacted: a redirect or the client's own spelling of the URL keeps the signature
+    while changing the rest."""
+    query = signed_url.partition("?")[2]
+    if query:
+        text = text.replace(query, "<redacted>")
     return _URL_QUERY_RE.sub(r"\1?<redacted>", text)
 
 
@@ -50,13 +54,14 @@ class _RedactUrlQueries(logging.Filter):
     """A sandbox may log the URL it downloads; while a signed one downloads, without its query."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if _FETCHING_SIGNED.get():
-            record.msg, record.args = _without_url_queries(record.getMessage()), None
+        signed_url = _FETCHING_SIGNED.get()
+        if signed_url is not None:
+            record.msg, record.args = _without_url_queries(record.getMessage(), signed_url), None
             if record.exc_info:
                 traceback = record.exc_text or logging.Formatter().formatException(record.exc_info)
-                record.exc_text, record.exc_info = _without_url_queries(traceback), None
+                record.exc_text, record.exc_info = _without_url_queries(traceback, signed_url), None
             if record.stack_info:
-                record.stack_info = _without_url_queries(record.stack_info)
+                record.stack_info = _without_url_queries(record.stack_info, signed_url)
         return True
 
 
@@ -720,7 +725,7 @@ class LoadArtifactTaskStep(TaskStep):
                     except Exception:
                         logger.warning(f"The object store could not sign {url}; fetching it as written", exc_info=True)
                         fetch_url = url
-                    fetching = _FETCHING_SIGNED.set(fetch_url != url)
+                    fetching = _FETCHING_SIGNED.set(fetch_url if fetch_url != url else None)
                     failure = None
                     try:
                         if onto_vm_host or agent_on_host:
@@ -734,7 +739,8 @@ class LoadArtifactTaskStep(TaskStep):
                     except Exception as error:
                         if fetch_url == url:
                             raise
-                        failure = f"Could not load {url}: {_without_url_queries(str(error))}"
+                        reason = _without_url_queries(str(error), fetch_url)
+                        failure = f"Could not load {url}: {type(error).__name__}: {reason}"
                     finally:
                         _FETCHING_SIGNED.reset(fetching)
                     if failure is not None:
