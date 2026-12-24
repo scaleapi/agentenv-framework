@@ -770,6 +770,17 @@ def _build_sandbox_provider_from_section(name: str, section: dict) -> SandboxPro
     return _install_sandbox_type_guard(provider, name)
 
 
+def _allowed_backends() -> Optional[list[str]]:
+    """``[sandbox] backends``: the backends this host builds, for its own defaults and for the ones a task, an
+    environment or a run names. None, any registered one, when the host sets no list."""
+    from agent_env.config import ConfigError
+
+    allowed = _sandbox_config().get("backends")
+    if allowed is not None and not (isinstance(allowed, list) and all(isinstance(n, str) for n in allowed)):
+        raise ConfigError("[sandbox] backends must be a list of backend names")
+    return allowed
+
+
 def build_sandbox_provider(spec: str) -> SandboxProvider:
     """Build a provider (or a comma-separated fallback chain) from backend names,
     resolved through the open registry (built-ins + config.toml [sandbox.providers])."""
@@ -777,12 +788,15 @@ def build_sandbox_provider(spec: str) -> SandboxProvider:
     names = spec_links(spec)
     if not names:
         raise ValueError("sandbox spec must include at least one backend")
+    allowed = _allowed_backends()
     for n in names:
         if n not in registry:
             raise ValueError(
                 f"Unknown sandbox backend: {n!r}{_registration.failure_note(_registration.SANDBOX_PROVIDERS, n)} "
                 f"(expected one of {sorted(registry)})"
             )
+        if allowed is not None and n not in allowed:
+            raise ValueError(f"Sandbox backend {n!r} is not in [sandbox] backends, the ones this host runs")
     providers = [_build_sandbox_provider_from_section(n, registry[n]) for n in names]
     if len(providers) == 1:
         return providers[0]

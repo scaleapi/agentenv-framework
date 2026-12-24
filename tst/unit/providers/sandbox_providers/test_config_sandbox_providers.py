@@ -121,6 +121,48 @@ def test_absent_config_resolves_builtin_and_rejects_unknown(monkeypatch, tmp_pat
         build_sandbox_provider("custom_test")
 
 
+def test_a_host_that_lists_its_backends_builds_no_other(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, f"""
+        [sandbox]
+        default = "custom_test"
+        backends = ["custom_test"]
+
+        [sandbox.providers.custom_test]
+        impl = "{_HERE}:_RecordingProvider"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    assert isinstance(build_sandbox_provider("custom_test"), _RecordingProvider)
+    assert isinstance(sandbox_provider.get_sandbox_provider(), _RecordingProvider)
+    for spec in ("local", "custom_test,local"):
+        with pytest.raises(ValueError, match=r"'local' is not in \[sandbox\] backends"):
+            build_sandbox_provider(spec)
+    with pytest.raises(ValueError, match="Unknown sandbox backend"):
+        build_sandbox_provider("nosuch")
+
+
+def test_a_default_outside_the_hosts_own_list_is_refused(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, """
+        [sandbox]
+        default = "local"
+        backends = []
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    with pytest.raises(ValueError, match=r"not in \[sandbox\] backends"):
+        sandbox_provider.get_sandbox_provider()
+
+
+@pytest.mark.parametrize("value", ['"local"', "3", '["local", 3]'])
+def test_a_backend_list_that_is_not_a_list_of_names_is_a_config_error(monkeypatch, tmp_path, value):
+    cfg = _write_config(tmp_path, f"""
+        [sandbox]
+        backends = {value}
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    with pytest.raises(ConfigError, match="list of backend names"):
+        build_sandbox_provider("local")
+
+
 def test_custom_provider_registered(monkeypatch, tmp_path):
     cfg = _write_config(tmp_path, f"""
         [sandbox.providers.custom_test]
