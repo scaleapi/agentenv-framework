@@ -3,9 +3,13 @@ from __future__ import annotations
 import logging
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from agent_env.config import configure, reset_config
+from agent_env.providers.sandbox_providers.local_docker import (
+    provider as local_docker_provider,
+)
 from agent_env.providers.sandbox_providers import sandbox_provider as sp_mod
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.store.routing import LocalRunObjectStore
@@ -31,16 +35,19 @@ def signing_store(tmp_path, monkeypatch):
     reset_config()
 
 
-def _context(sandbox, monkeypatch):
+def _context(sandbox, monkeypatch, mode="container"):
     async def _get_sandbox(sandbox_id):
         return sandbox
 
     monkeypatch.setattr(
-        sp_mod, "get_sandbox_provider",
+        sp_mod,
+        "get_sandbox_provider",
         lambda: type("P", (), {"get_sandbox": staticmethod(_get_sandbox)})(),
     )
     ctx = TaskStepContext()
-    ctx.deployed_sandboxes = [DeployedSandbox(sandbox_name="bundler", sandbox_id="sb-1", sandbox_mode="container")]
+    ctx.deployed_sandboxes = [
+        DeployedSandbox(sandbox_name="bundler", sandbox_id="sb-1", sandbox_mode=mode)
+    ]
     return ctx
 
 
@@ -52,10 +59,16 @@ def _sandbox():
 
 
 @pytest.mark.asyncio
-async def test_a_url_the_store_signs_is_fetched_signed_and_the_rest_as_written(signing_store, monkeypatch):
+async def test_a_url_the_store_signs_is_fetched_signed_and_the_rest_as_written(
+    signing_store, monkeypatch
+):
     sandbox = _sandbox()
     step = LoadArtifactTaskStep(
-        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE, PUBLIC], destination_path="/work/inputs",
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        urls=[PRIVATE, PUBLIC],
+        destination_path="/work/inputs",
     )
 
     await step.execute(_context(sandbox, monkeypatch))
@@ -67,10 +80,16 @@ async def test_a_url_the_store_signs_is_fetched_signed_and_the_rest_as_written(s
 
 
 @pytest.mark.asyncio
-async def test_the_signed_url_is_kept_out_of_the_log_and_the_run_record(signing_store, monkeypatch, caplog):
+async def test_the_signed_url_is_kept_out_of_the_log_and_the_run_record(
+    signing_store, monkeypatch, caplog
+):
     sandbox = _sandbox()
     step = LoadArtifactTaskStep(
-        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        urls=[PRIVATE],
+        destination_path="/work/inputs",
     )
 
     with caplog.at_level(logging.INFO):
@@ -82,12 +101,161 @@ async def test_the_signed_url_is_kept_out_of_the_log_and_the_run_record(signing_
     assert step.to_dict()["urls"] == [PRIVATE]
 
 
+class _Vm:
+    """A VM whose shell logs each script the way the local sandbox does."""
+
+    def __init__(self, fails=False):
+        self.scripts: list[str] = []
+        self.fails = fails
+
+    def scoped_name(self, name):
+        return name
+
+    async def exec_script(self, script, **kw):
+        self.scripts.append(script)
+        logging.getLogger(local_docker_provider.__name__).debug(
+            "LocalSandbox exec: %s", script
+        )
+        if self.fails and script.startswith("curl"):
+            raise RuntimeError(f"Script failed: {script}")
+        return ""
+
+    async def docker_cp(self, source, destination, *, remove_source=False):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("container_name", [None, "task-container"])
+async def test_a_vm_and_a_named_container_fetch_the_signed_url(
+    signing_store, monkeypatch, caplog, container_name
+):
+    vm = _Vm()
+    ctx = _context(vm, monkeypatch, mode="vm")
+    ctx.metadata["deployed_docker_containers"] = [
+        {"container_name": "task-container", "sandbox_name": "bundler"}
+    ]
+    step = LoadArtifactTaskStep(
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        container_name=container_name,
+        urls=[PRIVATE],
+        destination_path="/work/inputs",
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        ctx = await step.execute(ctx)
+
+    assert [SIGNED in script for script in vm.scripts if script.startswith("curl")] == [
+        True
+    ]
+    assert "curl" in caplog.text and PRIVATE in caplog.text
+    assert "signature=abc" not in caplog.text
+    assert "signature=abc" not in repr(ctx.metadata)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_vm_download_names_the_url_as_written(
+    signing_store, monkeypatch
+):
+    step = LoadArtifactTaskStep(
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        urls=[PRIVATE],
+        destination_path="/work/inputs",
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await step.execute(_context(_Vm(fails=True), monkeypatch, mode="vm"))
+
+    assert PRIVATE in str(failure.value)
+    assert "signature=abc" not in str(failure.value)
+    assert failure.value.__suppress_context__
+
+
+def _http_sandbox(status):
+    """A sandbox that downloads over httpx, as the sandboxes without curl do."""
+    sandbox = _sandbox()
+
+    async def write_file_from_url(url, destination_path, **kw):
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(status, content=b"pdf")
+        )
+        async with httpx.AsyncClient(transport=transport) as http:
+            (await http.get(url)).raise_for_status()
+
+    sandbox.write_file_from_url = write_file_from_url
+    return sandbox
+
+
+@pytest.mark.asyncio
+async def test_an_http_download_logs_the_url_as_written(
+    signing_store, monkeypatch, caplog
+):
+    step = LoadArtifactTaskStep(
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        urls=[PRIVATE, PUBLIC],
+        destination_path="/work/inputs",
+    )
+
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        await step.execute(_context(_http_sandbox(200), monkeypatch))
+
+    assert f"GET {PRIVATE} " in caplog.text and f"GET {PUBLIC} " in caplog.text
+    assert "signature=abc" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_http_download_names_the_url_as_written(
+    signing_store, monkeypatch, caplog
+):
+    step = LoadArtifactTaskStep(
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        urls=[PRIVATE],
+        destination_path="/work/inputs",
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="httpx"),
+        pytest.raises(RuntimeError) as failure,
+    ):
+        await step.execute(_context(_http_sandbox(403), monkeypatch))
+
+    assert "403" in str(failure.value) and PRIVATE in str(failure.value)
+    assert "signature=abc" not in str(failure.value)
+    assert "signature=abc" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_failed_download_of_an_unsigned_url_raises_what_the_sandbox_raised(
+    signing_store, monkeypatch
+):
+    step = LoadArtifactTaskStep(
+        id="load",
+        version=None,
+        sandbox_name="bundler",
+        urls=[PUBLIC],
+        destination_path="/work/inputs",
+    )
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await step.execute(_context(_http_sandbox(403), monkeypatch))
+
+
 def test_a_store_signs_nothing_by_default(tmp_path):
     assert LocalFilesystemObjectStore(str(tmp_path)).signed_fetch_url(PRIVATE) is None
 
 
 def test_a_local_run_signs_through_the_configured_store(tmp_path):
-    routed = LocalRunObjectStore(_SigningStore(str(tmp_path / "hosted")), LocalFilesystemObjectStore(str(tmp_path / "local")))
+    routed = LocalRunObjectStore(
+        _SigningStore(str(tmp_path / "hosted")),
+        LocalFilesystemObjectStore(str(tmp_path / "local")),
+    )
 
     assert routed.signed_fetch_url(PRIVATE) == SIGNED
     assert routed.signed_fetch_url(PUBLIC) is None

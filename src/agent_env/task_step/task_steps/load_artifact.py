@@ -9,6 +9,7 @@ import os
 import posixpath
 import shlex
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Optional
 from urllib.parse import unquote, urlparse
@@ -16,6 +17,7 @@ from urllib.parse import unquote, urlparse
 from agent_env.artifact import Artifact, EnvironmentArtifact, EnvironmentUniverseArtifact
 from agent_env.config import get_config
 from agent_env.env.env import Env
+from agent_env.providers.sandbox_providers.local_docker import provider as local_docker_provider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.providers.sandbox_providers.sandbox_provider import reachable_url
@@ -32,6 +34,24 @@ from agent_env.utils.paths import validate_relative_filename
 LOADED_FILE_UNIVERSES = "loaded_file_artifact_universes"
 LOADED_ENVIRONMENT_ARTIFACTS = "loaded_environment_artifacts"
 LOADED_URLS = "loaded_urls"
+
+_FETCHING: ContextVar[tuple[str, str] | None] = ContextVar("load_artifact_fetching", default=None)
+
+
+class _LogTheUrlAsWritten(logging.Filter):
+    """A sandbox may log the URL it downloads; while a signed one downloads, the log shows the URL the task wrote."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        fetching = _FETCHING.get()
+        if fetching is not None and fetching[0] != fetching[1]:
+            message = record.getMessage()
+            if fetching[0] in message:
+                record.msg, record.args = message.replace(*fetching), None
+        return True
+
+
+for _sandbox_logger in ("httpx", local_docker_provider.__name__):
+    logging.getLogger(_sandbox_logger).addFilter(_LogTheUrlAsWritten())
 
 
 def loads_into(context: TaskStepContext, agent_name: str) -> list[dict[str, Any]]:
@@ -679,14 +699,22 @@ class LoadArtifactTaskStep(TaskStep):
                 async with semaphore:
                     dest = f"{destination}/{filename}"
                     fetch_url = await asyncio.to_thread(object_store.signed_fetch_url, url) or url
-                    if onto_vm_host or agent_on_host:
-                        await self._load_url_onto_vm(sandbox, fetch_url, dest)
-                    elif self.container_name is not None:
-                        await self._load_url_into_container(
-                            sandbox, sandbox.scoped_name(self.container_name), fetch_url, dest
-                        )
-                    else:
-                        await sandbox.write_file_from_url(fetch_url, dest, **into_container(agent_container))
+                    fetching = _FETCHING.set((fetch_url, url))
+                    try:
+                        if onto_vm_host or agent_on_host:
+                            await self._load_url_onto_vm(sandbox, fetch_url, dest)
+                        elif self.container_name is not None:
+                            await self._load_url_into_container(
+                                sandbox, sandbox.scoped_name(self.container_name), fetch_url, dest
+                            )
+                        else:
+                            await sandbox.write_file_from_url(fetch_url, dest, **into_container(agent_container))
+                    except Exception as error:
+                        if fetch_url == url or fetch_url not in str(error):
+                            raise
+                        raise RuntimeError(str(error).replace(fetch_url, url)) from None
+                    finally:
+                        _FETCHING.reset(fetching)
                     logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
