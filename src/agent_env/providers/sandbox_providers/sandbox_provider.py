@@ -774,7 +774,8 @@ def _build_sandbox_provider_from_section(name: str, section: dict) -> SandboxPro
     return _install_sandbox_type_guard(provider, name)
 
 
-def _allowed_backends() -> Optional[list[str]]:
+def listed_sandbox_backends() -> Optional[list[str]]:
+    """``[sandbox] backends``, or None when the host lists none; ConfigError for a value that is no list of names."""
     return runtime.validated_sandbox_section(_sandbox_config()).get("backends")
 
 
@@ -792,9 +793,9 @@ def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxP
                 f"Unknown sandbox backend: {n!r}{_registration.failure_note(_registration.SANDBOX_PROVIDERS, n)} "
                 f"(expected one of {sorted(registry)})"
             )
-    allowed = None if to_terminate else _allowed_backends()
+    allowed = listed_sandbox_backends()
     for n in names:
-        if allowed is not None and n not in allowed:
+        if allowed is not None and n not in allowed and not to_terminate:
             raise SandboxBackendNotListed(
                 f"Sandbox backend {n!r} is not in [sandbox] backends, the ones this host runs"
             )

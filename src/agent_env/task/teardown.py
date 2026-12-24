@@ -31,6 +31,7 @@ from agent_env.providers.sandbox_providers.sandbox_provider import (
     get_agent_sandbox_provider,
     get_env_sandbox_provider,
     get_sandbox_provider,
+    listed_sandbox_backends,
 )
 from agent_env.store.routing import run_scope
 from agent_env.task.interrupts import tearing_down
@@ -347,6 +348,7 @@ async def _remove_folder(sandbox: RecordedSandbox) -> str | None:
 def _sandbox_ids_of(
     sandbox_id: Optional[str], sandbox_type: Optional[str], sandbox_ids: Optional[dict],
 ) -> list[tuple[str, Optional[str]]]:
+    listed_sandbox_backends()
     backends = {key for key in sandbox_ids or {} if _is_backend(key)}
     return [(i, key if key in backends else sandbox_type) for key, _, i in env_record_ids(sandbox_id, sandbox_ids)]
 

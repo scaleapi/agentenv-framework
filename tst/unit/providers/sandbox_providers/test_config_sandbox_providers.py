@@ -215,6 +215,22 @@ def test_a_backend_list_that_is_not_a_list_of_names_is_a_config_error(monkeypatc
         build_sandbox_provider("local")
 
 
+def test_a_mistyped_backend_list_stops_teardown_before_it_reaches_any_sandbox(monkeypatch, tmp_path):
+    from agent_env.task import teardown
+    from agent_env.task.teardown import RecordedSandbox
+
+    cfg = _write_config(tmp_path, """
+        [sandbox]
+        backends = "local"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    with pytest.raises(ConfigError, match="list of backend names"):
+        teardown._sandbox_ids_of("a", "local", {"modal": "b"})
+    with pytest.raises(ConfigError, match="list of backend names"):
+        asyncio.run(teardown.terminate(RecordedSandbox("b", "modal", "env")))
+
+
 def test_custom_provider_registered(monkeypatch, tmp_path):
     cfg = _write_config(tmp_path, f"""
         [sandbox.providers.custom_test]
