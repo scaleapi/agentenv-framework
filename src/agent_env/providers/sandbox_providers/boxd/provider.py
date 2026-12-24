@@ -225,12 +225,6 @@ class BoxdSandboxProvider(SandboxProvider):
         return cls(**config)
 
     @classmethod
-    def effective_network_policy(cls, policy: NetworkPolicy | None) -> NetworkPolicy:
-        """Every platform's hosts, as on the base, and always boxd's own, so an allowlist is never empty: boxd reads an
-        empty one as unrestricted."""
-        return super().effective_network_policy(policy).with_hosts(cls.EGRESS_HOSTS)
-
-    @classmethod
     def supports_network_policy(cls, policy: NetworkPolicy) -> bool:
         """Allow-all, or an allowlist of hostnames, ``*.`` wildcards and public IPv4 addresses or ranges."""
         if not policy.restricts_egress:

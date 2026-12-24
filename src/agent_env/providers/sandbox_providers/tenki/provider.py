@@ -240,7 +240,7 @@ class TenkiSandboxProvider(SandboxProvider):
 
     @classmethod
     def effective_network_policy(cls, policy: NetworkPolicy | None) -> NetworkPolicy:
-        """Every platform's hosts, as on the base, and the workspace preview domains seen so far."""
+        """The base's hosts and the workspace preview domains seen so far."""
         return super().effective_network_policy(policy).with_hosts(sorted(_preview_parents))
 
     @classmethod

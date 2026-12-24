@@ -149,12 +149,6 @@ class Kosa8SandboxProvider(SandboxProvider):
         return cls(**config)
 
     @classmethod
-    def effective_network_policy(cls, policy: NetworkPolicy | None) -> NetworkPolicy:
-        """Every platform's hosts, as on the base, and always kosa8's own, so a restricted sandbox still reaches the
-        environments it talks to."""
-        return super().effective_network_policy(policy).with_hosts(cls.EGRESS_HOSTS)
-
-    @classmethod
     def supports_network_policy(cls, policy: NetworkPolicy) -> bool:
         """Allow-all, or an allow list of at most 256 hostnames, ``*.`` wildcards and IPv4 addresses or ranges."""
         if not policy.restricts_egress:
