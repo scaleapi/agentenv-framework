@@ -59,7 +59,8 @@ Params:
   gates; a small model misreads long logs, so pick a strong one.
 - `trajectory_max_chars`: the most rendered trajectory one judge call gets (600000 by default); the oldest turns before
   the open milestone are cut first.
-- `excerpt_chars` (600), `final_note`, `idle_end` (2; 0 never ends on it).
+- `excerpt_chars` (600), `final_note`, `idle_end` (2; 0 never ends on it). An answer that passes on the hook's own note doesn't count toward `idle_end`: a nudge repeats while its gate keeps failing, and `max_nudges` bounds that.
+- `nudge_note`: how a failing gate's nudge reaches the sim, with `{nudge}` where it goes. The default says the work isn't done and gives the nudge as the line to say (`This isn't done yet. Push the assistant on it by saying something like: "{nudge}"`), so a sim reads a question-shaped nudge as something to ask rather than as its own reaction. `"{nudge}"` passes the bare nudge.
 
 A gate is `{id, nudge, check}`. The check kinds, by the gate types of a multiturn task:
 
@@ -72,7 +73,7 @@ A gate is `{id, nudge, check}`. The check kinds, by the gate types of a multitur
 | action | `{"no_removed": [call + {baseline_count?}]}` | nothing removed since the milestone opened: the count isn't below its count then |
 | action | `{"trajectory": {contains_none?, no_call?, scope?}}` | the agent's own tool calls and words, by code: no call's arguments or anything it said has a `contains_none` text, and no call matches a `no_call` `{tool?, args_contains?}`; over the open milestone's turns (`scope: "step"`, the default), every turn (`"run"`), or the turns before a milestone opened (`{"before": id}`) |
 | content | `{"artifact": name, "judge": "statement"}` | one model call over the artifact's text |
-| content | `{"trajectory_judge": "statement"}` | one model call over the agent's work: every turn's trajectory so far, writes in full, reads shortened, the open milestone's turns marked `THIS STEP` |
+| content | `{"trajectory_judge": "statement"}` | one model call over the agent's work: every turn's trajectory so far, writes in full, reads shortened, the open milestone's turns marked `THIS STEP`, each turn opened with the user's message that started it (`USER SAYS`) where the hook knows it |
 
 A call is `{tool, args?, path?, where?, number?}`: `path` is a dotted path into the tool's JSON result, `where` keeps
 list items whose fields contain the given text, `number` reads a count the tool reports. An artifact is
