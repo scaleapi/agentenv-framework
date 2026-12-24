@@ -7,14 +7,18 @@ import contextlib
 import logging
 import os
 import posixpath
+import re
 import shlex
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Optional
 from urllib.parse import unquote, urlparse
 
 from agent_env.artifact import Artifact, EnvironmentArtifact, EnvironmentUniverseArtifact
+from agent_env.config import get_config
 from agent_env.env.env import Env
+from agent_env.providers.sandbox_providers.local_docker import provider as local_docker_provider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.providers.sandbox_providers.sandbox import into_container
 from agent_env.providers.sandbox_providers.sandbox_provider import reachable_url
@@ -31,6 +35,62 @@ from agent_env.utils.paths import validate_relative_filename
 LOADED_FILE_UNIVERSES = "loaded_file_artifact_universes"
 LOADED_ENVIRONMENT_ARTIFACTS = "loaded_environment_artifacts"
 LOADED_URLS = "loaded_urls"
+
+_FETCHING_SIGNED: ContextVar[str | None] = ContextVar("load_artifact_fetching_signed", default=None)
+_URL_QUERY_RE = re.compile(r"(?i)(https?://[^\s?#]+)\?\S*")
+
+
+_CURL_EXIT_RE = re.compile(r"curl: \((\d+)\)")
+
+
+def _failure_kind(error: Exception) -> str:
+    """The error's type, with the HTTP status or curl exit code when it has one: no text of the error's own."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return f"{type(error).__name__}, HTTP {status}"
+    curl_exit = _CURL_EXIT_RE.search(str(error))
+    return f"{type(error).__name__}, curl exit {curl_exit.group(1)}" if curl_exit else type(error).__name__
+
+
+_ENDINGS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit)
+
+
+def _ending_in(error: BaseException) -> type[BaseException] | None:
+    """The kind of non-error (a cancellation, an exit) that ``error`` is or groups, None for an ordinary failure."""
+    for ending in _ENDINGS:
+        if isinstance(error, ending) or (isinstance(error, BaseExceptionGroup) and error.subgroup(ending)):
+            return ending
+    return None
+
+
+def _without_url_queries(text: str, signed_url: str) -> str:
+    """``text`` without the query of ``signed_url``, where a signed URL carries its signature, and with the
+    query of each URL in it redacted: a redirect or the client's own spelling of the URL keeps the signature
+    while changing the rest."""
+    query = signed_url.partition("?")[2]
+    if query:
+        text = text.replace(query, "<redacted>")
+    return _URL_QUERY_RE.sub(r"\1?<redacted>", text)
+
+
+class _RedactUrlQueries(logging.Filter):
+    """A sandbox may log the URL it downloads; while a signed one downloads, without its query. Put only on
+    the loggers named below, so a sandbox that logs a URL on another logger logs the signature too."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        signed_url = _FETCHING_SIGNED.get()
+        if signed_url is not None:
+            record.msg, record.args = _without_url_queries(record.getMessage(), signed_url), None
+            if record.exc_info:
+                traceback = record.exc_text or logging.Formatter().formatException(record.exc_info)
+                record.exc_text, record.exc_info = _without_url_queries(traceback, signed_url), None
+            if record.stack_info:
+                record.stack_info = _without_url_queries(record.stack_info, signed_url)
+        return True
+
+
+for _sandbox_logger in ("httpx", local_docker_provider.__name__):
+    logging.getLogger(_sandbox_logger).addFilter(_RedactUrlQueries())
 
 
 def loads_into(context: TaskStepContext, agent_name: str) -> list[dict[str, Any]]:
@@ -397,12 +457,12 @@ class LoadArtifactTaskStep(TaskStep):
             f"curl -fsSL {CURL_RETRY_FLAGS} {shlex.quote(url)} -o {shlex.quote(destination_path)}"
         )
 
-    async def _load_url_into_container(self, sandbox, container: str, url: str, destination_path: str) -> None:
-        """Download ``url`` onto the VM host, then copy it into ``container`` at ``destination_path``:
-        ``write_file_from_url`` reaches only the sandbox's own agent container."""
+    async def _load_into_container(self, sandbox, container: str, download, destination_path: str) -> None:
+        """Have ``download`` put a file at the VM host path it is given, then copy it into ``container`` at
+        ``destination_path``: ``write_file_from_url`` reaches only the sandbox's own agent container."""
         vm_temp = f"/tmp/_load_url_{uuid.uuid4().hex[:8]}"
         try:
-            await self._load_url_onto_vm(sandbox, url, vm_temp)
+            await download(vm_temp)
             await sandbox.exec_script(
                 f"docker exec -u 0 {shlex.quote(container)} mkdir -p {shlex.quote(posixpath.dirname(destination_path))}"
             )
@@ -672,16 +732,87 @@ class LoadArtifactTaskStep(TaskStep):
             else:
                 target_desc = "agent"
 
+            no_store = None
+            try:
+                store = await asyncio.to_thread(get_config().get_object_store)
+            except Exception as error:
+                no_store = type(error).__name__
+                logger.warning(f"No object store to sign URLs ({no_store}); fetching each as written")
+                store = None
+
+            async def _download_signed(signed_url: str, download) -> tuple[str | None, type[BaseException] | None]:
+                """How the download of ``signed_url`` failed, as text that cannot hold the URL, or the kind of
+                cancellation that ended it. Returned and not raised: what the sandbox raised holds the signed URL
+                in a form of its choosing, and must be neither chained to what the step raises next nor logged."""
+                fetching = _FETCHING_SIGNED.set(signed_url)
+                try:
+                    await download(signed_url)
+                except BaseException as error:
+                    ending = _ending_in(error)
+                    return (None, ending) if ending else (_failure_kind(error), None)
+                finally:
+                    _FETCHING_SIGNED.reset(fetching)
+                return None, None
+
+            async def _download(url: str, signed_url: str | None, unsigned_because: str | None, download) -> bool:
+                """Download through ``signed_url`` when there is one, and ``url`` as written when there is none or
+                it does not download; True when the signed URL loaded. ``unsigned_because`` is why a store that
+                was asked gave no signed URL."""
+                tried = f"The object store could not sign it ({unsigned_because})." if unsigned_because else None
+                if signed_url and signed_url != url:
+                    failure, ending = await _download_signed(signed_url, download)
+                    if ending is not None:
+                        raise ending()
+                    if failure is None:
+                        return True
+                    logger.warning(f"Could not load {url} through its signed URL ({failure}); fetching it as written")
+                    tried = f"A signed URL for it was tried first and failed with {failure}."
+                try:
+                    await download(url)
+                except Exception as error:
+                    if tried:
+                        error.add_note(tried)
+                    raise
+                return False
+
             async def _load_one(url: str, filename: str) -> None:
                 async with semaphore:
                     dest = f"{destination}/{filename}"
+                    signed_url, unsigned_because = None, no_store
+                    if store is not None:
+                        try:
+                            signed_url = await asyncio.to_thread(
+                                store.signed_fetch_url, url, task_instance_id=context.instance_id
+                            )
+                        except Exception as error:
+                            unsigned_because = type(error).__name__
+                            logger.warning(
+                                f"The object store could not sign {url} ({unsigned_because}); fetching it as written"
+                            )
+
+                    def via(download):
+                        return _download(url, signed_url, unsigned_because, download)
+
                     if onto_vm_host or agent_on_host:
-                        await self._load_url_onto_vm(sandbox, url, dest)
+                        signed = await via(lambda fetch_url: self._load_url_onto_vm(sandbox, fetch_url, dest))
                     elif self.container_name is not None:
-                        await self._load_url_into_container(sandbox, sandbox.scoped_name(self.container_name), url, dest)
+                        signed = False
+
+                        async def _onto_host(vm_temp: str) -> None:
+                            nonlocal signed
+                            signed = await via(lambda fetch_url: self._load_url_onto_vm(sandbox, fetch_url, vm_temp))
+
+                        await self._load_into_container(
+                            sandbox, sandbox.scoped_name(self.container_name), _onto_host, dest
+                        )
                     else:
-                        await sandbox.write_file_from_url(url, dest, **into_container(agent_container))
-                    logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
+                        signed = await via(
+                            lambda fetch_url: sandbox.write_file_from_url(
+                                fetch_url, dest, **into_container(agent_container)
+                            )
+                        )
+                    how = " through a signed URL" if signed else ""
+                    logger.info(f"Loaded URL into {target_desc}{how}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
             context.metadata.setdefault(LOADED_URLS, []).append({

@@ -161,6 +161,12 @@ class ObjectStore(ABC):
         or None if the backend can't produce one (e.g. local filesystem)."""
         return None
 
+    def signed_fetch_url(self, url: str, *, task_instance_id: str | None = None) -> str | None:
+        """A short-lived URL to GET in place of ``url``, a URL of any scheme that a task names; None, or a raise,
+        to fetch ``url`` as written. Whoever writes a task or starts a run chooses ``url``, so sign only what every
+        task author may read. ``store/object_store/AGENTS.md`` holds the rest of what an implementation must keep."""
+        return None
+
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         """A URL a remote party can PUT (upload) this object to directly,
         or None if the backend can't produce one (e.g. local filesystem)."""

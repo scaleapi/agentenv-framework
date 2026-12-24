@@ -29,6 +29,7 @@ from agent_env.task.step_journal import (
     commit_ordered,
     replay_context,
 )
+from agent_env.task.outcome import error_text
 from agent_env.task.run_records import RunLock, RunRuntime, Stage
 from agent_env.task.usage.ledger import LEDGER_KEY, TOTAL_KEY, ahead, entries_of, ledger_fields, total
 from agent_env.task_step.context import TaskStepContext
@@ -907,7 +908,7 @@ class TaskInstanceStore:
 
         def fields(doc: dict) -> dict:
             completed = doc.get("completed_steps", [])
-            return {"status": "failed", "error": str(error), "context": safe, "completed_at_utc": completed_at_utc,
+            return {"status": "failed", "error": error_text(error), "context": safe, "completed_at_utc": completed_at_utc,
                     **({"completed_steps": completed + [failed]} if failed is not None and failed not in completed
                        else {})}
 

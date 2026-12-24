@@ -96,6 +96,12 @@ def classify_failure(exc: BaseException) -> FailureCause:
     return FailureCause.UNKNOWN
 
 
+def error_text(error: BaseException) -> str:
+    """``str(error)`` followed by the notes added to it: what a run records of a failure."""
+    notes = getattr(error, "__notes__", ())
+    return "\n".join([str(error), *(str(note) for note in (notes if isinstance(notes, (list, tuple)) else ()))])
+
+
 @dataclass(frozen=True)
 class FailedStep:
     """One ``context.metadata.failed_steps`` entry."""
@@ -120,7 +126,7 @@ class FailedStep:
         return cls(
             step_id=step.id,
             step_type=step.type,
-            error=str(exc),
+            error=error_text(exc),
             error_type=type(exc).__name__,
             started_at_utc=started_at_utc,
             duration_seconds=duration_seconds,

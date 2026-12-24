@@ -71,6 +71,9 @@ with `exposed_ports=[port]` and returns the VM, and the deploy then loads and st
   every key onto the sandbox as tags or metadata.
 - A parameter the platform cannot honour is logged as ignored, never approximated. A request it cannot satisfy (an image it
   cannot boot, a size above its largest) raises `ValueError`; do not boot something else.
+- A URL handed to `write_file_from_url`, or inside a script handed to `exec_script`, may be signed. Do not log it or the
+  script on a logger of your own, and do not put either in an exception: `load_artifact` redacts URL queries only on
+  the `httpx` logger and the local Docker provider's, and only for logging done in the task that awaits the call.
 - A container backend, whose sandboxes have no Docker host agent-env can exec on, sets `booted_image` on the sandbox
   its `create_sandbox` or `create_container` returns: the image it booted, as `RanImage(reference, digest, source)`
   (`sandbox.py`), its source the backend's own `type` when the digest is an id of its own, as Modal's built image's is,
