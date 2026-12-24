@@ -744,7 +744,7 @@ async def _trajectory_gate(turn, spec, state, statement: str) -> tuple[Optional[
             messages = await _messages(turn, n, url)
             _RENDERED[url] = render_trajectory(messages) if messages is not None else "(empty trajectory)"
         if n in step and not _RENDERED[url].strip():
-            # Work in a format this renderer doesn't read (not claude-code's stream-json) would show as nothing.
+            # Work in a format normalize_trajectory doesn't convert to claude-code's stream-json shows as nothing.
             return None, f"unknown: turn {n}'s trajectory isn't in a format this hook reads"
         texts.append((n, _RENDERED[url]))
     log = _evidence(texts, step, spec["trajectory_max_chars"])
@@ -759,8 +759,214 @@ _MESSAGES: dict[str, Optional[list]] = {}  # each turn's messages by URL, read o
 async def _messages(turn, n: int, url: str) -> Optional[list]:
     if url not in _MESSAGES:
         raw = await turn.read_trajectory(n)
-        _MESSAGES[url] = json.loads(raw) if raw else None
+        _MESSAGES[url] = normalize_trajectory(raw) if raw else None
     return _MESSAGES[url]
+
+
+_CODEX_TOOL_ITEMS = ("mcp_tool_call", "function_call", "command_execution", "tool_call", "file_change", "web_search")
+
+
+# ---- other harnesses' trajectories, as claude-code stream-json ------------------------------------------------------
+# The renderer reads claude-code's stream-json; a turn in any other format renders as nothing, so every trajectory gate
+# on it is a hold ("isn't in a format this hook reads") and a blocking milestone ends at gate_never_passed whatever the
+# agent did. These converters cover codex, opencode, antigravity and grok-build (ACP). Tool names become
+# mcp__<server>__<tool>, as claude-code names MCP tools, so is_write and the trajectory gates' tool rules see the bare
+# tool name the same way.
+
+_OPENCODE_TYPES = {"step_start", "step_finish", "tool_use", "text", "reasoning"}
+_ENV_TOOL = re.compile(r"^(env\d+)_(.+)$")   # opencode's MCP names: <server>_<tool>, the server an env id
+
+
+def _use(iid: str, name: str, args, content, is_error: bool = False) -> list:
+    return [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": iid, "name": name, "input": args or {}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": iid,
+                                                      "content": content if content is not None else "",
+                                                      "is_error": is_error}]}}]
+
+
+def _say(text: str) -> list:
+    return [{"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}] if text.strip() else []
+
+
+def _mcp_name(server, tool: str) -> str:
+    if "__" in tool:
+        return tool if tool.startswith("mcp__") else f"mcp__{tool}"
+    if server:
+        return f"mcp__{server}__{tool}"
+    m = _ENV_TOOL.match(tool)
+    return f"mcp__{m.group(1)}__{m.group(2)}" if m else tool
+
+
+def _other_harness(data: list) -> Optional[list]:
+    """The trajectory as claude-code messages when it is one of opencode's (incl. opencode-beam), antigravity's or
+    grok-build's formats; None for any other (claude-code, codex), which the caller handles as before."""
+    dicts = [m for m in data if isinstance(m, dict)]
+    if not dicts:
+        return None
+    # Recognised by their own markers; events of other types (opencode's "error", grok-build's "plan", ...) are skipped.
+    # A turn that only answers in text counts too: antigravity's Text entries carry step_index, grok-build's text
+    # chunks carry data (claude-code's own messages carry neither).
+    if any(m.get("type") == "ToolCall" or m.get("kind") == "tool_result"
+           or (m.get("type") == "Text" and "step_index" in m) for m in dicts):
+        return _from_antigravity(dicts)
+    if any(m.get("type") in _OPENCODE_TYPES and isinstance(m.get("part"), dict) and "sessionID" in m for m in dicts):
+        return _from_opencode(dicts)
+    if any(m.get("type") in ("tool_call", "tool_call_update") and m.get("toolCallId") for m in dicts) or \
+            any(m.get("type") in ("thought", "text") and isinstance(m.get("data"), str) for m in dicts):
+        return _from_acp(dicts)
+    return None
+
+
+def _from_opencode(data: list) -> list:
+    """opencode run --format json: one event per line, its ``part`` a tool call (state.input / state.output) or text."""
+    out = []
+    for m in data:
+        part = m.get("part") or {}
+        if m.get("type") == "tool_use" and part.get("tool"):
+            state = part.get("state") or {}
+            err = state.get("status") == "error"
+            content = state.get("output") if state.get("output") is not None else state.get("error")
+            out += _use(str(part.get("callID") or part.get("id") or len(out)), _mcp_name(None, part["tool"]),
+                        state.get("input"), content, err)
+        elif m.get("type") == "text":
+            out += _say(str(part.get("text") or ""))
+    return out
+
+
+def _from_antigravity(data: list) -> list:
+    """antigravity-cli: ToolCall entries, tool_result entries pointing back by call_ref, and Text entries."""
+    results = {m.get("call_ref"): m for m in data if m.get("kind") == "tool_result"}
+    out = []
+    for m in data:
+        if m.get("type") == "ToolCall":
+            r = results.get(m.get("id")) or {}
+            err = r.get("error") not in (None, "", "None")
+            args = m.get("args")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {"raw": args}
+            content = r.get("result") if not err else f"error: {r.get('error')}"
+            out += _use(str(m.get("id") or len(out)), _mcp_name(m.get("server_name"), str(m.get("name") or "?")),
+                        args, content, err)
+        elif m.get("type") == "Text":
+            out += _say(str(m.get("text") or ""))
+    return out
+
+
+def _from_acp(data: list) -> list:
+    """grok-build-cli (ACP session updates): text streamed in chunks, tool_call then tool_call_update events by
+    toolCallId. ``use_tool`` wraps an MCP call ({tool_name, tool_input}); the call is placed where it starts, with its
+    last update's output."""
+    calls, order, last = {}, [], {}
+    for m in data:
+        cid = m.get("toolCallId")
+        if m.get("type") == "tool_call" and cid:
+            calls.setdefault(cid, m)
+            order.append(("call", cid))
+        elif m.get("type") == "tool_call_update" and cid:
+            u = last.setdefault(cid, {})
+            if m.get("status"):
+                u["status"] = m["status"]
+            if m.get("rawOutput") is not None:
+                u["raw"] = m["rawOutput"]
+            texts = [c.get("content", {}).get("text", "") for c in m.get("content") or []
+                     if isinstance(c, dict) and isinstance(c.get("content"), dict)]
+            if any(t.strip() for t in texts):
+                u["text"] = " ".join(t for t in texts if t)
+        elif m.get("type") == "text" and isinstance(m.get("data"), str):
+            order.append(("text", m["data"]))
+    out, buf = [], []
+    for kind, v in order + [("call", None)]:
+        if kind == "text":
+            buf.append(v)
+            continue
+        out += _say("".join(buf))
+        buf = []
+        if v is None:
+            break
+        c, u = calls[v], last.get(v, {})
+        raw_in = c.get("rawInput") if isinstance(c.get("rawInput"), dict) else {}
+        if c.get("toolName") == "use_tool" and raw_in.get("tool_name"):
+            name, args = _mcp_name(None, str(raw_in["tool_name"])), raw_in.get("tool_input")
+        else:
+            name, args = str(c.get("toolName") or c.get("title") or "?"), raw_in
+        raw = u.get("raw")
+        if isinstance(raw, dict) and isinstance(raw.get("output"), dict):   # MCP: {OkayOutput} or an error key
+            o = raw["output"]
+            content = o.get("OkayOutput") if "OkayOutput" in o else json.dumps(o, ensure_ascii=False)
+            err = "OkayOutput" not in o
+        else:
+            content = (raw.get("output_for_prompt") if isinstance(raw, dict) else None) or u.get("text") or ""
+            err = u.get("status") == "failed"
+        out += _use(v, name, args, content, err or u.get("status") == "failed")
+    return out
+
+
+def normalize_trajectory(raw) -> Optional[list]:
+    """A turn's trajectory as claude-code stream-json messages, whatever the harness wrote: claude-code's own
+    (a JSON list of messages) is kept; codex exec --json (codex-exec-json/1: a JSON list or JSONL of thread/turn/item
+    events, as the codex-cli harness writes) becomes one assistant tool_use plus one user tool_result per tool
+    item and one assistant text per agent message, in order; opencode's, antigravity's and grok-build's (ACP) are
+    converted the same way (``_other_harness``)."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, str):
+        text = raw.strip()
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = [json.loads(line) for line in text.splitlines() if line.strip().startswith("{")]
+    else:
+        data = raw
+    if isinstance(data, dict):
+        data = data.get("messages") or data.get("events") or [data]
+    if not isinstance(data, list):
+        return None
+    other = _other_harness(data)   # opencode, antigravity and grok-build trajectories
+    if other is not None:
+        return other
+    if not any(isinstance(m, dict) and str(m.get("type") or "").startswith(("item.", "thread.", "turn.")) for m in data):
+        return data   # claude-code stream-json
+    out, done = [], {}
+    for m in data:
+        if not isinstance(m, dict) or m.get("type") != "item.completed" or not isinstance(m.get("item"), dict):
+            continue
+        it = m["item"]
+        iid = str(it.get("id") or len(done))
+        if it.get("type") in _CODEX_TOOL_ITEMS:
+            if it.get("type") in ("file_change", "web_search"):   # no arguments of their own: keep what they did
+                args = {k: v for k, v in it.items() if k not in ("id", "type", "status")}
+            else:
+                args = it.get("arguments") if "arguments" in it else it.get("command")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {"raw": args}
+            res = it.get("result")
+            if isinstance(res, dict):
+                content = res.get("content") if res.get("content") is not None else res
+            else:
+                content = res if res is not None else it.get("aggregated_output")
+            if content is None and it.get("type") in ("file_change", "web_search"):
+                content = it.get("status") or ""
+            if it.get("error"):
+                content = f"error: {it['error']}" if not content else content
+            # A file change is a write (edit_files), so it is rendered in full and trajectory rules see its paths;
+            # an MCP call keeps its server, as claude-code names it (mcp__<server>__<tool>).
+            name = "edit_files" if it.get("type") == "file_change" else \
+                _mcp_name(it.get("server"), str(it.get("tool") or it.get("name") or it.get("type")))
+            out.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": iid, "name": name, "input": args or {}}]}})
+            out.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": iid,
+                                                                 "content": content if content is not None else "",
+                                                                 "is_error": it.get("status") in ("failed",) or bool(it.get("error"))}]}})
+            done[iid] = True
+        elif it.get("type") in ("agent_message", "assistant_message") and (it.get("text") or it.get("content")):
+            t = it.get("text") or it.get("content")
+            out.append({"type": "assistant", "message": {"content": [{"type": "text", "text": t if isinstance(t, str) else json.dumps(t)}]}})
+    return out
 
 
 def _opened_turn(spec: dict, records: list[dict], mid: str) -> Optional[int]:
@@ -878,8 +1084,9 @@ def _result_text(content) -> str:
 
 def render_trajectory(messages: list) -> str:
     """One claude-code turn trajectory (stream-json messages) as text: each tool call in order with its result,
-    writes in full, reads up to TRAJ_READ_CHARS, and the agent's text. Empty for a trajectory in another format,
-    which the trajectory gate then treats as unreadable."""
+    writes in full, reads up to TRAJ_READ_CHARS, and the agent's text. Other harnesses' turns reach it already
+    converted (normalize_trajectory); one in a format that doesn't convert renders empty, which the trajectory gate
+    then treats as unreadable."""
     results: dict = {}
     for m in messages:
         if isinstance(m, dict) and m.get("type") == "user":
