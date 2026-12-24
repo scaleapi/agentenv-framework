@@ -781,20 +781,22 @@ def _allowed_backends() -> Optional[list[str]]:
     return allowed
 
 
-def build_sandbox_provider(spec: str) -> SandboxProvider:
+def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxProvider:
     """Build a provider (or a comma-separated fallback chain) from backend names,
-    resolved through the open registry (built-ins + config.toml [sandbox.providers])."""
+    resolved through the open registry (built-ins + config.toml [sandbox.providers]).
+    ``to_terminate`` builds one ``[sandbox] backends`` leaves out, to take down a sandbox it made earlier."""
     registry = _get_sandbox_registry()
     names = spec_links(spec)
     if not names:
         raise ValueError("sandbox spec must include at least one backend")
-    allowed = _allowed_backends()
     for n in names:
         if n not in registry:
             raise ValueError(
                 f"Unknown sandbox backend: {n!r}{_registration.failure_note(_registration.SANDBOX_PROVIDERS, n)} "
                 f"(expected one of {sorted(registry)})"
             )
+    allowed = None if to_terminate else _allowed_backends()
+    for n in names:
         if allowed is not None and n not in allowed:
             raise ValueError(f"Sandbox backend {n!r} is not in [sandbox] backends, the ones this host runs")
     providers = [_build_sandbox_provider_from_section(n, registry[n]) for n in names]

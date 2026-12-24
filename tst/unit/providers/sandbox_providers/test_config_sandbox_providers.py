@@ -137,19 +137,50 @@ def test_a_host_that_lists_its_backends_builds_no_other(monkeypatch, tmp_path):
     for spec in ("local", "custom_test,local"):
         with pytest.raises(ValueError, match=r"'local' is not in \[sandbox\] backends"):
             build_sandbox_provider(spec)
-    with pytest.raises(ValueError, match="Unknown sandbox backend"):
-        build_sandbox_provider("nosuch")
+    for spec in ("nosuch", "local,nosuch"):
+        with pytest.raises(ValueError, match="Unknown sandbox backend: 'nosuch'"):
+            build_sandbox_provider(spec)
 
 
-def test_a_default_outside_the_hosts_own_list_is_refused(monkeypatch, tmp_path):
+@pytest.mark.parametrize("default", [
+    sandbox_provider.get_sandbox_provider,
+    sandbox_provider.get_env_sandbox_provider,
+    sandbox_provider.get_agent_sandbox_provider,
+])
+def test_a_default_outside_the_hosts_own_list_is_refused(monkeypatch, tmp_path, default):
     cfg = _write_config(tmp_path, """
         [sandbox]
         default = "local"
+        agent_default = "local"
         backends = []
     """)
     monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
     with pytest.raises(ValueError, match=r"not in \[sandbox\] backends"):
-        sandbox_provider.get_sandbox_provider()
+        default()
+
+
+def test_teardown_still_reaches_a_sandbox_that_a_backend_outside_the_list_made(monkeypatch, tmp_path):
+    from agent_env.task import teardown
+    from agent_env.task.teardown import RecordedSandbox
+
+    cfg = _write_config(tmp_path, f"""
+        [sandbox]
+        backends = ["local"]
+
+        [sandbox.providers.custom_test]
+        impl = "{_HERE}:_RecordingProvider"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    gone = []
+
+    async def terminate_sandbox(self, sandbox_id):
+        gone.append(sandbox_id)
+
+    monkeypatch.setattr(_RecordingProvider, "terminate_sandbox", terminate_sandbox)
+
+    assert teardown._sandbox_ids_of("a", "local", {"custom_test": "b"}) == [("a", "local"), ("b", "custom_test")]
+    asyncio.run(teardown.terminate(RecordedSandbox("b", "custom_test", "env")))
+    assert gone == ["b"]
 
 
 @pytest.mark.parametrize("value", ['"local"', "3", '["local", 3]'])

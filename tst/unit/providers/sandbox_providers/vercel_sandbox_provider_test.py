@@ -326,7 +326,7 @@ async def test_cleanup_records_an_already_deleted_sandbox_as_torn_down(monkeypat
     provider = _provider()
     client = provider._client
     provider._client.get_sandbox.side_effect = type("Missing", (Exception,), {"status_code": 404})("gone")
-    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _: provider)
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _, **__: provider)
     context = TaskStepContext(deployed_sandboxes=[DeployedSandbox(
         sandbox_name="box", sandbox_id="gone", sandbox_mode="vm", sandbox_type="vercel",
     )])
@@ -373,7 +373,7 @@ async def test_lookup_preserves_auth_transport_and_cancellation_errors(error):
 async def test_cleanup_does_not_mark_permission_failure_as_torn_down(monkeypatch, entry):
     provider = _provider()
     provider._client.get_sandbox.side_effect = type("Forbidden", (Exception,), {"status_code": 403})("forbidden")
-    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _: provider)
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _, **__: provider)
     context = TaskStepContext(deployed_sandboxes=[DeployedSandbox(
         sandbox_name="box", sandbox_id="box", sandbox_mode="vm", sandbox_type="vercel",
     )])

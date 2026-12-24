@@ -60,7 +60,7 @@ def terminated(monkeypatch):
     log = _Log()
     failing = log.failing
 
-    def build(name):
+    def build(name, **_):
         if name not in _BACKENDS:
             raise ValueError(f"unknown backend {name}")
         return _FakeProvider(name, log, failing)

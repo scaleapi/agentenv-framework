@@ -86,7 +86,7 @@ class _FailsFirstAttemptOnceReady(TaskStep):
 async def test_a_sibling_cancelled_during_its_completion_write_is_still_torn_down(store, monkeypatch):
     provider = _Provider()
     monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
-    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _: provider)
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _, **__: provider)
     loop = asyncio.get_running_loop()
     deploy_writing = asyncio.Event()
     undo_landed, deploy_write_done = threading.Event(), threading.Event()
@@ -163,7 +163,7 @@ def _stored_metadata(store, context) -> dict:
 def provider(store, monkeypatch):
     provider = _Provider()
     monkeypatch.setattr(sandbox_provider, "get_sandbox_provider", lambda: provider)
-    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _: provider)
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _, **__: provider)
     return provider
 
 

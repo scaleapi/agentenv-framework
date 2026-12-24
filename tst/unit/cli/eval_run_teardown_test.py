@@ -58,7 +58,7 @@ def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_an
         async def get_sandbox(self, sandbox_id):
             return _Sandbox(sandbox_id)
 
-    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda name: _Provider())
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda name, **_: _Provider())
     monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
     logging.disable(logging.CRITICAL)
     try:

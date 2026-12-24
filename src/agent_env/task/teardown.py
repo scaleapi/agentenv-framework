@@ -295,7 +295,7 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
     a record that doesn't name one, through a live handle, since "not found" from a provider that didn't make the
     sandbox doesn't mean it's gone."""
     if sandbox.sandbox_type:
-        provider = build_sandbox_provider(sandbox.sandbox_type)
+        provider = build_sandbox_provider(sandbox.sandbox_type, to_terminate=True)
         try:
             await provider.terminate_sandbox(sandbox.sandbox_id)
             return provider.ON_THIS_MACHINE
@@ -366,7 +366,7 @@ def env_record_ids(
 
 def _is_backend(name: str) -> bool:
     try:
-        build_sandbox_provider(name)
+        build_sandbox_provider(name, to_terminate=True)
     except Exception:
         return False
     return True
