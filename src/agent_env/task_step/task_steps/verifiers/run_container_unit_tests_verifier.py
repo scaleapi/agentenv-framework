@@ -550,7 +550,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         except (KeyError, ConfigError) as e:
             if run_key:
                 # never agent-env's key instead: the run named its own, and would be billed for none of it
-                logger.warning("this run's LiteLLM key could not be resolved; verifier won't have LLM creds")
+                logger.warning("this run's LiteLLM key could not be resolved; verifier won't have LLM creds: %s", e)
             else:
                 logger.warning("LITELLM_API_KEY unavailable; verifier won't have LLM creds: %s", e)
         try:

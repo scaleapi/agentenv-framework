@@ -103,12 +103,14 @@ def test_the_local_store_reads_no_variable_the_list_leaves_out(tmp_path, monkeyp
         with pytest.raises(ConfigError, match="secret:HOST_ONLY is a secret the secret store does not let") as failure:
             config.resolve_reference("secret:HOST_ONLY")
         assert "host-value" not in str(failure.value)
+        with pytest.raises(ConfigError, match="secret:NOT_SET is a secret the secret store does not let"):
+            config.resolve_reference("secret:NOT_SET?fallback")
         assert config.resolve_reference("secret:HOST_ONLY", trusted=True) == "host-value"
     finally:
         reset_config()
 
 
-@pytest.mark.parametrize("kind", ["env", "secret"])
+@pytest.mark.parametrize("kind", ["env", "store"])
 @pytest.mark.parametrize("value", ['"PER_RUN_KEY"', "3", '["PER_RUN_KEY", 3]'])
 def test_a_list_that_is_not_a_list_of_names_is_a_config_error_for_every_reference(tmp_path, monkeypatch, kind, value):
     (tmp_path / "config.toml").write_text(f"[references]\n{kind} = {value}\n")
@@ -138,16 +140,18 @@ def test_a_providers_own_references_name_anything(host_with_limits):
 
 
 def test_a_secret_list_limits_secrets_as_the_env_list_limits_variables(tmp_path, monkeypatch):
-    (tmp_path / "config.toml").write_text('[references]\nsecret = ["run_key"]\n')
+    (tmp_path / "config.toml").write_text('[references]\nenv = ["PER_RUN_KEY"]\nstore = ["run_key", "spare_key"]\n')
     monkeypatch.setenv("AGENT_ENV_CONFIG", str(tmp_path / "config.toml"))
     reset_config()
     try:
         config = get_config()
         config.set_secret_store(LocalSecretStore({"run_key": "sk-run", "other": "host-secret"}, use_env=False))
         assert config.resolve_reference("secret:run_key") == "sk-run"
-        with pytest.raises(ConfigError, match=r"secret:other is not in \[references\] secret"):
+        with pytest.raises(ConfigError, match=r"secret:other is not in \[references\] store"):
             config.resolve_reference("secret:other")
         assert config.resolve_reference("secret:other", trusted=True) == "host-secret"
+        assert _sections(describe_config())["references"].value == {
+            "env": ["PER_RUN_KEY"], "store": ["run_key", "spare_key"]}
     finally:
         reset_config()
 
@@ -159,7 +163,7 @@ def test_a_misspelled_limit_is_a_config_error_not_no_limit(tmp_path, monkeypatch
     reset_config()
     try:
         for reference in ("env:HOST_ONLY", "secret:HOST_ONLY"):
-            with pytest.raises(ConfigError, match="takes env and secret, not envs"):
+            with pytest.raises(ConfigError, match="takes env and store, not envs"):
                 get_config().resolve_reference(reference)
     finally:
         reset_config()

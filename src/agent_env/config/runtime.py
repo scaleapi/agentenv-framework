@@ -136,8 +136,8 @@ def validated_agents_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
 def validated_references_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
     """The ``[references]`` table, checked as the reader checks it; ``config show`` runs this too. A key it does not
     take, or a value that is not a list of names, is an error: a misspelled key in it must not read as no limit."""
-    if unknown := sorted(set(section) - {"env", "secret"}):
-        raise ConfigError(f"[references] takes env and secret, not {', '.join(unknown)}")
+    if unknown := sorted(set(section) - {"env", "store"}):
+        raise ConfigError(f"[references] takes env and store, not {', '.join(unknown)}")
     for kind, allowed in section.items():
         if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
             raise ConfigError(f"[references] {kind} must be a list of names")
@@ -396,8 +396,8 @@ class Config:
             value, secret_resolver=self._resolve_referenced_secret, env_resolver=self._resolve_referenced_env)
 
     def _resolve_referenced_secret(self, name: str) -> Optional[str]:
-        if not self._listed("secret", name):
-            raise ConfigError(f"{config_loader.SECRET_REF_PREFIX}{name} is not in [references] secret, the secrets "
+        if not self._listed("store", name):
+            raise ConfigError(f"{config_loader.SECRET_REF_PREFIX}{name} is not in [references] store, the secrets "
                               "a task, an environment or a run may reference on this host")
         store = self.get_secret_store()
         if not store.referenceable(name):
