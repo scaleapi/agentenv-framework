@@ -174,19 +174,88 @@ async def test_a_failed_vm_download_names_the_url_as_written(
     assert failure.value.__suppress_context__
 
 
-def _http_sandbox(status):
-    """A sandbox that downloads over httpx, as the sandboxes without curl do."""
+def _http_sandbox(status, redirect_to=None):
+    """A sandbox that downloads over httpx and follows redirects, as the sandboxes without curl do."""
     sandbox = _sandbox()
 
+    def reply(request):
+        if redirect_to and request.url.host == "files.example":
+            return httpx.Response(307, headers={"location": redirect_to})
+        return httpx.Response(status, content=b"pdf")
+
     async def write_file_from_url(url, destination_path, **kw):
-        transport = httpx.MockTransport(
-            lambda request: httpx.Response(status, content=b"pdf")
-        )
-        async with httpx.AsyncClient(transport=transport) as http:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply), follow_redirects=True) as http:
             (await http.get(url)).raise_for_status()
 
     sandbox.write_file_from_url = write_file_from_url
     return sandbox
+
+
+REDIRECT = "https://eu.files.example/private/report.pdf?signature=abc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 403])
+async def test_a_redirected_signed_download_keeps_the_signature_out_of_the_log_and_the_error(
+    signing_store, monkeypatch, caplog, status
+):
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+    failure = None
+
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        try:
+            await step.execute(_context(_http_sandbox(status, REDIRECT), monkeypatch))
+        except RuntimeError as error:
+            failure = str(error)
+
+    assert "eu.files.example/private/report.pdf" in caplog.text
+    assert "signature=abc" not in caplog.text
+    assert (failure is None) == (status == 200)
+    assert "signature=abc" not in (failure or "")
+
+
+@pytest.mark.asyncio
+async def test_a_signed_url_the_client_respells_keeps_the_signature_out_of_the_log_and_the_error(
+    tmp_path, monkeypatch, caplog
+):
+    class _PortStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url):
+            return "https://FILES.example:443/private/report.pdf?signature=abc"
+
+    monkeypatch.chdir(tmp_path)
+    configure(object_store=_PortStore(str(tmp_path / "objects")))
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    try:
+        with caplog.at_level(logging.INFO, logger="httpx"), pytest.raises(RuntimeError) as failure:
+            await step.execute(_context(_http_sandbox(403), monkeypatch))
+    finally:
+        reset_config()
+
+    assert "403" in str(failure.value) and PRIVATE in str(failure.value)
+    assert "signature=abc" not in str(failure.value)
+    assert "signature=abc" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_urls_still_load_when_no_object_store_can_be_built(monkeypatch):
+    monkeypatch.setenv("AGENT_ENV_OBJECT_STORE", "nonsense")
+    reset_config()
+    sandbox = _sandbox()
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PUBLIC], destination_path="/work/inputs",
+    )
+
+    try:
+        await step.execute(_context(sandbox, monkeypatch))
+    finally:
+        reset_config()
+
+    sandbox.write_file_from_url.assert_awaited_once_with(PUBLIC, "/work/inputs/notes.txt")
 
 
 @pytest.mark.asyncio
@@ -204,7 +273,7 @@ async def test_an_http_download_logs_the_url_as_written(
     with caplog.at_level(logging.INFO, logger="httpx"):
         await step.execute(_context(_http_sandbox(200), monkeypatch))
 
-    assert f"GET {PRIVATE} " in caplog.text and f"GET {PUBLIC} " in caplog.text
+    assert f"GET {PRIVATE}?<redacted> " in caplog.text and f"GET {PUBLIC} " in caplog.text
     assert "signature=abc" not in caplog.text
 
 

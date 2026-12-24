@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import posixpath
+import re
 import shlex
 import uuid
 from contextvars import ContextVar
@@ -16,6 +17,7 @@ from urllib.parse import unquote, urlparse
 
 from agent_env.artifact import Artifact, EnvironmentArtifact, EnvironmentUniverseArtifact
 from agent_env.config import get_config
+from agent_env.config.errors import ConfigError
 from agent_env.env.env import Env
 from agent_env.providers.sandbox_providers.local_docker import provider as local_docker_provider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
@@ -35,23 +37,27 @@ LOADED_FILE_UNIVERSES = "loaded_file_artifact_universes"
 LOADED_ENVIRONMENT_ARTIFACTS = "loaded_environment_artifacts"
 LOADED_URLS = "loaded_urls"
 
-_FETCHING: ContextVar[tuple[str, str] | None] = ContextVar("load_artifact_fetching", default=None)
+_FETCHING_SIGNED: ContextVar[bool] = ContextVar("load_artifact_fetching_signed", default=False)
+_URL_QUERY_RE = re.compile(r"(?i)(https?://[^\s?#]+)\?\S*")
 
 
-class _LogTheUrlAsWritten(logging.Filter):
-    """A sandbox may log the URL it downloads; while a signed one downloads, the log shows the URL the task wrote."""
+def _without_url_queries(text: str) -> str:
+    """``text`` with the query of each URL in it redacted: a signed URL carries its signature there, and a
+    redirect or the client's own spelling of the URL keeps the signature while changing the rest."""
+    return _URL_QUERY_RE.sub(r"\1?<redacted>", text)
+
+
+class _RedactUrlQueries(logging.Filter):
+    """A sandbox may log the URL it downloads; while a signed one downloads, without its query."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        fetching = _FETCHING.get()
-        if fetching is not None and fetching[0] != fetching[1]:
-            message = record.getMessage()
-            if fetching[0] in message:
-                record.msg, record.args = message.replace(*fetching), None
+        if _FETCHING_SIGNED.get():
+            record.msg, record.args = _without_url_queries(record.getMessage()), None
         return True
 
 
 for _sandbox_logger in ("httpx", local_docker_provider.__name__):
-    logging.getLogger(_sandbox_logger).addFilter(_LogTheUrlAsWritten())
+    logging.getLogger(_sandbox_logger).addFilter(_RedactUrlQueries())
 
 
 def loads_into(context: TaskStepContext, agent_name: str) -> list[dict[str, Any]]:
@@ -693,13 +699,20 @@ class LoadArtifactTaskStep(TaskStep):
             else:
                 target_desc = "agent"
 
-            object_store = get_config().get_object_store()
+            try:
+                sign = get_config().get_object_store().signed_fetch_url
+            except ConfigError:
+                logger.warning("No object store is configured to sign URLs; fetching each as written", exc_info=True)
+
+                def sign(url: str) -> str | None:
+                    return None
+
 
             async def _load_one(url: str, filename: str) -> None:
                 async with semaphore:
                     dest = f"{destination}/{filename}"
-                    fetch_url = await asyncio.to_thread(object_store.signed_fetch_url, url) or url
-                    fetching = _FETCHING.set((fetch_url, url))
+                    fetch_url = await asyncio.to_thread(sign, url) or url
+                    fetching = _FETCHING_SIGNED.set(fetch_url != url)
                     try:
                         if onto_vm_host or agent_on_host:
                             await self._load_url_onto_vm(sandbox, fetch_url, dest)
@@ -710,11 +723,11 @@ class LoadArtifactTaskStep(TaskStep):
                         else:
                             await sandbox.write_file_from_url(fetch_url, dest, **into_container(agent_container))
                     except Exception as error:
-                        if fetch_url == url or fetch_url not in str(error):
+                        if fetch_url == url:
                             raise
-                        raise RuntimeError(str(error).replace(fetch_url, url)) from None
+                        raise RuntimeError(f"Could not load {url}: {_without_url_queries(str(error))}") from None
                     finally:
-                        _FETCHING.reset(fetching)
+                        _FETCHING_SIGNED.reset(fetching)
                     logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
