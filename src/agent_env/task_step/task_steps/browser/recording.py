@@ -33,10 +33,12 @@ from agent_env.task_step.task_steps.browser.base import BrowserStep, deployed_en
 from agent_env.task_step.task_steps.recordings import (
     ERROR_CHARS,
     end_open,
+    off_loop,
     recording_grant,
     recording_namespace,
     refuse_no_network,
     register_open,
+    register_off_loop,
     why,
 )
 
@@ -213,12 +215,12 @@ async def end_browser_recording(context: TaskStepContext, name: str, reason: str
         logger.warning("end_browser_recording %s: %s; registering what its namespace holds", name, e)
         entry["error"] = why(e)
         try:
-            manifest = _from_namespace(entry)
+            manifest = await off_loop(_from_namespace, entry)
         except Exception as listing:
             logger.warning("end_browser_recording %s: listing its namespace failed: %s", name, listing)
             entry["state"], entry["error"] = "failed", f"{entry['error']}; then {why(listing)}"[:ERROR_CHARS]
             return
-    _registered(context, name, entry, manifest)
+    await register_off_loop(_registered, context, name, entry, manifest)
 
 
 def _grant(record: DeployedEnv, card: dict, namespace: str, method: str = "start") -> dict:
