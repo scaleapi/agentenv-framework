@@ -178,7 +178,11 @@ def test_teardown_still_reaches_a_sandbox_that_a_backend_outside_the_list_made(m
 
     monkeypatch.setattr(_RecordingProvider, "terminate_sandbox", terminate_sandbox)
 
+    built = []
+    monkeypatch.setattr(_RecordingProvider, "__init__", lambda self, **config: built.append(config))
+
     assert teardown._sandbox_ids_of("a", "local", {"custom_test": "b"}) == [("a", "local"), ("b", "custom_test")]
+    assert built == []
     asyncio.run(teardown.terminate(RecordedSandbox("b", "custom_test", "env")))
     assert gone == ["b"]
 

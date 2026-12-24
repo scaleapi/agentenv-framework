@@ -39,6 +39,7 @@ from agent_env.config.runtime import (
     RESOLVED_KEYS,
     Config,
     validated_agents_section,
+    validated_sandbox_section,
 )
 
 MASK = "***"
@@ -280,7 +281,7 @@ _FILE_SECTIONS: tuple[FileSection, ...] = (
     FileSection("trajectories", ("trajectories",), "config.runtime", _resolved_keys("trajectories")),
     FileSection("sandbox", ("sandbox",), "providers.sandbox_providers.sandbox_provider",
                 {"default": None, "agent_default": None, "backends": None, "attribution": None,
-                 "providers": Named(_SEAM)}),
+                 "providers": Named(_SEAM)}, validated_sandbox_section),
     FileSection("state", ("state",), "providers.env_state.env_state_provider", {"providers": Named(_SEAM)}),
     FileSection("envs", ("envs",), "env.registry", {"impls": None, **_resolved_keys("envs")}),
     FileSection("artifacts", ("artifacts",), "artifact.registry", {"impls": None, "type_aliases": None}),

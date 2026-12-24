@@ -773,12 +773,7 @@ def _build_sandbox_provider_from_section(name: str, section: dict) -> SandboxPro
 def _allowed_backends() -> Optional[list[str]]:
     """``[sandbox] backends``: the backends this host builds, for its own defaults and for the ones a task, an
     environment or a run names. None, any registered one, when the host sets no list."""
-    from agent_env.config import ConfigError
-
-    allowed = _sandbox_config().get("backends")
-    if allowed is not None and not (isinstance(allowed, list) and all(isinstance(n, str) for n in allowed)):
-        raise ConfigError("[sandbox] backends must be a list of backend names")
-    return allowed
+    return runtime.validated_sandbox_section(_sandbox_config()).get("backends")
 
 
 def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxProvider:

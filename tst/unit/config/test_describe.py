@@ -479,6 +479,16 @@ def test_a_file_section_reports_what_the_file_set(tmp_path, monkeypatch):
     assert sandbox["value"] == {"default": "local", "agent_default": "local,modal", "backends": ["local", "modal"]}
 
 
+def test_a_backend_list_the_builder_would_refuse_is_flagged_by_the_report(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[sandbox]\nbackends = "local"\n')
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(path))
+
+    sandbox = _sections(describe_config())["sandbox"]
+    assert sandbox.value is None
+    assert "must be a list of backend names" in sandbox.error
+
+
 def test_an_agents_table_the_reader_would_refuse_is_flagged_by_the_report(tmp_path, monkeypatch):
     path = tmp_path / "config.toml"
     path.write_text('[agents]\ndefault_agent = "x"\n')
