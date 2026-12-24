@@ -1,9 +1,14 @@
 """Config.resolve_reference: the resolver a step applies to a per-run secret given by reference."""
 
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 
 from agent_env.config import ConfigError, get_config, reset_config
-from agent_env.store.secret_store import SecretStore
+from agent_env.providers.sandbox_providers.lume.provider import LumeSandboxProvider
+from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
+from agent_env.store.secret_store import LocalSecretStore, SecretStore
 
 
 def test_an_env_reference_resolves_and_anything_else_passes_through(monkeypatch):
@@ -44,9 +49,11 @@ def test_a_reference_names_only_what_the_host_allows(host_with_limits):
     for refused in ("env:HOST_ONLY", "env:HOST_ONLY?fallback", "secret:host_only", "secret:host_only?fallback"):
         with pytest.raises(ConfigError) as failure:
             config.resolve_reference(refused)
-        assert "host-" not in str(failure.value)
-    with pytest.raises(ConfigError):
-        config.resolve_reference({"settings": ["env:HOST_ONLY"]})
+        assert refused.split("?")[0] in str(failure.value)
+        assert "host-" not in str(failure.value) and "fallback" not in str(failure.value)
+    for nested in ({"settings": ["env:HOST_ONLY"]}, {"settings": ["secret:host_only"]}):
+        with pytest.raises(ConfigError):
+            config.resolve_reference(nested)
 
 
 def test_a_reference_in_the_hosts_own_config_names_anything(host_with_limits):
@@ -66,3 +73,55 @@ def test_an_empty_list_allows_no_variable(tmp_path, monkeypatch):
             get_config().resolve_reference("env:PER_RUN_KEY")
     finally:
         reset_config()
+
+
+def test_a_steps_model_params_resolve_under_the_same_limits(host_with_limits):
+    config = host_with_limits
+
+    assert config.get_model_params({"key": "secret:run_key", "n": 2})["key"] == "sk-run"
+    for refused in ("env:HOST_ONLY", "secret:host_only"):
+        with pytest.raises(ConfigError):
+            config.get_model_params({"key": refused})
+
+
+def test_the_local_store_reads_no_variable_the_list_leaves_out(tmp_path, monkeypatch):
+    (tmp_path / "config.toml").write_text('[references]\nenv = ["PER_RUN_KEY"]\n')
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("PER_RUN_KEY", "sk-from-env")
+    monkeypatch.setenv("HOST_ONLY", "host-value")
+    reset_config()
+    try:
+        config = get_config()
+        config.set_secret_store(LocalSecretStore({"in_file": "file-value"}))
+        assert config.resolve_reference("secret:PER_RUN_KEY") == "sk-from-env"
+        assert config.resolve_reference("secret:in_file") == "file-value"
+        with pytest.raises(ConfigError) as failure:
+            config.resolve_reference("secret:HOST_ONLY")
+        assert "host-value" not in str(failure.value)
+        assert config.resolve_reference("secret:HOST_ONLY", trusted=True) == "host-value"
+    finally:
+        reset_config()
+
+
+@pytest.mark.parametrize("value", ['"PER_RUN_KEY"', "3", '["PER_RUN_KEY", 3]'])
+def test_a_list_that_is_not_a_list_of_names_is_a_config_error(tmp_path, monkeypatch, value):
+    (tmp_path / "config.toml").write_text(f"[references]\nenv = {value}\n")
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("KEY", "sk-from-env")
+    reset_config()
+    try:
+        with pytest.raises(ConfigError, match="list of variable names"):
+            get_config().resolve_reference("env:KEY")
+    finally:
+        reset_config()
+
+
+def test_a_providers_own_references_name_anything(host_with_limits):
+    provider = ModalSandboxProvider(token_id="env:HOST_ONLY", token_secret="secret:host_only")
+
+    with patch("agent_env.providers.sandbox_providers.modal_sandbox.modal.Client.from_credentials") as credentials:
+        credentials.aio = AsyncMock(return_value=MagicMock())
+        asyncio.run(provider._get_client())
+
+    credentials.aio.assert_awaited_once_with("host-value", "host-secret")
+    assert LumeSandboxProvider.from_config(ssh_password="env:HOST_ONLY").ssh_password == "host-value"

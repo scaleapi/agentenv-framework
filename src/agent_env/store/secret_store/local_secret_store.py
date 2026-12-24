@@ -7,6 +7,7 @@ from typing import Mapping, Optional
 
 import yaml
 
+from agent_env.config import get_config
 from agent_env.store.secret_store.secret_store import SecretStore
 
 
@@ -40,6 +41,10 @@ class LocalSecretStore(SecretStore):
             return os.environ[name]
         value = self._values.get(name)
         return None if value is None else str(value)
+
+    def referenceable(self, name: str) -> bool:
+        """False for a name answered from the process environment that ``[references] env`` does not list."""
+        return not (self._use_env and name in os.environ) or get_config().env_referenceable(name)
 
     def _load(self) -> dict:
         """The name→value mapping this store was built from (file + values, no env), for

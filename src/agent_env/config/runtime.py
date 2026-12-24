@@ -392,11 +392,20 @@ class Config:
         return store.get(name)
 
     def _resolve_referenced_env(self, name: str) -> Optional[str]:
-        allowed = self.section("references").get("env")
-        if allowed is not None and name not in allowed:
+        if not self.env_referenceable(name):
             raise ConfigError(f"{config_loader.ENV_REF_PREFIX}{name} is not in [references] env, the variables a "
                               "task, an environment or a run may reference on this host")
         return os.getenv(name)
+
+    def env_referenceable(self, name: str) -> bool:
+        """Whether a task, an environment or a run may read the process variable ``name`` through a reference:
+        ``[references] env`` lists it, or the host sets no list."""
+        allowed = self.section("references").get("env")
+        if allowed is None:
+            return True
+        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
+            raise ConfigError("[references] env must be a list of variable names")
+        return name in allowed
 
     def get_litellm_api_key(self) -> str:
         return self._model_config().resolve_api_key(secret_resolver=self._resolve_secret)
@@ -542,7 +551,7 @@ class Config:
     def get_model_params(self, overrides: dict | None = None) -> dict:
         params = dict(self._model_config().params)
         if overrides:
-            params.update(config_loader.interpolate(overrides, secret_resolver=self._resolve_secret))
+            params.update(self.resolve_reference(overrides))
         return params
 
     def get_model_headers(self, base_url: str | None) -> dict[str, str]:
