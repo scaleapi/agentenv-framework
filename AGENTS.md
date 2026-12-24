@@ -542,10 +542,11 @@ orchestrators call it the same way. What callers rely on:
   way. A reference with a `?default` is stripped like a secret. The run index strips the same keys
   from a run's overrides. A reference resolves against the environment and `[stores.secret]` of the
   host running the step, so a runner that takes runs from callers who may not read those limits what a
-  reference may name: `[references] env` lists the variables (absent, any), and the secret store answers
-  `referenceable(name)` for a secret (the local store refuses a name it reads from a variable outside that
-  list; a hosted store allows every name unless a subclass overrides it). A step's `model_params` resolve
-  under the same limits. A reference in the host's own config is resolved with `trusted=True`.
+  reference may name: `[references] env` lists the variables and `[references] secret` the secrets (each
+  absent, any), and the secret store answers `referenceable(name)` for a secret as well. A store allows every
+  name it holds unless it overrides that; the local store refuses a name it reads from a variable `env` leaves
+  out. A step's `model_params` resolve under the same limits. A reference in the host's own config is
+  resolved with `trusted=True`.
 - A run is resumable: pass a previously persisted `context`, a `start_step` and the existing
   `instance_id`; completed steps are seeded as SUCCESS.
 - Each attempt a process starts records, on the instance (`runtimes` and `run_locks`) and by its `attempt_epoch`, the

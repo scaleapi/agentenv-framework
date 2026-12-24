@@ -386,7 +386,7 @@ class Config:
 
     def _resolve_referenced_secret(self, name: str) -> Optional[str]:
         store = self.get_secret_store()
-        if not store.referenceable(name):
+        if not (self._listed("secret", name) and store.referenceable(name)):
             raise ConfigError(f"{config_loader.SECRET_REF_PREFIX}{name} is not a secret a task, an environment or "
                               "a run may reference on this host")
         return store.get(name)
@@ -400,11 +400,19 @@ class Config:
     def env_referenceable(self, name: str) -> bool:
         """Whether a task, an environment or a run may read the process variable ``name`` through a reference:
         ``[references] env`` lists it, or the host sets no list."""
-        allowed = self.section("references").get("env")
+        return self._listed("env", name)
+
+    def _listed(self, kind: str, name: str) -> bool:
+        """Whether ``[references] <kind>`` lists ``name`` or is absent. A key the table does not take, or a value
+        that is not a list of names, is a ConfigError: a misspelled limit must not read as no limit."""
+        references = self.section("references")
+        if unknown := sorted(set(references) - {"env", "secret"}):
+            raise ConfigError(f"[references] takes env and secret, not {', '.join(unknown)}")
+        allowed = references.get(kind)
         if allowed is None:
             return True
         if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
-            raise ConfigError("[references] env must be a list of variable names")
+            raise ConfigError(f"[references] {kind} must be a list of names")
         return name in allowed
 
     def get_litellm_api_key(self) -> str:
