@@ -375,10 +375,28 @@ class Config:
             self._secret = bundle
         return self._secret
 
-    def resolve_reference(self, value: Any) -> Any:
+    def resolve_reference(self, value: Any, *, trusted: bool = False) -> Any:
         """``value`` with an ``env:NAME`` / ``secret:KEY`` reference resolved, the latter through ``[stores.secret]``;
-        any other value as it is."""
-        return config_loader.interpolate(value, secret_resolver=self._resolve_secret)
+        any other value as it is. A reference names only what ``[references]`` and the secret store allow, unless
+        it is ``trusted``: written in this host's own config, not by a task, an environment or a run."""
+        if trusted:
+            return config_loader.interpolate(value, secret_resolver=self._resolve_secret)
+        return config_loader.interpolate(
+            value, secret_resolver=self._resolve_referenced_secret, env_resolver=self._resolve_referenced_env)
+
+    def _resolve_referenced_secret(self, name: str) -> Optional[str]:
+        store = self.get_secret_store()
+        if not store.referenceable(name):
+            raise ConfigError(f"{config_loader.SECRET_REF_PREFIX}{name} is not a secret a task, an environment or "
+                              "a run may reference on this host")
+        return store.get(name)
+
+    def _resolve_referenced_env(self, name: str) -> Optional[str]:
+        allowed = self.section("references").get("env")
+        if allowed is not None and name not in allowed:
+            raise ConfigError(f"{config_loader.ENV_REF_PREFIX}{name} is not in [references] env, the variables a "
+                              "task, an environment or a run may reference on this host")
+        return os.getenv(name)
 
     def get_litellm_api_key(self) -> str:
         return self._model_config().resolve_api_key(secret_resolver=self._resolve_secret)

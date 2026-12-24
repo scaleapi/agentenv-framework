@@ -134,7 +134,7 @@ class LumeSandboxProvider(SandboxProvider):
     @classmethod
     def from_config(cls, **config: Any) -> LumeSandboxProvider:
         if "ssh_password" in config:
-            config["ssh_password"] = get_config().resolve_reference(config["ssh_password"])
+            config["ssh_password"] = get_config().resolve_reference(config["ssh_password"], trusted=True)
         return cls(**config)
 
     @classmethod

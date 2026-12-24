@@ -304,6 +304,9 @@ impls = ["pkg.artifacts:CustomArtifact"]
 [task_steps]
 impls = ["pkg.steps:CustomStep"]
 
+[references]
+env = ["PER_RUN_KEY"]
+
 [model_prices]
 impl = "pkg.prices:Catalog"
 
@@ -328,7 +331,8 @@ timeout = 30
 
 _ALIASED = ("document", "object", "image", "secret", "runner")
 _EVERY_TABLE = ("document", "object", "image", "secret", "runner", "model", "conversations",
-                "agents", "trajectories", "sandbox", "state", "envs", "artifacts", "task_steps", "model_prices", "gateway",
+                "agents", "trajectories", "sandbox", "state", "envs", "artifacts", "task_steps", "references",
+                "model_prices", "gateway",
                 "explorer")
 
 
