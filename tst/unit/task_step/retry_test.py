@@ -171,7 +171,8 @@ async def test_retry_rolls_back_span_and_redispatches_on_fresh_world(store):
     assert resets[0]["replayed"] == ["s0", "s1"]
     # The undo stripped attempt 1's env; the marker names its sandbox so cleanup can find it.
     assert resets[0]["rolled_back_sandboxes"] == {
-        "deployed_envs": [{"sandbox_id": "sb-s0-1", "sandbox_type": "fake", "sandbox_ids": {}}],
+        "deployed_envs": [{"sandbox_id": "sb-s0-1", "sandbox_type": "fake", "sandbox_ids": {}, "env_id": "s0",
+                           "stack_layout": None, "slot_claim": None}],
         "deployed_agents": [],
         "deployed_sandboxes": [],
     }
@@ -775,7 +776,8 @@ def test_rolled_back_sandboxes_is_the_difference_between_stored_and_replayed():
         "deployed_sandboxes": [],
     }
     assert _rolled_back_sandboxes(before, after, {}) == {
-        "deployed_envs": [{"sandbox_id": "sb-e", "sandbox_type": "beta", "sandbox_ids": {"vm": "sb-vm"}}],
+        "deployed_envs": [{"sandbox_id": "sb-e", "sandbox_type": "beta", "sandbox_ids": {"vm": "sb-vm"}, "env_id": "e",
+                           "stack_layout": None, "slot_claim": None}],
         "deployed_agents": [{"sandbox_id": "sb-a", "sandbox_type": "local"}],
         "deployed_sandboxes": [{"sandbox_id": "sb-x", "sandbox_type": None}],
     }

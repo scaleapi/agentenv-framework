@@ -4,7 +4,8 @@ Every service runs under gVisor (``runsc``) at a fixed address on its slot's net
 bridge names (``shared_box_walls``). Docker's embedded DNS doesn't answer under gVisor, so each service resolves the
 services it shares a network with from ``extra_hosts``, exactly the names Docker's DNS would give it, and the internet
 through the box's resolvers in a mounted resolv.conf. No service publishes a port but the door, which takes over every
-port the stack would have published and lets in only requests carrying the slot's token (``gateway.door``).
+port the stack would have published and lets in only requests carrying the slot's token (``gateway.door``). Every
+service runs in the slot's cgroup, which caps the slot's memory, CPUs and processes (``slot_limits``).
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from agent_env.env.gateway.constants import DOOR_ROUTES_ENV, DOOR_TOKEN_ENV
 from agent_env.providers.env_providers.constants import ENV_NETWORK, SITES_NETWORK
 from agent_env.providers.env_providers.stack_layout import MAX_PORT, SLOT_HOST_PORT_STRIDE, StackLayout
 from agent_env.providers.sandbox_providers.shared_box_walls import slot_bridges, slot_networks, upstream_resolvers
+from agent_env.providers.sandbox_providers.slot_limits import slot_cgroup
 
 DOOR_SERVICE_NAME = "agentenv-door"
 DOOR_COMMAND = ["python", "-m", "gateway.door"]
@@ -31,7 +33,7 @@ _BRIDGE_NAME_OPTION = "com.docker.network.bridge.name"
 # profile, a build context, files read from the box (env_file, include, extends, configs, secrets).
 _ALLOWED_TOP_LEVEL_KEYS = frozenset({"services", "networks", "volumes"})
 _ALLOWED_SERVICE_KEYS = frozenset({"image", "command", "depends_on", "environment", "extra_hosts", "healthcheck",
-                                   "networks", "ports", "restart", "shm_size", "volumes", "runtime"})
+                                   "networks", "ports", "restart", "shm_size", "volumes", "runtime", "cgroup_parent"})
 _MOUNT_TYPES = frozenset({"bind", "volume", "tmpfs"})
 # A lone ``$``, which Compose would fill in from the box's environment, or ``$$``, Compose's escape for a literal ``$``.
 _DOLLAR = re.compile(r"\$\$?")
@@ -68,6 +70,7 @@ def slot_compose(compose: str, layout: StackLayout, *, door_image: str, door_tok
     resolv_conf_mount = f"{resolv_conf_path(layout)}:/etc/resolv.conf:ro"
     for name, service in services.items():
         service["runtime"] = SLOT_RUNTIME
+        service["cgroup_parent"] = slot_cgroup(index)
         service["networks"] = {network: {"ipv4_address": address} for network, address in addresses[name].items()}
         peers: dict[str, str] = {}
         for network in addresses[name]:
@@ -143,8 +146,9 @@ def slot_compose_problems(doc: Mapping, layout: StackLayout) -> list[str]:
     """Why a slot's parsed compose file would let a container past its walls: a key outside the allowed ones, a named
     volume with any settings (a driver's options can bind any host path), a network other than the slot's own as
     ``slot_compose`` writes it, as one on another bridge is outside the walls, a service on none of them, which Compose
-    would put on such a network, a runtime other than gVisor, a published port on any service but the door, the docker
-    socket, a bind mount from outside ``layout.app_dir``, or a ``$`` in a mount's source. Empty when there is none."""
+    would put on such a network, a runtime other than gVisor, a cgroup other than the slot's, a published port on any
+    service but the door, the docker socket, a bind mount from outside ``layout.app_dir``, or a ``$`` in a mount's
+    source. Empty when there is none."""
     problems = [f"the file sets {key}" for key in doc if key not in _ALLOWED_TOP_LEVEL_KEYS]
     problems += [f"volume {name} sets {sorted(config)}" for name, config in (doc.get("volumes") or {}).items() if config]
     own = _slot_networks(layout.slot_index) if layout.slot_index is not None else {}
@@ -157,6 +161,8 @@ def slot_compose_problems(doc: Mapping, layout: StackLayout) -> list[str]:
             problems.append(f"{name} is on {on or 'no network'}, not only the slot's own")
         if service.get("runtime") != SLOT_RUNTIME:
             problems.append(f"{name} runs under {service.get('runtime')!r}, not {SLOT_RUNTIME}")
+        if layout.slot_index is None or service.get("cgroup_parent") != slot_cgroup(layout.slot_index):
+            problems.append(f"{name} runs in cgroup {service.get('cgroup_parent')!r}, not its slot's")
         if service.get("ports") and name != DOOR_SERVICE_NAME:
             problems.append(f"{name} publishes ports; only the door may")
         for volume in service.get("volumes") or []:

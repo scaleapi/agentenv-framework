@@ -54,7 +54,8 @@ with `exposed_ports=[port]` and returns the VM, and the deploy then loads and st
 | `create_sandbox(*, image_name, port, env, cpu, memory, disk_size_gb, timeout, attribution, network_policy) -> Sandbox` | yes (a VM backend wraps `create_vm`) | an agent's sandbox (`provider.create_sandbox`); `create_container` of a container-only backend |
 | `get_sandbox(sandbox_id) -> Sandbox` | yes | every step after the one that created the sandbox, and teardown |
 | `terminate_sandbox(sandbox_id)` | no | teardown. The default calls `get_sandbox` then `terminate()`, and treats `SandboxNotFoundError` as done; override when you can terminate without a live handle |
-| `create_shared_box(box_id, *, cpu, memory, timeout, exposed_ports, setup_for_gateway, attribution, network_policy) -> VmSandbox` | no | nothing yet: a VM for several tasks' slots. The default raises `NotImplementedError`; `modal_vm` tags the VM with `SHARED_BOX_TAG` at create, refuses to end it from its handle's `terminate()` or `terminate_sandbox`, raising `SharedBoxTerminateRefused`, and ends it only through `terminate_shared_box(sandbox_id, box_id)`. Its VM runs `_SHARED_BOX_IMAGE`, every container under gVisor in a user namespace, and set up for a gateway it gets the firewall in `shared_box_walls.py` that walls its slots apart, then `verify_walls` runs the probes in `shared_box_selftest.py`: once every one passes and its two probe slots are torn down, it tags the box with `WALLS_TAG` at the current `WALLS_VERSION`, the only writer of that tag; a box whose probe fails is ended through `terminate_shared_box` and the error names the probe. `get_shared_box(sandbox_id, box_id)` reattaches to one; its handle's `walls_verified` is true only when the box carries that tag |
+| `create_shared_box(box_id, size, *, timeout, exposed_ports, setup_for_gateway, attribution, network_policy) -> VmSandbox` | no | the caller that books slots (see Slots of a shared box): a VM for `size.slots` tasks' slots. The default raises `NotImplementedError`; `modal_vm` asks Modal for `size`'s requests with its limits as the most it may grow to, and tags the VM with `SHARED_BOX_TAG` at create, refuses to end it from its handle's `terminate()` or `terminate_sandbox`, raising `SharedBoxTerminateRefused`, and ends it only through `terminate_shared_box(sandbox_id, box_id)`. Its VM runs `_SHARED_BOX_IMAGE`, every container under gVisor in a user namespace, and set up for a gateway it gets the firewall in `shared_box_walls.py` that walls its slots apart, caps each slot's cgroup (`slot_limits_script`), then `verify_walls` runs the probes in `shared_box_selftest.py`: once every one passes and its two probe slots are torn down, it tags the box with `WALLS_TAG` at the current `WALLS_VERSION`, the only writer of that tag; a box whose caps or probe fail is ended through `terminate_shared_box` and the error says why |
+| `get_shared_box(sandbox_id, box_id) -> VmSandbox` | no | a slot deploy and `release_slot`: reattach to shared box `box_id`. The default raises `NotImplementedError`; `modal_vm` raises `SharedBoxMismatch` for a sandbox tagged as another box or none, and its handle's `walls_verified` is true only when the box carries `WALLS_TAG` |
 | `create_container(...)` | inherited | containers that run an env or agent image. Override only when the platform boots images natively. Its `shm_mb` is the MiB the container's `/dev/shm` holds (`--shm-size` on the default VM path), passed only where `SHARED_MEMORY` is on |
 | `reset_container(sandbox, *, image_name, port, env, shm_mb)` | inherited | a computer env's reset, which replaces the container `create_container` ran with a fresh one on the same sandbox and port, its `/dev/shm` as before. The default works on a VM backend; one whose sandbox is the container itself raises `NotImplementedError` |
 | `native_platforms()` | no | a computer env's deploy and gate 3, which boot a build only on a provider that runs its arch without emulation. The default is `linux/amd64`; local Docker returns this machine's |
@@ -85,6 +86,36 @@ with `exposed_ports=[port]` and returns the VM, and the deploy then loads and st
   platform cannot report back (exposed ports, applied network policy) must be stored with the sandbox at creation, in
   platform metadata or tags, and read back there. `e2b` keeps its exposed ports in sandbox metadata for this reason.
 - A sandbox that is gone raises `SandboxNotFoundError` from `get_sandbox`.
+
+### Slots of a shared box
+
+A shared box holds `SharedBoxSize.slots` runs' stacks (`slot_limits.py`). Each slot's containers run in the cgroup
+`slot_cgroup(index)`, capped at `SlotLimits(memory_mb, cpus, pids)`, with no swap; the box's memory limit is every slot's
+memory plus `host_reserve_mb`, so the slots can't overcommit it, and its CPU limit is every slot's CPUs.
+
+- Deploy: `MultiEnv.deploy(..., slot=SharedBoxSlot(sandbox_type, sandbox_id, box_id, index, owner))`, or
+  `EnvironmentGatewayProvider.deploy(..., slot=...)`. The box is reattached with `get_shared_box` on the slot's own
+  backend, and the stack gets `StackLayout.for_slot(index)`. It's refused with `ValueError` unless the box's handle has
+  `walls_verified` (read from the box, never passed in). Before any image loads it's refused, the slot left as it is,
+  when the slot's cgroup is missing or uncapped (`RuntimeError`), when the env's `cpu` or `memory_mb` is above the
+  slot's caps (`ValueError`), and by `claim_slot` (`RuntimeError`) when anything still carries the slot's compose
+  project, when another owner claimed the index first, or when another deploy holds its lease. The first claim gives
+  the index to its owner for the box's life (`<claim_dir>/owner`); the owner may deploy into it again, as a retry
+  rebuilding its stack does, once the slot's teardown has removed the previous stack and with it the lease
+  (`<claim_dir>/lease`). Once up, the deploy fails and
+  tears the slot down unless every container runs in the slot's cgroup (`check_slot_placement`) and the door answers
+  401 without the token. A `SharedBoxSlot` whose index has no walls raises `ValueError`. Another env provider refuses
+  `slot`.
+- Release: the env's `close()`, a run's teardown (its env record keeps the layout) and `release_slot(slot)` all run
+  `tear_down_slot`: it removes the slot's containers, volumes, networks, image tags (`agentenv-slot-image/s<index>-*`),
+  files and lease, and leaves the box and every other slot running. It's idempotent and raises if anything is left. A
+  slot deploy that fails tears its slot down too. `release_slot` and a run's teardown reattach the box with
+  `get_shared_box` (the env record keeps its box and claim as `slot_claim`): a box that is gone or has exited took the
+  slot with it, and a sandbox that is another box raises. A run's teardown records a released slot as
+  `<sandbox_id>#s<index>#<claim>`, so each deploy into a slot is released on its own.
+- On a shared box, `load_docker_images`, `pull_images` and `build_images` raise: a slot's images go on the box only
+  through `load_slot_images`, under tags of its own. A slot snapshot, which builds an image on the box, raises
+  `NotImplementedError`.
 
 ### Declarations
 

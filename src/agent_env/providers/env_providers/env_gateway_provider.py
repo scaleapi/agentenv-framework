@@ -76,11 +76,23 @@ from agent_env.providers.env_providers.constants import (
     GATEWAY_SERVICE_NAMES,
     SITES_NETWORK,
 )
+from agent_env.providers.sandbox_providers.slot_limits import SlotLimits, read_slot_limits
 from agent_env.providers.env_providers.slot_compose import (
     pin_slot_images,
     resolv_conf_path,
     slot_compose,
     slot_resolv_conf,
+)
+from agent_env.providers.env_providers.shared_box_slot import (
+    SLOT_DISK_SIZE_GB,
+    ClaimRefused,
+    SharedBoxSlot,
+    SlotRefused,
+    check_owner,
+    check_slot_placement,
+    claim_slot,
+    new_claim,
+    tear_down_slot,
 )
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT, StackLayout
 from agent_env.providers.env_providers.env_provider import (
@@ -130,6 +142,7 @@ _LOG_TAIL_LINES = 30
 _LOG_LINE_CHARS = 300
 # Gathering it may stall with the connection; past this, the deploy raises the error it had.
 _DOWN_SERVICES_TIMEOUT_S = 60.0
+_DOOR_PROBE_TIMEOUT_S = 5
 
 # What Docker says when its address pools hold no subnet for another network, in current and older releases.
 _ADDRESS_POOLS_EXHAUSTED = ("all predefined address pools have been fully subnetted",
@@ -173,21 +186,26 @@ class MCPServerConfig:
         self.networks = (SITES_NETWORK,) if self.website_browser else (ENV_NETWORK,)
 
 
-TEARDOWN_RETRIES = 2
+async def _check_slot_caps(sandbox: VmSandbox, layout: StackLayout, *, cpu: float | None,
+                           memory_mb: int | None) -> SlotLimits:
+    """The caps of slot ``layout``'s cgroup, once they hold the env's own ``cpu`` and ``memory_mb``. Caps below them
+    raise ``SlotRefused``, leaving the slot as it is."""
+    limits = await read_slot_limits(sandbox, layout.slot_index)
+    if (cpu is not None and cpu > limits.cpus) or (memory_mb is not None and memory_mb > limits.memory_mb):
+        raise SlotRefused(f"Can't deploy into slot {layout.compose_project} of {sandbox.sandbox_id}: the env asks for "
+                          f"{cpu} CPUs and {memory_mb} MiB, and the slot is capped at {limits.cpus} CPUs and "
+                          f"{limits.memory_mb} MiB")
+    return limits
 
 
-async def tear_down_slot(sandbox: Sandbox, layout: StackLayout) -> None:
-    """End one slot's stack on a VM other slots share, leaving the VM and every other slot running. Idempotent, so a
-    retry after a dropped connection is safe. Raises for the default stack, or for a sandbox that is not a VM, since
-    only a VM holds slots; raises too if the script fails, so the caller never counts a slot gone that isn't.
-
-    The caller must first cancel or await the slot's own deploy: a ``compose up`` still running can create containers
-    after the script has listed them, and the slot would be counted gone while it still holds its ports."""
-    if not layout.is_slot:
-        raise ValueError("tear_down_slot ends one slot of a shared VM; the default stack ends with its VM")
-    if sandbox.mode != SANDBOX_MODE_VM:
-        raise ValueError(f"slot {layout.compose_project} can only be on a VM, not a {sandbox.mode} sandbox")
-    await sandbox.exec_script(layout.teardown_script, max_retries=TEARDOWN_RETRIES)
+async def _refuse_open_door(sandbox: VmSandbox, port: int) -> None:
+    """Raise unless the door on ``port`` answers a request without the slot's token with 401."""
+    _, status, stderr = await sandbox.exec_with_output(
+        "curl", "-s", "--max-time", str(_DOOR_PROBE_TIMEOUT_S), "-o", "/dev/null", "-w", "%{http_code}",
+        f"http://localhost:{port}{WELL_KNOWN_PATH}")
+    if status.strip() != "401":
+        raise RuntimeError(f"The door of {sandbox.sandbox_id} on port {port} answered a request without its token with "
+                           f"{status.strip() or stderr.strip()!r}, not 401")
 
 
 @dataclass
@@ -328,12 +346,23 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         # Set by _deploy_gateway (external instance) or _build_local_store (local) on deploy, and by _reattach
         self._state_provider: "DatabaseStateProvider | None" = None
         self._state_instance: "EnvStateInstance | None" = None
+        self._slot_claim: str | None = None
 
     @property
     def sandbox(self) -> Sandbox | None:
         return self._sandbox
 
     async def close(self) -> None:
+        """End what this provider deployed. A slot's stack is torn down first, leaving its shared VM and the other slots
+        running; a teardown that fails raises, so the caller keeps the provider for another close. A slot whose claim
+        this provider doesn't know is left as it is, as it may hold a later deploy's stack."""
+        if self._stack_layout.is_slot and self._sandbox is not None:
+            if self._slot_claim is None:
+                logger.warning(f"Slot {self._stack_layout.compose_project} on {self._sandbox.sandbox_id} isn't torn "
+                               f"down: its record names no claim, so it may hold another deploy's stack")
+            else:
+                await tear_down_slot(self._sandbox, self._stack_layout, self._slot_claim)
+            self._sandbox = None
         if self._state_provider is not None and self._state_instance is not None:
             try:
                 await self._state_provider.teardown(self._state_instance)
@@ -782,9 +811,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         artifact_id: str | None = None,
         artifact_version: int | None = None,
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
+        slot: SharedBoxSlot | None = None,
         require_role_tokens: bool = False,
     ) -> DeployedGatewayEnv:
         """A gateway in front of the env, with the state store it acquires (local Postgres by default); returns the record.
+
+        With ``slot``, the stack goes into that slot of a shared box, reattached by its id, on that box's backend. It is
+        refused unless the box's walls are verified and the slot has its capped cgroup. What a caller does when a deploy
+        into a slot fails depends on its error's type (``shared_box_slot``).
 
         A MultiEnv's gateway fronts its MCP servers and websites, a WebsiteEnv's its website, and any other env's its one MCP server.
         ``children`` starts the env's children that run on sandboxes of their own, given the gateway's address where it's
@@ -795,6 +829,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         """
         from agent_env.config import get_config, service_db_env_id
         from agent_env.env.env import Env
+        from agent_env.providers import build_sandbox_provider
         from agent_env.providers.env_state import LOCAL_POSTGRES_STATE_TYPE, acquire_state_for_deploy
 
         fronted = _fronted(env)
@@ -802,25 +837,43 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                         or _segment_problems(fronted)):
             raise ValueError(f"Can't deploy {env.id!r} behind a gateway: {'; '.join(problems)}")
         segments = not env_topology.is_default(fronted.segments)
+        if slot is not None and disk_size_gb != SLOT_DISK_SIZE_GB:
+            raise SlotRefused(f"Can't deploy {env.id!r} into a slot with a {disk_size_gb} GB disk: a slot shares its "
+                              f"box's disk, so only a deploy with the default {SLOT_DISK_SIZE_GB} GB goes into one")
+        if slot is not None and segments:
+            raise SlotRefused(f"Can't deploy {env.id!r} into a slot: a slot has subnets only for the built-in env and "
+                              f"sites segments, not {sorted(env_topology.named_segments(fronted.segments))}")
         if segments:
             def refusal(link: SandboxProvider) -> str | None:
                 problem = self.sandbox_problem(link, websites=bool(fronted.website_configs), segments=True)
                 return f"which {problem}" if problem else None
             sandbox_provider = skip_refusing(sandbox_provider, refusal, what=f"{env.id!r} behind a gateway")
-        state_instance = await acquire_state_for_deploy(
-            env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id, env_state_instance_id=env_state_instance_id,
-        )
-        if state_instance is None or state_instance.state_type == LOCAL_POSTGRES_STATE_TYPE:
-            Env.get(service_db_env_id(get_config()))  # the local store runs from it: check it before any sandbox
-        deployed = await self._launch(
-            sandbox_provider, env.id, state_instance=state_instance, mcp_servers=fronted.mcp_servers,
-            mcp_server_images=fronted.mcp_server_images, website_configs=fronted.website_configs,
-            website_images=fronted.website_images, mcp_server_name=fronted.mcp_server_name, gateway_mode=gateway_mode,
-            ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu, memory_mb=memory_mb, attribution=attribution,
-            children=children, website_browser=fronted.website_browser,
-            control_token=new_control_token(), require_role_tokens=require_role_tokens,
-            topology=fronted.segments,
-        )
+        placement = {}
+        slot_provider = None
+        if slot is not None:
+            sandbox_provider = slot_provider = build_sandbox_provider(slot.sandbox_type)
+        try:
+            if slot is not None:
+                placement = {"existing_sandbox": await slot.box(sandbox_provider), "stack_layout": slot.layout,
+                             "slot_owner": slot.owner}
+            state_instance = await acquire_state_for_deploy(
+                env_state_type=env_state_type, ttl_seconds=ttl_seconds, name_hint=env.id,
+                env_state_instance_id=env_state_instance_id,
+            )
+            if state_instance is None or state_instance.state_type == LOCAL_POSTGRES_STATE_TYPE:
+                Env.get(service_db_env_id(get_config()))  # the local store runs from it: check it before any sandbox
+            deployed = await self._launch(
+                sandbox_provider, env.id, state_instance=state_instance, mcp_servers=fronted.mcp_servers,
+                mcp_server_images=fronted.mcp_server_images, website_configs=fronted.website_configs,
+                website_images=fronted.website_images, mcp_server_name=fronted.mcp_server_name,
+                gateway_mode=gateway_mode, ttl_seconds=ttl_seconds, disk_size_gb=disk_size_gb, cpu=cpu,
+                memory_mb=memory_mb, attribution=attribution, children=children,
+                website_browser=fronted.website_browser, control_token=new_control_token(),
+                require_role_tokens=require_role_tokens, topology=fronted.segments, **placement,
+            )
+        finally:
+            if slot_provider is not None:
+                await slot_provider.close()
         return DeployedGatewayEnv(
             env_id=env.id,
             env_version=env.version,
@@ -840,6 +893,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             control_token=deployed.control_token,
             stack_layout=self._stack_layout.to_record(),
             door_token=deployed.door_token,
+            slot_claim={"box_id": slot.box_id, "claim": self._slot_claim} if slot is not None else None,
         )
 
     async def create_gateway(
@@ -901,6 +955,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         try:
             await _probe_tools(env_id, result)
         except BaseException:  # a cancellation: the probe itself never raises
+            if self._stack_layout.is_slot:
+                await self._tear_down_failed_slot(gateway.get("existing_sandbox"))
             await self._terminate_new_sandbox(
                 earlier_sandbox=earlier_sandbox, existing_sandbox=gateway.get("existing_sandbox"))
             await self.close()
@@ -1019,7 +1075,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 )
             return url
         if layout.is_slot:
-            slot_image_tags = await sandbox.load_slot_images(all_images)
+            slot_image_tags = await sandbox.load_slot_images(all_images, layout)
         else:
             await sandbox.load_docker_images(all_images)
 
@@ -1133,6 +1189,9 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         if not gateway_ready:
             down = await self._down_services(sandbox)
             raise RuntimeError("Gateway did not become ready in time" + (f":\n{down}" if down else ""))
+        if layout.is_slot:
+            await check_slot_placement(sandbox, layout)
+            await _refuse_open_door(sandbox, publish(gateway_port))
 
         # Check container status only on the sidecars the provider actually rendered
         sidecar_names = (
@@ -1700,6 +1759,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         children: "Callable[[Optional[str]], Awaitable[list[ExternalChild]]] | None" = None,
         website_browser: "MCPServerEnv | None | object" = _THE_RUNS,
         stack_layout: StackLayout = DEFAULT_STACK_LAYOUT,
+        slot_owner: str | None = None,
         topology: dict | None = None,
     ) -> DeployedGateway:
         """One gateway deploy on one (unchained) sandbox provider: a VM on one that creates VMs, else a container per
@@ -1707,6 +1767,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
         the sites; by default the run's (``run_website_browser``) when there are websites, which only a VM runs.
 
         ``stack_layout`` places the stack in a VM; the provider keeps it for the commands it later runs on that stack.
+        A slot's is claimed for ``slot_owner``.
         """
         from agent_env.providers.env_state import LocalPostgresStateProvider, build_state_provider
 
@@ -1746,6 +1807,8 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 cpu=cpu, memory_mb=memory_mb, mcp_server_name=mcp_server_name, children=children,
                 control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
+        if stack_layout.is_slot:
+            await self._claim_slot(existing_sandbox, slot_owner, cpu=cpu, memory_mb=memory_mb)
         earlier_sandbox = self._sandbox
         try:
             return await self._deploy_via_vm(
@@ -1757,8 +1820,39 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
                 control_token=control_token, require_role_tokens=require_role_tokens, **deploy_kwargs,
             )
         except BaseException:
+            if stack_layout.is_slot:
+                await self._tear_down_failed_slot(existing_sandbox)
             await self._terminate_new_sandbox(earlier_sandbox=earlier_sandbox, existing_sandbox=existing_sandbox)
             raise
+
+    async def _claim_slot(self, box: VmSandbox, owner: str, *, cpu: float | None, memory_mb: int | None) -> None:
+        """Claim this provider's slot of ``box`` for ``owner`` once its caps hold the env's ``cpu`` and ``memory_mb``.
+        The claim's id is kept before the box is asked, so a claim cancelled or cut off after the box may have granted
+        it is torn down under that id; a claim the box refused leaves the slot, and this provider's claim, as they
+        are."""
+        check_owner(owner)
+        limits = await _check_slot_caps(box, self._stack_layout, cpu=cpu, memory_mb=memory_mb)
+        claim = new_claim()
+        try:
+            await claim_slot(box, self._stack_layout, owner, claim)
+        except ClaimRefused:
+            raise
+        except BaseException:
+            self._slot_claim = claim
+            await self._tear_down_failed_slot(box)
+            raise
+        self._slot_claim = claim
+        logger.info(f"Slot {self._stack_layout.compose_project} on {box.sandbox_id} is claimed by {owner} ({claim}), "
+                    f"capped at {limits}")
+
+    async def _tear_down_failed_slot(self, box: Sandbox) -> None:
+        """Tear down the slot of ``box`` that a deploy which failed or was cancelled claimed, before its handle is
+        dropped: no record names the slot yet. A teardown that fails is logged."""
+        try:
+            await tear_down_slot(box, self._stack_layout, self._slot_claim)
+        except Exception as e:
+            logger.warning(f"Slot {self._stack_layout.compose_project} on {box.sandbox_id} wasn't torn down after its "
+                           f"deploy failed: {e}")
 
     def _sandbox_ids(self, always_name_gateway: bool = False) -> dict[str, str | dict[str, str]]:
         """The containers a container-mode deploy created, in the record's ``sandbox_ids`` shape; ``{}`` on a VM, or only the
@@ -1781,10 +1875,14 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
 
     async def _reattach(self, env: Env, deployed: DeployedEnv) -> Sandbox:
         """A record this provider wrote, reattached: a MultiEnv's through its own rebuild, any other env's as the base reattaches it.
-        Either way the provider takes back the stack layout the record kept, so its commands reach the same stack."""
+        Either way the provider takes back the stack layout and slot claim the record kept, so its commands reach the
+        same stack and its close() tears down only that claim's."""
         from agent_env.env.envs.multi_env import MultiEnv
 
         self._stack_layout = StackLayout.from_record(getattr(deployed, "stack_layout", None))
+        slot_claim = getattr(deployed, "slot_claim", None)
+        claim = slot_claim.get("claim") if isinstance(slot_claim, dict) else None
+        self._slot_claim = claim if self._stack_layout.is_slot and isinstance(claim, str) and claim else None
         if isinstance(env, MultiEnv):
             return await self._reattach_multi_env(deployed)
         return await super()._reattach(env, deployed)

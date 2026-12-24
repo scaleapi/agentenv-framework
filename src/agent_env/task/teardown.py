@@ -24,6 +24,8 @@ from typing import NamedTuple, Optional
 from agent_env.a2a_agent.staging import drain_all, staged_changelogs
 from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
 from agent_env.env.envs._deployment import close_deployed
+from agent_env.providers.env_providers.shared_box_slot import tear_down_slot_of_box
+from agent_env.providers.env_providers.stack_layout import StackLayout
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     build_sandbox_provider,
@@ -58,10 +60,28 @@ _RECORD_ATTEMPTS, _RECORD_BACKOFF_SECONDS = 3, 0.5
 LEFT_UP_KEY = "left_up_sandbox_ids"
 
 
+class RecordedSlot(NamedTuple):
+    """The slot of shared box ``box_id`` one deploy claimed, as ``claim``."""
+
+    layout: StackLayout
+    box_id: str
+    claim: str
+
+
 class RecordedSandbox(NamedTuple):
     sandbox_id: str
     sandbox_type: Optional[str]  # the backend that made it; None leaves it to the slot's configured provider
     slot: str  # "sandbox", "env" or "agent"
+    shared_box_slot: Optional[RecordedSlot] = None
+
+    @property
+    def key(self) -> str:
+        """What ``TORN_DOWN_KEY`` and ``LEFT_UP_KEY`` name it by: its sandbox id, or for a slot of a shared box the id,
+        the slot's compose project and the deploy's claim, as a run takes down the slot, never the box another of its
+        slots may still be on, and a deploy its run made into the slot again is another to take down."""
+        if self.shared_box_slot is None:
+            return self.sandbox_id
+        return f"{self.sandbox_id}#{self.shared_box_slot.layout.compose_project}#{self.shared_box_slot.claim}"
 
 
 @dataclass(frozen=True)
@@ -85,17 +105,19 @@ def recorded_still_up(context: TaskStepContext) -> tuple[RecordedSandbox, ...]:
     """Every sandbox ``context`` records that may still be up: not torn down, or left up by its last teardown."""
     left = set(context.metadata.get(LEFT_UP_KEY) or [])
     return tuple(sandbox for sandbox in recorded_sandboxes(context)
-                 if sandbox in _pending(context, [sandbox]) or sandbox.sandbox_id in left)
+                 if sandbox in _pending(context, [sandbox]) or sandbox.key in left)
 
 
 def recorded_sandboxes(context: TaskStepContext) -> tuple[RecordedSandbox, ...]:
     """Every sandbox ``context`` records, once each, including those a retry rolled back, which only its
     ``retry_resets`` marker still names. An agent placed on another record's sandbox shares its id, so the
-    sandbox is attributed to whichever made it."""
+    sandbox is attributed to whichever made it; on a shared box, to its slots, as the run never ends the box."""
     found: dict[str, RecordedSandbox] = {}
     for sandbox in (*_deployed(context), *_rolled_back(context)):
-        found.setdefault(sandbox.sandbox_id, sandbox)
-    return tuple(found.values())
+        found.setdefault(sandbox.key, sandbox)
+    boxes = {sandbox.sandbox_id for sandbox in found.values() if sandbox.shared_box_slot is not None}
+    return tuple(sandbox for sandbox in found.values()
+                 if sandbox.shared_box_slot is not None or sandbox.sandbox_id not in boxes)
 
 
 async def tear_down_rolled_back(context: TaskStepContext) -> TeardownReport:
@@ -106,7 +128,7 @@ async def tear_down_rolled_back(context: TaskStepContext) -> TeardownReport:
     env is closed and no recording ended first. One that fails to terminate is logged and left to the run's teardown,
     and so is a local one's work folder, which that removes as it does any sandbox torn down before it, so the span waits
     only for the terminates. Never raises but on cancellation."""
-    sandboxes = _pending(context, [*{sandbox.sandbox_id: sandbox for sandbox in _rolled_back(context)}.values()])
+    sandboxes = _pending(context, [*{sandbox.key: sandbox for sandbox in _rolled_back(context)}.values()])
     if not sandboxes:
         return TeardownReport()
     before = set(context.metadata.get(TORN_DOWN_KEY) or [])
@@ -116,7 +138,7 @@ async def tear_down_rolled_back(context: TaskStepContext) -> TeardownReport:
     if context.instance_id and (ids := [i for i in context.metadata.get(TORN_DOWN_KEY) or [] if i not in before]):
         await record_torn_down(context.instance_id, ids)
     logger.info("Rolled back sandboxes terminated: %s; left to the run's teardown: %s",
-                [sandbox.sandbox_id for sandbox in terminated], [sandbox.sandbox_id for sandbox, _ in failed])
+                [sandbox.key for sandbox in terminated], [sandbox.key for sandbox, _ in failed])
     return TeardownReport(tuple(terminated), tuple(failed))
 
 
@@ -124,8 +146,7 @@ def _deployed(context: TaskStepContext) -> list[RecordedSandbox]:
     """The sandboxes ``context``'s deployed sandbox, env and agent records name."""
     found = [RecordedSandbox(sandbox.sandbox_id, sandbox.sandbox_type, "sandbox")
              for sandbox in context.deployed_sandboxes]
-    found += [RecordedSandbox(sandbox_id, sandbox_type, "env")
-              for env in context.deployed_envs for sandbox_id, sandbox_type in env_sandbox_ids(env)]
+    found += [sandbox for env in context.deployed_envs for sandbox in env_records(env)]
     found += [RecordedSandbox(agent.sandbox_id, agent.sandbox_type, "agent")
               for agent in context.deployed_agents if agent.sandbox_id]
     return found
@@ -138,12 +159,46 @@ def _rolled_back(context: TaskStepContext) -> list[RecordedSandbox]:
         gone = reset.get("rolled_back_sandboxes") or {}
         found += [RecordedSandbox(sandbox["sandbox_id"], sandbox["sandbox_type"], "sandbox")
                   for sandbox in gone.get("deployed_sandboxes") or []]
-        found += [RecordedSandbox(sandbox_id, sandbox_type, "env") for env in gone.get("deployed_envs") or []
+        found += [RecordedSandbox(sandbox_id, sandbox_type, "env",
+                                  env_record_slot(env) if sandbox_id == env["sandbox_id"] else None)
+                  for env in gone.get("deployed_envs") or []
                   for sandbox_id, sandbox_type in _sandbox_ids_of(env["sandbox_id"], env["sandbox_type"],
                                                                   env["sandbox_ids"])]
         found += [RecordedSandbox(agent["sandbox_id"], agent["sandbox_type"], "agent")
                   for agent in gone.get("deployed_agents") or []]
     return found
+
+
+def env_records(env: DeployedEnv) -> list[RecordedSandbox]:
+    """The sandboxes one deployed env record names, its own sandbox as the slot it holds when that is a shared box's."""
+    slot = _slot_of(env.env_id, getattr(env, "stack_layout", None), getattr(env, "slot_claim", None))
+    return [RecordedSandbox(sandbox_id, sandbox_type, "env",
+                            slot if sandbox_id == env.sandbox_id else None)
+            for sandbox_id, sandbox_type in env_sandbox_ids(env)]
+
+
+def env_record_slot(record: dict) -> Optional[RecordedSlot]:
+    """The slot of a shared box a stored env record, or a rollback's copy of one, kept (``_slot_of``)."""
+    return _slot_of(record.get("env_id"), record.get("stack_layout"), record.get("slot_claim"))
+
+
+def _slot_of(env_id: Optional[str], stack_layout: object, slot_claim: object) -> Optional[RecordedSlot]:
+    """The slot of a shared box an env record kept, or None. A damaged one, or one without its box and claim, is logged
+    and read as none, so the box's terminate is refused and the sandbox reported still up rather than the teardown
+    failing."""
+    try:
+        layout = StackLayout.from_record(stack_layout)
+    except ValueError as e:
+        logger.warning("teardown: env %s's recorded stack layout can't be read, so its slot isn't released: %s", env_id, e)
+        return None
+    if not layout.is_slot:
+        return None
+    box_id, claim = (slot_claim.get("box_id"), slot_claim.get("claim")) if isinstance(slot_claim, dict) else (None, None)
+    if not (isinstance(box_id, str) and box_id and isinstance(claim, str) and claim):
+        logger.warning("teardown: env %s's slot %s names no shared box and claim, so it isn't released: %r", env_id,
+                       layout.compose_project, slot_claim)
+        return None
+    return RecordedSlot(layout, box_id, claim)
 
 
 def sandbox_ids(record) -> list[str]:
@@ -188,7 +243,7 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
     ``timeout`` seconds, and remove a local one's work folder once it's down. A close that fails is logged: its env's sandboxes are terminated by id regardless, which leaves one the
     close took down as it is. Cancelling it returns what it reached, with the rest in ``left``."""
     pending = _pending(context, sandboxes)
-    up = {sandbox.sandbox_id for sandbox in pending}
+    up = {sandbox.key for sandbox in pending}
     env_ids = [env.env_id for env in envs]
     try:
         executors, _ = await asyncio.gather(
@@ -197,7 +252,7 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
         if executors and context.instance_id:
             await record_usage(context.instance_id, executors)
         await asyncio.gather(*(_close(env, timeout) for env in envs
-                               if any(sandbox_id in up for sandbox_id, _ in env_sandbox_ids(env))))
+                               if any(sandbox.key in up for sandbox in env_records(env))))
         await asyncio.to_thread(register_open_recordings, context, env_ids)
         await asyncio.to_thread(register_open_browser_recordings, context, env_ids)
     except asyncio.CancelledError:
@@ -208,8 +263,8 @@ async def tear_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbo
         await _take_down(context, sandboxes, timeout, terminated, failed)
     except asyncio.CancelledError:
         pass
-    reached = {sandbox.sandbox_id for sandbox in terminated} | {sandbox.sandbox_id for sandbox, _ in failed}
-    return TeardownReport(tuple(terminated), tuple(failed), tuple(s for s in pending if s.sandbox_id not in reached))
+    reached = {sandbox.key for sandbox in terminated} | {sandbox.key for sandbox, _ in failed}
+    return TeardownReport(tuple(terminated), tuple(failed), tuple(s for s in pending if s.key not in reached))
 
 
 async def _take_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox], timeout: float,
@@ -234,7 +289,7 @@ async def _take_down(context: TaskStepContext, sandboxes: Sequence[RecordedSandb
             logger.warning("teardown: %s (%s) was not terminated: %s", sandbox.sandbox_id, kind(sandbox), reason)
             failed.append((sandbox, reason))
             return
-        context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.sandbox_id]
+        context.metadata[TORN_DOWN_KEY] = [*context.metadata.get(TORN_DOWN_KEY, []), sandbox.key]
         if on_this_machine and folders and (why := await _remove_folder(sandbox)):
             failed.append((sandbox, why))
         else:
@@ -247,7 +302,7 @@ def record_teardown(instance_id: str, context: TaskStepContext, report: Teardown
     """Keep on ``instance_id``, where its run's records go, the context its teardown ended with and what that left up
     (``LEFT_UP_KEY``), so ``agent-env task teardown`` finds what's still up, unless a later attempt owns the instance
     (``record_teardown_sync``). Retried, and a write that keeps failing is logged, not raised."""
-    context.metadata[LEFT_UP_KEY] = [sandbox.sandbox_id for sandbox in report.still_up]
+    context.metadata[LEFT_UP_KEY] = [sandbox.key for sandbox in report.still_up]
     for attempt in range(_RECORD_ATTEMPTS):
         try:
             with run_scope(instance_id):
@@ -293,11 +348,15 @@ def env_sandbox_ids(env: DeployedEnv) -> list[tuple[str, Optional[str]]]:
 async def terminate(sandbox: RecordedSandbox) -> bool:
     """Terminate ``sandbox`` and say whether it ran on this machine: by id through the backend that made it, or, for
     a record that doesn't name one, through a live handle, since "not found" from a provider that didn't make the
-    sandbox doesn't mean it's gone."""
+    sandbox doesn't mean it's gone. A shared box isn't the run's to end: its ``shared_box_slot`` is torn down instead,
+    which leaves the box and the other slots running, and a box that is gone or has exited took the slot with it."""
     if sandbox.sandbox_type:
         provider = build_sandbox_provider(sandbox.sandbox_type)
         try:
-            await provider.terminate_sandbox(sandbox.sandbox_id)
+            if (slot := sandbox.shared_box_slot) is not None:
+                await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout, slot.claim)
+            else:
+                await provider.terminate_sandbox(sandbox.sandbox_id)
             return provider.ON_THIS_MACHINE
         finally:
             try:
@@ -305,6 +364,10 @@ async def terminate(sandbox: RecordedSandbox) -> bool:
                     await provider.close()
             except Exception as error:
                 logger.warning("Closing teardown provider %s failed: %s: %s", sandbox.sandbox_type, type(error).__name__, error)
+    if (slot := sandbox.shared_box_slot) is not None:
+        provider = _DEFAULT_PROVIDERS[sandbox.slot]()
+        await tear_down_slot_of_box(provider, sandbox.sandbox_id, slot.box_id, slot.layout, slot.claim)
+        return provider.ON_THIS_MACHINE
     handle = await _DEFAULT_PROVIDERS[sandbox.slot]().get_sandbox(sandbox.sandbox_id)
     await handle.terminate()
     return handle.ON_THIS_MACHINE
@@ -330,7 +393,7 @@ async def _close(deployed: DeployedEnv, timeout: float) -> None:
 
 def _pending(context: TaskStepContext, sandboxes: Sequence[RecordedSandbox]) -> tuple[RecordedSandbox, ...]:
     torn_down = set(context.metadata.get(TORN_DOWN_KEY) or [])
-    return tuple(sandbox for sandbox in sandboxes if sandbox.sandbox_id not in torn_down)
+    return tuple(sandbox for sandbox in sandboxes if sandbox.key not in torn_down)
 
 
 async def _remove_folder(sandbox: RecordedSandbox) -> str | None:

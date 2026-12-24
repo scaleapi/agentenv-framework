@@ -14,7 +14,12 @@ from dataclasses import dataclass
 from agent_env.providers.env_providers.constants import GATEWAY_APP_DIR
 
 SLOT_HOST_PORT_STRIDE = 1000
+SLOT_IMAGE_REPOSITORY = "agentenv-slot-image"
+#: Where a box keeps one directory per slot ever claimed (``claim_dir``).
+CLAIMED_SLOTS_DIR = "/var/lib/agentenv-slots/claimed"
 MAX_PORT = 65535
+_STOP_WAIT_S = 10
+_STOP_POLL_S = 0.2
 _COMPOSE_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SHELL_SAFE_PATH = re.compile(r"/[A-Za-z0-9/_.-]*")
 _DEFAULT_IMPLICIT_PROJECT = posixpath.basename(GATEWAY_APP_DIR)
@@ -92,6 +97,21 @@ class StackLayout:
         )
 
     @property
+    def slot_image_prefix(self) -> str:
+        """What every image tag this slot's loads give begins with, so its teardown finds them and no other slot's."""
+        if not self.is_slot:
+            raise ValueError("only a slot's images are tagged for it")
+        return f"{SLOT_IMAGE_REPOSITORY}/{self.compose_project}-"
+
+    @property
+    def claim_dir(self) -> str:
+        """Where the box keeps this slot's claim: ``owner``, the one booking that may ever deploy into it, and ``lease``,
+        there from a deploy's claim until the slot's teardown has removed everything else (``claim_slot``)."""
+        if not self.is_slot:
+            raise ValueError("only a slot is claimed; the default stack has its VM to itself")
+        return f"{CLAIMED_SLOTS_DIR}/{self.compose_project}"
+
+    @property
     def compose_file(self) -> str:
         return f"{self.app_dir}/docker-compose.yml"
 
@@ -144,21 +164,56 @@ class StackLayout:
 
     @property
     def teardown_script(self) -> str:
+        """``teardown_script_of`` with no claim to check: it tears the slot down whoever holds it now."""
+        return self.teardown_script_of(None)
+
+    def teardown_script_of(self, claim: str | None) -> str:
         """A root shell script that removes this slot's stack and nothing else on the VM: every container, volume and
-        network its compose project labels, then its dir and scratch files. It removes no image, so the tags the
-        slot's images were loaded under (``VmSandbox.load_slot_images``) stay on the VM. Idempotent, and it needs no
-        compose file, so it also clears a slot whose deploy failed before writing one; a network another teardown of
-        the slot removed meanwhile counts as removed. Raises for the default stack, which has the VM to itself and goes
-        with it, and for any layout not made by ``for_slot``: a hand-built project such as ``s1-x`` would have its
-        files caught by ``s1``'s glob."""
+        network its compose project labels, then the image tags its loads gave (``slot_image_prefix``), then its dir and
+        scratch files, and last its claim's lease, so its owner may claim it again. An image another slot also loaded
+        keeps that slot's tag. Idempotent, and it needs no compose file, so it also clears a slot whose deploy failed
+        before writing one; a network or tag another teardown of the slot removed meanwhile counts as removed. Raises
+        for the default stack, which has the VM to itself and goes with it, and for any layout not made by ``for_slot``:
+        a hand-built project such as ``s1-x`` would have its files caught by ``s1``'s glob.
+
+        With ``claim``, it first marks ``claim`` revoked (``revoked_path``), so a claim of it still on its way to the box,
+        such as one whose caller was cancelled, is refused when it arrives rather than granted after this teardown.
+        Then it tears down only that deploy's stack: it takes the lease for the teardown when none is held,
+        so no deploy claims the slot partway through, and when another claim holds the lease it leaves the slot as it
+        is and succeeds, as that claim was only granted once ``claim``'s stack was gone.
+
+        Every teardown, with or without ``claim``, holds the slot's teardown lock (``claim_lock``) from its start until
+        it exits, as ``claim_slot`` does around a claim. So it runs wholly before or wholly after any claim: a claim
+        granted while it waits keeps its lease, and a repeated teardown (a retry while the first still runs) waits for
+        the first to finish rather than ending a stack claimed after it.
+
+        Before it lists anything it kills every process working in ``app_dir``, such as a ``compose up`` of this slot
+        whose caller was cancelled while the command ran on, and waits up to ``_STOP_WAIT_S`` for them to end, so no
+        container is created after the list. A ``compose up`` that reaches the box later can't start, as ``app_dir``
+        is gone by then."""
         if not self.is_slot:
             raise ValueError("only a slot's stack is torn down on its own; the default stack ends with its VM")
         if self.slot_index is None:
             raise ValueError(f"only a layout made by StackLayout.for_slot is torn down, so its dir and scratch glob "
                              f"can't reach another stack's files; got {self}")
         label = shlex.quote(f"label=com.docker.compose.project={self.compose_project}")
+        lease = shlex.quote(f"{self.claim_dir}/lease")
+        if claim is not None:
+            check_claim(claim)
+        locked = [f"mkdir -p {shlex.quote(self.claim_dir)}/revoked", f"exec 9>{shlex.quote(self.claim_lock)}", "flock 9"]
+        held = locked if claim is None else [
+            *locked,
+            f": > {shlex.quote(self.revoked_path(claim))}",
+            f"if mkdir {lease} 2>/dev/null; then printf %s {shlex.quote(claim)} > {lease}/claim",
+            f'elif [ "$(cat {lease}/claim 2>/dev/null)" != {shlex.quote(claim)} ]; then '
+            f'echo "another deploy holds slot {self.compose_project}, so it is left as it is"; exit 0',
+            "fi",
+        ]
         return "\n".join([
             "set -eu",
+            *held,
+            "cd /",
+            *self._stop_script(),
             f"containers=$(docker ps -aq --filter {label})",
             '[ -z "$containers" ] || docker rm -f -v $containers >/dev/null',
             f"volumes=$(docker volume ls -q --filter {label})",
@@ -167,8 +222,43 @@ class StackLayout:
             'for network in $networks; do',
             '  if ! docker network rm "$network" >/dev/null && docker network inspect "$network" >/dev/null 2>&1; then exit 1; fi',
             'done',
+            f"tags=$(docker images --format '{{{{.Repository}}}}:{{{{.Tag}}}}' "
+            f"--filter {shlex.quote(f'reference={self.slot_image_prefix}*')})",
+            'for tag in $tags; do',
+            '  if ! docker rmi "$tag" >/dev/null && docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi',
+            'done',
             f"rm -rf {shlex.quote(self.app_dir)} {shlex.quote(self.scratch_prefix)}*",
+            f"rm -rf {lease}",
         ])
+
+    def _stop_script(self) -> list[str]:
+        """Shell lines that kill every process, other than the script's own shell, whose working dir is ``app_dir``
+        or below it, then wait for them to end. A process that ended has no working dir to read."""
+        app_dir = shlex.quote(self.app_dir)
+        polls = int(_STOP_WAIT_S / _STOP_POLL_S)
+        return [
+            'working() { for proc in /proc/[0-9]*; do',
+            '  [ "${proc#/proc/}" != "$$" ] || continue',
+            '  cwd=$(readlink "$proc/cwd" 2>/dev/null) || continue',
+            f'  case "$cwd" in {app_dir} | {app_dir}/*) printf "%s " "${{proc#/proc/}}";; esac',
+            'done; }',
+            'pids=$(working)',
+            'if [ -n "$pids" ]; then',
+            '  kill -9 $pids 2>/dev/null || true',
+            f'  for _ in $(seq {polls}); do [ -n "$(working)" ] || break; sleep {_STOP_POLL_S}; done',
+            '  if [ -n "$(working)" ]; then echo "processes in the slot dir did not end: $(working)"; exit 1; fi',
+            'fi',
+        ]
+
+    @property
+    def claim_lock(self) -> str:
+        """The file a slot's claims and claim-scoped teardowns lock, one at a time."""
+        return f"{self.claim_dir}/teardown.lock"
+
+    def revoked_path(self, claim: str) -> str:
+        """The marker a teardown under ``claim`` leaves, after which ``claim`` is never granted."""
+        check_claim(claim)
+        return f"{self.claim_dir}/revoked/{claim}"
 
     def scratch_path(self, name: str) -> str:
         return f"{self.scratch_prefix}{name}"
@@ -182,3 +272,10 @@ class StackLayout:
 
 
 DEFAULT_STACK_LAYOUT = StackLayout()
+_CLAIM = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def check_claim(claim: object) -> None:
+    """Raise unless ``claim`` is a claim id a slot's files can be named by: 1 to 64 letters, digits, '_' or '-'."""
+    if not isinstance(claim, str) or not _CLAIM.fullmatch(claim):
+        raise ValueError(f"a slot's claim must be 1 to 64 letters, digits, '_' or '-', got {claim!r}")
