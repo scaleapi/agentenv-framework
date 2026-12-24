@@ -17,6 +17,7 @@ from agent_env.config import set_object_store
 from agent_env.env import legacy_protocol
 from agent_env.env.env import DeployedEnv, DeployedGatewayEnv, DeployedSandboxEnv
 from agent_env.env.gateway.constants import EXT_STATE_URI, GATEWAY_EXTENSIONS, WELL_KNOWN_PATH
+from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.registry import get_task_step_registry
 from agent_env.task_step.task_steps import snapshot_env as snapshot_mod
@@ -932,8 +933,6 @@ async def test_export_service_to_file_refuses_an_object_url_in_another_root(monk
 
 @pytest.mark.asyncio
 async def test_export_service_to_file_refuses_a_look_alike_prefix_in_a_local_store(monkeypatch, tmp_path):
-    from agent_env.store.object_store.local.store import LocalFilesystemObjectStore
-
     store = LocalFilesystemObjectStore(str(tmp_path / "objects"))
     set_object_store(store)
     _serve_filepart_uri(monkeypatch, store.put("agentenv-snapshots-old/gdrive.zip", b"PK\x03\x04"))
