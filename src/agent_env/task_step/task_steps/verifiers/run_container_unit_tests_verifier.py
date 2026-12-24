@@ -521,7 +521,7 @@ class RunContainerUnitTestsVerifierTaskStep(VerifierTaskStep):
         self, config, sandbox_type: Optional[str], extra_env: dict[str, str],
         user_overrides: Optional[dict[str, Any]] = None,
     ) -> dict[str, str]:
-        """The commands' environment: the model endpoint's key and URL, every sandbox provider's container env,
+        """The commands' environment: the model endpoint's key and URL, every contributing sandbox provider's container env,
         ``env_vars`` and this run's ``extra_env``, then the endpoint's headers, its URL as ``sandbox_type``'s
         containers reach it. The key and URL are the run's own (``user_overrides`` ``litellm_api_key`` /
         ``litellm_base_url``, as ``deploy_agent`` takes them; ``judge_litellm_api_key`` / ``judge_litellm_base_url``

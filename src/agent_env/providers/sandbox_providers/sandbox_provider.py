@@ -378,10 +378,11 @@ class SandboxProvider(ABC):
 
     @classmethod
     def effective_network_policy(cls, policy: Optional[NetworkPolicy]) -> NetworkPolicy:
-        """``policy`` with the platform's own hosts unioned in; identity unless it allowlists."""
+        """``policy`` with every contributing platform's hosts and this one's own unioned in; identity unless it
+        allowlists."""
         if policy is None:
             return NetworkPolicy()
-        return policy.with_hosts(all_sandbox_egress_hosts())
+        return policy.with_hosts(dict.fromkeys((*all_sandbox_egress_hosts(), *_egress_hosts_of([cls]))))
 
 
 # --- Provider registry: built-ins + config.toml [sandbox.providers] ---
@@ -585,8 +586,7 @@ def registered_sandbox_provider_classes() -> list[type[SandboxProvider]]:
     """Every registered provider class, de-duplicated, in registry order.
 
     Best-effort: an unbuildable registry or an unloadable provider is skipped
-    rather than raised. These feed *contribution* helpers on deploy paths — a
-    provider nobody is deploying to must not be able to fail a deploy. Genuine
+    rather than raised, so a provider nobody is deploying to cannot fail a deploy. Genuine
     config errors still fail loud wherever a provider is actually built.
     """
     try:
@@ -594,6 +594,23 @@ def registered_sandbox_provider_classes() -> list[type[SandboxProvider]]:
     except Exception:
         logger.warning("Sandbox registry unavailable; no provider reachability contributions", exc_info=True)
         return []
+    return _provider_classes(names)
+
+
+def contributing_sandbox_provider_classes() -> list[type[SandboxProvider]]:
+    """The registered provider classes whose env, headers, hosts and rewrites reach a workload: those of the
+    backends this host builds (``[sandbox] backends``; absent, every one), and none when that list cannot be read."""
+    try:
+        allowed = listed_sandbox_backends()
+        names = [name for name in _get_sandbox_registry() if allowed is None or name in allowed]
+    except Exception:
+        logger.warning("Sandbox registry or [sandbox] backends unreadable; no provider reachability contributions",
+                       exc_info=True)
+        return []
+    return _provider_classes(names)
+
+
+def _provider_classes(names: list[str]) -> list[type[SandboxProvider]]:
     classes: list[type[SandboxProvider]] = []
     for name in names:
         try:
@@ -607,22 +624,22 @@ def registered_sandbox_provider_classes() -> list[type[SandboxProvider]]:
 
 
 def all_sandbox_url_rewrites() -> dict[str, str]:
-    """Union of every registered provider's ``URL_REWRITES``."""
+    """Union of every contributing provider's ``URL_REWRITES``."""
     rewrites: dict[str, str] = {}
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         rewrites.update(cls.URL_REWRITES)
     return rewrites
 
 
 def all_sandbox_container_env() -> dict[str, str]:
-    """Union of every registered provider's resolved ``CONTAINER_ENV``.
+    """Union of every contributing provider's resolved ``CONTAINER_ENV``.
 
     Deliberately provider-agnostic: a workload gets the credentials for every
-    registered platform, because at injection time we do not know which
+    platform this host builds, because at injection time we do not know which
     platform's URLs it will be handed.
     """
     env: dict[str, str] = {}
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         try:
             env.update(_resolve_container_env(cls))
         except Exception:
@@ -631,13 +648,17 @@ def all_sandbox_container_env() -> dict[str, str]:
 
 
 def all_sandbox_egress_hosts() -> tuple[str, ...]:
-    """Every sandbox platform's own hosts, so a restricted workload can still reach its env.
+    """Every contributing platform's own hosts, so a restricted workload can still reach its env.
 
     Provider-agnostic like ``all_sandbox_container_env``: at deploy time we do not know
     which platform's URLs the workload will be handed.
     """
+    return _egress_hosts_of(contributing_sandbox_provider_classes())
+
+
+def _egress_hosts_of(classes: list[type[SandboxProvider]]) -> tuple[str, ...]:
     hosts: list[str] = []
-    for cls in registered_sandbox_provider_classes():
+    for cls in classes:
         hosts += [*cls.URL_REWRITES, *cls.URL_REWRITES.values(), *cls.EGRESS_HOSTS]
     kept: dict[str, None] = {}
     for host in hosts:
@@ -649,13 +670,13 @@ def all_sandbox_egress_hosts() -> tuple[str, ...]:
 
 
 def sandbox_request_headers_for_url(url: str) -> dict[str, str]:
-    """Union of every registered provider's headers for ``url``.
+    """Union of every contributing provider's headers for ``url``.
 
     Each provider's host patterns gate it, so a URL only collects headers
     from the platform that issued it.
     """
     headers: dict[str, str] = {}
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         try:
             if not cls.REQUEST_HEADERS:
                 continue

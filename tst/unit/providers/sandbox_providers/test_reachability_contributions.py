@@ -357,3 +357,62 @@ class _StaticHeaderProvider(SandboxProvider):
 
     async def create_sandbox(self, **kwargs) -> Sandbox:
         raise NotImplementedError
+
+
+def _list_backends(tmp_path, backends: str) -> None:
+    (tmp_path / "config.toml").write_text(f"[sandbox]\nbackends = {backends}\n" + _CF_TOML)
+    reset_config()
+
+
+def test_a_backend_the_host_leaves_out_of_its_list_contributes_nothing_to_a_workload(monkeypatch, tmp_path):
+    monkeypatch.setenv(_CF_ID, "id")
+    monkeypatch.setenv(_CF_SECRET, "secret")
+    assert all_sandbox_container_env() == {_CF_ID: "id", _CF_SECRET: "secret"}
+    assert sandbox_request_headers_for_url(_PLATFORM_MCP_URL)
+    hosts = sandbox_provider.all_sandbox_egress_hosts()
+    assert "gw.internal.platform.test" in hosts and "*.modal.host" in hosts
+
+    _list_backends(tmp_path, '["local"]')
+
+    assert all_sandbox_container_env() == {}
+    assert sandbox_request_headers_for_url(_PLATFORM_MCP_URL) == {}
+    assert sandbox_provider.all_sandbox_egress_hosts() == ()
+    assert sandbox_provider.all_sandbox_url_rewrites() == {}
+    assert sandbox_request_header_names() == ("cf-access-client-id", "cf-access-client-secret")
+
+    _list_backends(tmp_path, '["local", "cf"]')
+
+    assert all_sandbox_container_env() == {_CF_ID: "id", _CF_SECRET: "secret"}
+    assert sandbox_provider.all_sandbox_egress_hosts() == ("gw.internal.platform.test", "gw.external.platform.test")
+
+
+def test_a_backend_list_that_cannot_be_read_contributes_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv(_CF_ID, "id")
+    monkeypatch.setenv(_CF_SECRET, "secret")
+    _list_backends(tmp_path, '"cf"')
+
+    assert all_sandbox_container_env() == {}
+    assert sandbox_request_headers_for_url(_PLATFORM_MCP_URL) == {}
+    assert sandbox_provider.all_sandbox_egress_hosts() == ()
+    assert sandbox_provider.all_sandbox_url_rewrites() == {}
+
+
+def test_a_provider_registered_under_two_names_contributes_when_either_is_listed(monkeypatch, tmp_path):
+    monkeypatch.setenv(_CF_ID, "id")
+    monkeypatch.setenv(_CF_SECRET, "secret")
+    (tmp_path / "config.toml").write_text(
+        '[sandbox]\nbackends = ["cf2"]\n' + _CF_TOML + _CF_TOML.replace("providers.cf]", "providers.cf2]"))
+    reset_config()
+
+    assert all_sandbox_container_env() == {_CF_ID: "id", _CF_SECRET: "secret"}
+
+
+def test_a_provider_the_list_leaves_out_still_adds_its_own_hosts_to_the_sandboxes_it_runs(tmp_path):
+    from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
+
+    _list_backends(tmp_path, '["local"]')
+    policy = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("example.com",))
+
+    assert _CfProvider.effective_network_policy(policy).allow_hosts == (
+        "example.com", "gw.internal.platform.test", "gw.external.platform.test")
+    assert LocalSandboxProvider.effective_network_policy(policy).allow_hosts == ("example.com",)
