@@ -187,6 +187,23 @@ def test_teardown_still_reaches_a_sandbox_that_a_backend_outside_the_list_made(m
     assert gone == ["b"]
 
 
+def test_without_a_list_a_backend_this_host_cannot_build_is_not_a_records_backend(monkeypatch, tmp_path):
+    from agent_env.task import teardown
+
+    cfg = _write_config(tmp_path, f"""
+        [sandbox.providers.custom_test]
+        impl = "{_HERE}:_RecordingProvider"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    def unbuildable(self, **config):
+        raise ConfigError("no credentials")
+
+    monkeypatch.setattr(_RecordingProvider, "__init__", unbuildable)
+
+    assert teardown._sandbox_ids_of("a", "local", {"custom_test": "b"}) == [("a", "local"), ("b", "local")]
+
+
 @pytest.mark.parametrize("value", ['"local"', "3", '["local", 3]'])
 def test_a_backend_list_that_is_not_a_list_of_names_is_a_config_error(monkeypatch, tmp_path, value):
     cfg = _write_config(tmp_path, f"""

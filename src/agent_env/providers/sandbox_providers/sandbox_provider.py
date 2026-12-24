@@ -39,6 +39,10 @@ class SandboxProviderTypeError(ConfigError):
     """A config-registered provider produced a Sandbox whose ``.type`` != its ``[sandbox.providers.<name>]`` key."""
 
 
+class SandboxBackendNotListed(ValueError):
+    """A registered backend that ``[sandbox] backends`` leaves out."""
+
+
 class SandboxNotFoundError(LookupError):
     """The requested sandbox no longer exists; cleanup may treat it as already done."""
 
@@ -771,8 +775,6 @@ def _build_sandbox_provider_from_section(name: str, section: dict) -> SandboxPro
 
 
 def _allowed_backends() -> Optional[list[str]]:
-    """``[sandbox] backends``: the backends this host builds, for its own defaults and for the ones a task, an
-    environment or a run names. None, any registered one, when the host sets no list."""
     return runtime.validated_sandbox_section(_sandbox_config()).get("backends")
 
 
@@ -793,7 +795,9 @@ def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxP
     allowed = None if to_terminate else _allowed_backends()
     for n in names:
         if allowed is not None and n not in allowed:
-            raise ValueError(f"Sandbox backend {n!r} is not in [sandbox] backends, the ones this host runs")
+            raise SandboxBackendNotListed(
+                f"Sandbox backend {n!r} is not in [sandbox] backends, the ones this host runs"
+            )
     providers = [_build_sandbox_provider_from_section(n, registry[n]) for n in names]
     if len(providers) == 1:
         return providers[0]

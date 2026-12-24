@@ -26,7 +26,7 @@ from agent_env.env.env import DeployedEnv, DeployedSandboxEnv, Env
 from agent_env.env.envs._deployment import close_deployed
 from agent_env.providers.sandbox_providers.local_docker.provider import remove_local_work_dir
 from agent_env.providers.sandbox_providers.sandbox_provider import (
-    _sandbox_provider_class,
+    SandboxBackendNotListed,
     build_sandbox_provider,
     get_agent_sandbox_provider,
     get_env_sandbox_provider,
@@ -367,7 +367,9 @@ def env_record_ids(
 
 def _is_backend(name: str) -> bool:
     try:
-        _sandbox_provider_class(name)
+        build_sandbox_provider(name)
+    except SandboxBackendNotListed:
+        return True
     except Exception:
         return False
     return True
