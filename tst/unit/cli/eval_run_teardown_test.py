@@ -1,5 +1,6 @@
-"""``agent-env eval run``'s runs, through the configured runner (here ``LocalRunner``): a first Ctrl-C cancels the
-running ones, which are torn down, and lets a teardown already under way finish."""
+"""``agent-env eval run``'s runs, on the eval engine through the configured runner (here ``LocalRunner``): a first
+Ctrl-C cancels the running ones, which are torn down, lets a teardown already under way finish, and leaves the
+instance interrupted."""
 
 import asyncio
 import logging
@@ -9,7 +10,8 @@ import types
 import pytest
 from click.testing import CliRunner
 
-from agent_env.cli import cli, submitted_runs
+from agent_env.cli import cli
+from agent_env.eval.engine import EvalDriver
 from agent_env.eval import Eval
 from agent_env.task import Task, teardown
 from agent_env.task_step.context import DeployedSandbox
@@ -59,7 +61,7 @@ def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_an
             return _Sandbox(sandbox_id)
 
     monkeypatch.setattr(teardown, "build_sandbox_provider", lambda name: _Provider())
-    monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(EvalDriver, "POLL_SECONDS", 0.02)
     logging.disable(logging.CRITICAL)
     try:
         result = CliRunner().invoke(cli, ["eval", "run", "--id", "e"])
@@ -68,6 +70,6 @@ def test_ctrl_c_cancels_the_running_runs_lets_a_finished_ones_teardown_finish_an
 
     assert result.exit_code == 130, result.output
     assert sorted(terminated) == ["sb-done", "sb-slow"]
-    assert "Cancelling the runs (Ctrl-C again to stop waiting for them)" in result.output
-    assert "  [done] completed" in result.output
-    assert "  [slow] CANCELED" in result.output
+    assert "Cancelling the runs in flight (Ctrl-C again to stop waiting for them)" in result.output
+    assert "  [slow] cancelled" in result.output
+    assert "· interrupted" in result.output

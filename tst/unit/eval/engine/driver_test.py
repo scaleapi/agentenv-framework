@@ -54,6 +54,7 @@ async def test_the_instance_is_recorded_planning_before_its_first_submit_runs_an
     run, _ = await drive(request(task("tasks/a"), task("tasks/b"), k=2), runner, watch)
 
     assert seen[0] == (EventKind.CREATED, "planning") and seen[-1] == (EventKind.RELEASED, "finished")
+    assert get_eval_instance(run.instance_id).error is None
     assert {r.instance_status for r in runner.submitted} == {"running"} and len(runner.submitted) == 4
     stored = get_eval_instance(run.instance_id)
     assert run.status is EvalInstanceStatus.FINISHED and stored.driver is None
@@ -312,6 +313,7 @@ async def test_a_driver_that_fails_cancels_its_runs_in_flight_and_releases_the_i
     with pytest.raises(RuntimeError, match="the runner is down"):
         await driver.run()
     assert (runner.cancelled, get_eval_instance(driver.instance_id).status) == (["fake-1"], "interrupted")
+    assert get_eval_instance(driver.instance_id).error == {"type": "RuntimeError", "message": "the runner is down"}
     assert [str(s.state) for s in get_slots(driver.instance_id)] == ["cancelled", "planned"]
 
 

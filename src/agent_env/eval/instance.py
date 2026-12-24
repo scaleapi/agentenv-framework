@@ -214,7 +214,8 @@ class EvalInstance:
     slots; it is final once no driver holds the instance, since a driver writes it last as it releases the lease.
     ``intent_lock`` is what every run of it was planned with, written with it before its first run
     (``agent_env.eval.resolve``); each slot carries its own task's part. ``status`` keeps a value this version doesn't know as the string stored, as ``Attempt.state`` and
-    ``EvalSource.kind`` do."""
+    ``EvalSource.kind`` do. ``error`` is what stopped a driver that failed, its ``type`` and ``message``, written as it
+    released the instance; None for an instance that ended any other way."""
 
     id: str
     source: EvalSource
@@ -226,6 +227,7 @@ class EvalInstance:
     driver_epoch: int = 0
     summary: Optional[dict[str, Any]] = None
     intent_lock: Optional[IntentLock] = None
+    error: Optional[dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         self.status = _known(EvalInstanceStatus, self.status)
@@ -262,6 +264,7 @@ class EvalInstance:
             "driver_epoch": self.driver_epoch,
             "summary": self.summary,
             "intent_lock": self.intent_lock.to_dict() if self.intent_lock else None,
+            "error": self.error,
         }
 
     @classmethod
@@ -277,6 +280,7 @@ class EvalInstance:
             driver_epoch=data.get("driver_epoch", 0),
             summary=data.get("summary"),
             intent_lock=IntentLock.from_dict(data["intent_lock"]) if data.get("intent_lock") else None,
+            error=data.get("error"),
         )
 
 
