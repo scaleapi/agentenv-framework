@@ -211,9 +211,7 @@ class TaskStep(ABC):
         Records what each reference read, never its value, under ``metadata["templates"][<step id>]``. Raises one
         ``TemplateError`` naming every reference that can't resolve."""
         resolved = copy.deepcopy(self.run_fields(context))
-        referenceable = get_config().env_referenceable
-        environ = {name: value for name, value in os.environ.items() if referenceable(name)}
-        if read := resolve_fields(self, resolved, environ):
+        if read := resolve_fields(self, resolved, get_config().referenceable_env(os.environ)):
             context.metadata.setdefault("templates", {})[self.id] = read
         return resolved
 

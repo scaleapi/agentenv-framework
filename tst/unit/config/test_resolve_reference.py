@@ -100,7 +100,7 @@ def test_the_local_store_reads_no_variable_the_list_leaves_out(tmp_path, monkeyp
         config.set_secret_store(LocalSecretStore({"in_file": "file-value"}))
         assert config.resolve_reference("secret:PER_RUN_KEY") == "sk-from-env"
         assert config.resolve_reference("secret:in_file") == "file-value"
-        with pytest.raises(ConfigError) as failure:
+        with pytest.raises(ConfigError, match="secret:HOST_ONLY is a secret the secret store does not let") as failure:
             config.resolve_reference("secret:HOST_ONLY")
         assert "host-value" not in str(failure.value)
         assert config.resolve_reference("secret:HOST_ONLY", trusted=True) == "host-value"
@@ -145,7 +145,7 @@ def test_a_secret_list_limits_secrets_as_the_env_list_limits_variables(tmp_path,
         config = get_config()
         config.set_secret_store(LocalSecretStore({"run_key": "sk-run", "other": "host-secret"}, use_env=False))
         assert config.resolve_reference("secret:run_key") == "sk-run"
-        with pytest.raises(ConfigError, match="secret:other"):
+        with pytest.raises(ConfigError, match=r"secret:other is not in \[references\] secret"):
             config.resolve_reference("secret:other")
         assert config.resolve_reference("secret:other", trusted=True) == "host-secret"
     finally:
