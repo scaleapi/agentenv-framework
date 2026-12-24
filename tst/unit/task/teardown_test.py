@@ -74,7 +74,7 @@ async def test_owned_teardown_provider_is_closed(monkeypatch, failure, close_fai
 
     provider.close = AsyncMock(side_effect=(stalled_close if close_failure == "stall" else
                                RuntimeError("client close failed") if close_failure else None))
-    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _: provider)
+    monkeypatch.setattr(teardown, "build_sandbox_provider", lambda _, **__: provider)
     monkeypatch.setattr(teardown, "PROVIDER_CLOSE_TIMEOUT_SECONDS", 0.01)
     operation = teardown.terminate(RecordedSandbox("box", "vercel", "env"))
     if failure:
@@ -89,7 +89,7 @@ async def test_owned_teardown_provider_is_closed(monkeypatch, failure, close_fai
 def terminated(monkeypatch):
     log = _Log()
 
-    def build(name):
+    def build(name, **_):
         if name not in {"modal", "modal_vm"}:
             raise ValueError(f"unknown backend {name}")
         return _FakeProvider(name, log)

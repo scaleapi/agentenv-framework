@@ -13,6 +13,7 @@ secret   = "local"   # process env vars, or an optional flat YAML file
 [sandbox]
 default       = "local"   # envs run as containers on the host Docker daemon
 agent_default = "local"   # agents too
+# backends    = ["local"] # the only backends this host deploys to, its defaults included (teardown still reaches others); absent, any registered one
 
 # A Modal provider for envs that read restricted data (e.g. HealthVerity): a Modal Restricted Environment whose only
 # Contributor is a service user, a dedicated App name, Modal OIDC identity tokens for envs that ask

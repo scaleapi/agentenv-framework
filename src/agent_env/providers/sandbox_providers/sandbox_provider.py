@@ -39,6 +39,10 @@ class SandboxProviderTypeError(ConfigError):
     """A config-registered provider produced a Sandbox whose ``.type`` != its ``[sandbox.providers.<name>]`` key."""
 
 
+class SandboxBackendNotListed(ValueError):
+    """A registered backend that ``[sandbox] backends`` leaves out."""
+
+
 class SandboxNotFoundError(LookupError):
     """The requested sandbox no longer exists; cleanup may treat it as already done."""
 
@@ -770,10 +774,17 @@ def _build_sandbox_provider_from_section(name: str, section: dict) -> SandboxPro
     return _install_sandbox_type_guard(provider, name)
 
 
-def build_sandbox_provider(spec: str) -> SandboxProvider:
+def listed_sandbox_backends() -> Optional[list[str]]:
+    """``[sandbox] backends``, or None when the host lists none; ConfigError for a value that is no list of names."""
+    return runtime.validated_sandbox_section(_sandbox_config()).get("backends")
+
+
+def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxProvider:
     """Build a provider (or a comma-separated fallback chain) from backend names,
-    resolved through the open registry (built-ins + config.toml [sandbox.providers])."""
+    resolved through the open registry (built-ins + config.toml [sandbox.providers]).
+    ``to_terminate`` builds one ``[sandbox] backends`` leaves out, to take down a sandbox it made earlier."""
     registry = _get_sandbox_registry()
+    allowed = listed_sandbox_backends()
     names = spec_links(spec)
     if not names:
         raise ValueError("sandbox spec must include at least one backend")
@@ -782,6 +793,11 @@ def build_sandbox_provider(spec: str) -> SandboxProvider:
             raise ValueError(
                 f"Unknown sandbox backend: {n!r}{_registration.failure_note(_registration.SANDBOX_PROVIDERS, n)} "
                 f"(expected one of {sorted(registry)})"
+            )
+    for n in names:
+        if allowed is not None and n not in allowed and not to_terminate:
+            raise SandboxBackendNotListed(
+                f"Sandbox backend {n!r} is not in [sandbox] backends, the ones this host runs"
             )
     providers = [_build_sandbox_provider_from_section(n, registry[n]) for n in names]
     if len(providers) == 1:

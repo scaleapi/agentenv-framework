@@ -469,13 +469,24 @@ def test_a_file_section_reports_what_the_file_set(tmp_path, monkeypatch):
     from agent_env.cli.config import as_dict, render
 
     path = tmp_path / "config.toml"
-    path.write_text('[sandbox]\ndefault = "local"\nagent_default = "local,modal"\n')
+    path.write_text('[sandbox]\ndefault = "local"\nagent_default = "local,modal"\nbackends = ["local", "modal"]\n')
     monkeypatch.setenv("AGENT_ENV_CONFIG", str(path))
 
     report = describe_config()
     assert "default=local" in render(report)
+    assert "does not read" not in render(report)
     sandbox = next(s for s in as_dict(report)["sections"] if s["name"] == "sandbox")
-    assert sandbox["value"] == {"default": "local", "agent_default": "local,modal"}
+    assert sandbox["value"] == {"default": "local", "agent_default": "local,modal", "backends": ["local", "modal"]}
+
+
+def test_a_backend_list_the_builder_would_refuse_is_flagged_by_the_report(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[sandbox]\nbackends = "local"\n')
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(path))
+
+    sandbox = _sections(describe_config())["sandbox"]
+    assert sandbox.value is None
+    assert "must be a list of backend names" in sandbox.error
 
 
 def test_an_agents_table_the_reader_would_refuse_is_flagged_by_the_report(tmp_path, monkeypatch):
