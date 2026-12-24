@@ -2,8 +2,8 @@
 
 ## Implementing `signed_fetch_url`
 
-`load_artifact` asks the configured store for a URL to download in place of each URL a task names. It passes the URL as written, whatever its
-scheme, so return None for a scheme the store does not sign.
+`load_artifact` asks the configured store for a URL to download in place of each URL a task names. It passes the
+URL as written, whatever its scheme, so return None for a scheme the store does not sign.
 
 - **Who asks.** A task author or a run's `urls` override chooses the URL, and the store signs with its own identity
   without knowing who that is. Sign only what every task author may read. `task_instance_id` is the run asking,
@@ -18,5 +18,6 @@ scheme, so return None for a scheme the store does not sign.
 - **Threads and time.** The step calls the method from several threads at once and waits for it, so bound the call
   and retry inside as the store needs. The step does not retry it.
 - **Failure.** When the method raises, or the URL it returns does not download, the step fetches the URL as written
-  once. A failure anywhere in a sandbox's own download call counts, also a copy that call makes after the download. The sandbox spends its own
-  retries on the signed URL first, so a signed URL that cannot load delays the load by that long.
+  once. A failure anywhere in a sandbox's own download call counts, also a copy that call makes after the download.
+  The sandbox spends its own retries on the signed URL first, so a signed URL that cannot load delays the load by
+  that long.
