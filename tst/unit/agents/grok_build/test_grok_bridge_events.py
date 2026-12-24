@@ -143,3 +143,26 @@ def test_a_foreground_sub_agents_events_are_neither_root_responses_nor_the_answe
     result, _ = _parse(events)
 
     assert result.response == "There are 21." and result.responses == 2 and result.tool_call_count == 2
+
+
+# The events of a background monitor, as the CLI printed them in a run that waited 25 minutes for a reply.
+MONITOR = [{"type": "tool_call", "toolCallId": "m-1", "title": "monitor", "kind": "monitor", "status": "pending",
+            "toolName": "monitor", "rawInput": {"command": "sleep 1500 && echo CHECK", "timeout_ms": 1800000}},
+           {"type": "tool_call_update", "toolCallId": "m-1", "status": None, "content": [], "rawOutput": None},
+           {"type": "tool_call_update", "toolCallId": "m-1", "status": "completed", "content": [],
+            "rawOutput": {"type": "Monitor", "taskId": "t-1", "timeoutMs": 1800000, "persistent": False}}]
+
+
+def test_a_background_monitor_lets_the_cli_stay_quiet_until_it_times_out(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(grok_bridge.time, "monotonic", lambda: now[0])
+    parser = grok_bridge.EventParser(None, "minted")
+    assert parser.quiet_s() == grok_bridge._INACTIVITY_TIMEOUT_S
+
+    for event in MONITOR:
+        parser.on_line(json.dumps(event))
+
+    assert not parser.tools_running()
+    assert parser.quiet_s() == 1800 + grok_bridge._INACTIVITY_TIMEOUT_S
+    now[0] += 1800 + 5
+    assert parser.quiet_s() == grok_bridge._INACTIVITY_TIMEOUT_S
