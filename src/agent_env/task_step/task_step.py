@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 
+from agent_env.config import get_config
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.templates import TemplateKind, check_declarations, resolve_fields
 from agent_env.entity.refs import EntityRef
@@ -210,7 +211,9 @@ class TaskStep(ABC):
         Records what each reference read, never its value, under ``metadata["templates"][<step id>]``. Raises one
         ``TemplateError`` naming every reference that can't resolve."""
         resolved = copy.deepcopy(self.run_fields(context))
-        if read := resolve_fields(self, resolved, os.environ):
+        referenceable = get_config().env_referenceable
+        environ = {name: value for name, value in os.environ.items() if referenceable(name)}
+        if read := resolve_fields(self, resolved, environ):
             context.metadata.setdefault("templates", {})[self.id] = read
         return resolved
 

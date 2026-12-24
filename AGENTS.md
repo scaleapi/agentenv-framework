@@ -545,7 +545,8 @@ orchestrators call it the same way. What callers rely on:
   reference may name: `[references] env` lists the variables and `[references] secret` the secrets (each
   absent, any), and the secret store answers `referenceable(name)` for a secret as well. A store allows every
   name it holds unless it overrides that; the local store refuses a name it reads from a variable `env` leaves
-  out. A step's `model_params` resolve under the same limits. A reference in the host's own config is
+  out. A step's `model_params` resolve under the same limits, and a
+  step template's `${env:NAME}` reads only the variables `env` allows. A reference in the host's own config is
   resolved with `trusted=True`.
 - A run is resumable: pass a previously persisted `context`, a `start_step` and the existing
   `instance_id`; completed steps are seeded as SUCCESS.
