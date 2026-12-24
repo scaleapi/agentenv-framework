@@ -594,6 +594,22 @@ def registered_sandbox_provider_classes() -> list[type[SandboxProvider]]:
     except Exception:
         logger.warning("Sandbox registry unavailable; no provider reachability contributions", exc_info=True)
         return []
+    return _provider_classes(names)
+
+
+def contributing_sandbox_provider_classes() -> list[type[SandboxProvider]]:
+    """The registered provider classes whose env, headers, hosts and rewrites reach a workload: those of the
+    backends this host builds (``[sandbox] backends``; absent, every one), and none when that list cannot be read."""
+    try:
+        allowed = listed_sandbox_backends()
+        names = [name for name in _get_sandbox_registry() if allowed is None or name in allowed]
+    except Exception:
+        logger.warning("Sandbox registry unavailable; no provider reachability contributions", exc_info=True)
+        return []
+    return _provider_classes(names)
+
+
+def _provider_classes(names: list[str]) -> list[type[SandboxProvider]]:
     classes: list[type[SandboxProvider]] = []
     for name in names:
         try:
@@ -607,22 +623,22 @@ def registered_sandbox_provider_classes() -> list[type[SandboxProvider]]:
 
 
 def all_sandbox_url_rewrites() -> dict[str, str]:
-    """Union of every registered provider's ``URL_REWRITES``."""
+    """Union of every contributing provider's ``URL_REWRITES``."""
     rewrites: dict[str, str] = {}
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         rewrites.update(cls.URL_REWRITES)
     return rewrites
 
 
 def all_sandbox_container_env() -> dict[str, str]:
-    """Union of every registered provider's resolved ``CONTAINER_ENV``.
+    """Union of every contributing provider's resolved ``CONTAINER_ENV``.
 
     Deliberately provider-agnostic: a workload gets the credentials for every
-    registered platform, because at injection time we do not know which
+    platform this host builds, because at injection time we do not know which
     platform's URLs it will be handed.
     """
     env: dict[str, str] = {}
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         try:
             env.update(_resolve_container_env(cls))
         except Exception:
@@ -637,7 +653,7 @@ def all_sandbox_egress_hosts() -> tuple[str, ...]:
     which platform's URLs the workload will be handed.
     """
     hosts: list[str] = []
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         hosts += [*cls.URL_REWRITES, *cls.URL_REWRITES.values(), *cls.EGRESS_HOSTS]
     kept: dict[str, None] = {}
     for host in hosts:
@@ -649,13 +665,13 @@ def all_sandbox_egress_hosts() -> tuple[str, ...]:
 
 
 def sandbox_request_headers_for_url(url: str) -> dict[str, str]:
-    """Union of every registered provider's headers for ``url``.
+    """Union of every contributing provider's headers for ``url``.
 
     Each provider's host patterns gate it, so a URL only collects headers
     from the platform that issued it.
     """
     headers: dict[str, str] = {}
-    for cls in registered_sandbox_provider_classes():
+    for cls in contributing_sandbox_provider_classes():
         try:
             if not cls.REQUEST_HEADERS:
                 continue

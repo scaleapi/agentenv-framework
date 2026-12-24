@@ -74,7 +74,7 @@ def test_a_bare_star_is_dropped_rather_than_defeating_the_allowlist(monkeypatch)
         async def create_sandbox(self, **kwargs):  # pragma: no cover
             raise NotImplementedError
 
-    monkeypatch.setattr(sp, "registered_sandbox_provider_classes", lambda: [_Star])
+    monkeypatch.setattr(sp, "contributing_sandbox_provider_classes", lambda: [_Star])
     hosts = all_sandbox_egress_hosts()
     assert "*" not in hosts
     assert "real.com" in hosts
