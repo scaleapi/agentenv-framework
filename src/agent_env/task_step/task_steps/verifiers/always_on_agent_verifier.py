@@ -4,7 +4,8 @@ The judge's prompt holds what the user saw and the run's context: the user's cha
 conversation), the trigger log, and the run wake by wake with the app changes each made (``render_for_judge``). With
 use_trajectory, an agent judge also gets every tool call of every wake, staged in its sandbox as files it searches
 (``always_on_staging``): one file per wake with one event per line, matched to its wake by the run's timeline, an
-index, every event in one file and the trigger firings. A direct judge never gets the trajectories, so the task is
+index, every event in one file and the trigger firings; the run wake by wake then names the wake file that holds the
+changes or wakes it leaves out. A direct judge never gets the trajectories, so the task is
 refused when it loads with use_trajectory and a direct judge, an output format that cites per-criterion screenshots,
 or grade_up_to_turn (the conversation's turns are not the run's wakes); a run whose overrides ask for either is
 refused when the verifier runs. Unlike rubrics_verifier, its judge has 2,400 s and 400 turns per call by default, a
@@ -70,6 +71,7 @@ from agent_env.task_step.task_steps.always_on import (
     ended_on_infra_failure,
     render_for_judge,
     stored_timeline,
+    unreadable_run,
 )
 from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, ended_on_agent_failure
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
@@ -82,6 +84,8 @@ from agent_env.task_step.task_steps.verifiers.always_on_staging import (
     StagedRun,
     judge_reads,
     stage_run,
+    wake_file,
+    wake_width,
 )
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import (
     JudgeOutputFormat,
@@ -244,6 +248,24 @@ class _ContextLoss:
 
 
 _CONTEXT_LOSS_RUN: ContextVar[Optional[_ContextLoss]] = ContextVar("always_on_context_loss_run", default=None)
+# Where the run being graded is staged in its judge's sandbox: chosen before its prompt is built, so the run wake by
+# wake can name its files, and shared by each sample's judge, each in a sandbox of its own.
+_STAGED_AT: ContextVar[Optional[str]] = ContextVar("always_on_staged_at", default=None)
+# The run's stored timeline, by its url, read once per graded run: its prompt and each sample's staging see the same
+# timeline, or the same failure, so the wake files the prompt names are the ones staged.
+_TIMELINES: ContextVar[Optional[dict[str, "asyncio.Future[list[dict]]"]]] = ContextVar("always_on_timelines",
+                                                                                       default=None)
+
+
+async def _stored_timeline(record: dict) -> list[dict]:
+    """``stored_timeline``, read once per graded run (``_TIMELINES``): a later call gets the first read's timeline, or
+    its error."""
+    reads, url = _TIMELINES.get(), record.get("object_url")
+    if reads is None or not url:
+        return await asyncio.to_thread(stored_timeline, record)
+    if url not in reads:
+        reads[url] = asyncio.ensure_future(asyncio.to_thread(stored_timeline, record))
+    return await asyncio.shield(reads[url])
 
 
 class UngradableRunError(RuntimeError):
@@ -374,9 +396,13 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                                "use_agent_judge=False would grade without the wakes it was set to read.")
         loss = _ContextLoss()
         token = _CONTEXT_LOSS_RUN.set(loss)
+        staged_at = _STAGED_AT.set(f"{STAGING_DIR}/{uuid.uuid4().hex[:12]}")
+        reads = _TIMELINES.set({})
         try:
             verdict = await super()._judged(context)
         finally:
+            _TIMELINES.reset(reads)
+            _STAGED_AT.reset(staged_at)
             _CONTEXT_LOSS_RUN.reset(token)
         output = dict(verdict.output)
         if "trajectory_staging" in output:
@@ -482,8 +508,18 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         return record
 
     async def judge_prompt_sections(self, context: TaskStepContext, prompt_response: PromptResponse) -> list[str]:
-        """The run wake by wake, from the always_on step's record of it."""
-        return [await asyncio.to_thread(render_for_judge, self._record(context, prompt_response))]
+        """The run wake by wake, from the always_on step's record of it. With use_trajectory, a run staged from its
+        stored timeline has the lines that leave changes or wakes out name the wake file that holds them."""
+        record = self._record(context, prompt_response)
+        try:
+            timeline = await _stored_timeline(record)
+        except Exception as e:
+            return [unreadable_run(e)]  # and its staging, reading the same failure, stages it by position
+        root = _STAGED_AT.get()
+        staged = bool(self.use_trajectory and root and record.get("object_url"))  # else staged by position, or not
+        return [await asyncio.to_thread(
+            render_for_judge, record, (lambda n, last: f"{root}/{wake_file(n, wake_width(last))}") if staged else None,
+            timeline)]
 
     async def stage_trajectory(self, context: TaskStepContext, prompt_response: PromptResponse,
                                run_context: Optional[Run], sandbox: Any,
@@ -501,7 +537,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
                            "instead", self.verifier_id)
         else:
             try:
-                timeline = await asyncio.to_thread(stored_timeline, record)
+                timeline = await _stored_timeline(record)
             except Exception as e:
                 logger.warning("Verifier '%s': the always_on run's timeline could not be read (%s: %s); its turns are "
                                "staged by position instead", self.verifier_id, type(e).__name__, e)
@@ -526,7 +562,7 @@ class AlwaysOnAgentVerifier(RubricsVerifierTaskStep):
         asked = _harness_read(staged.record) and self.output_format in _CONTEXT_LOSS_FORMATS
         if (loss := _CONTEXT_LOSS_RUN.get()) is not None:
             loss.asked = asked
-        path = f"{STAGING_DIR}/{uuid.uuid4().hex[:12]}"
+        path = _STAGED_AT.get() or f"{STAGING_DIR}/{uuid.uuid4().hex[:12]}"
         await self._write_files(sandbox, {f"{path}/{name}": text for name, text in staged.files.items()}, container)
         self._log_staging(staged)
         if (judge := judge_usage.current()) is not None:

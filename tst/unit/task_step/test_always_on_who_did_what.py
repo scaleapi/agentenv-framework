@@ -50,7 +50,7 @@ async def test_each_app_change_says_who_made_it_and_the_agent_s_carry_their_wake
                  executors={"host": rig.contact("host", seconds=0, reply=host_accepts)})
 
     def website_edit(rig, n):
-        rig.app_write("listings", "price 40 -> 45", role=None)  # through a site the gateway didn't serve
+        rig.app_write("listings", "price 40 -> 45", role=None)  # a write no call accounts for
         rig.alert("Craftweb: a listing changed", channel="Craftweb")
 
     rig.triggers({"id": "site", "when": {"type": "time", "at": "2026-11-09T16:00:00Z"},
