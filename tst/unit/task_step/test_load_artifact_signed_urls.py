@@ -480,6 +480,104 @@ async def test_the_store_is_told_which_run_asks_and_is_built_off_the_event_loop(
     assert built_on_main == [False]
 
 
+_SIGNATURE_SHAPES = [
+    "Max retries exceeded with url: /private/report.pdf?signature=abc",
+    "failed curl 'https://files.example/private/report.pdf%3Fsignature=abc'",
+    "failed params={'signature': 'abc'}",
+    "https:\\/\\/files.example\\/private\\/report.pdf?signature=abc",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", _SIGNATURE_SHAPES)
+async def test_an_error_that_holds_the_signature_in_any_shape_is_not_logged(tmp_path, monkeypatch, caplog, text):
+    class _LeakyStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
+            if url == PUBLIC:
+                raise OSError(text)
+            return SIGNED
+
+    monkeypatch.chdir(tmp_path)
+    configure(object_store=_LeakyStore(str(tmp_path / "objects")))
+    sandbox = _sandbox()
+
+    async def _signed_fails(url, dest, **kwargs):
+        if url == SIGNED:
+            raise RuntimeError(text)
+
+    sandbox.write_file_from_url.side_effect = _signed_fails
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE, PUBLIC], destination_path="/work/inputs",
+    )
+
+    try:
+        with caplog.at_level(logging.DEBUG):
+            await step.execute(_context(sandbox, monkeypatch))
+    finally:
+        reset_config()
+
+    assert "could not sign" in caplog.text and "through its signed URL (RuntimeError)" in caplog.text
+    assert "abc" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_when_the_signed_and_the_plain_download_both_fail_the_error_says_a_signed_url_was_tried(
+    signing_store, monkeypatch
+):
+    sandbox = _sandbox()
+
+    async def _fails(url, dest, **kwargs):
+        if url == SIGNED:
+            raise LookupError(f"no such container while fetching {url}")
+        raise PermissionError("403 Forbidden")
+
+    sandbox.write_file_from_url.side_effect = _fails
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    with pytest.raises(PermissionError) as failure:
+        await step.execute(_context(sandbox, monkeypatch))
+
+    assert failure.value.__notes__ == ["A signed URL for it was tried first and failed with LookupError."]
+    assert failure.value.__context__ is None
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_be_built_is_tried_once_for_the_step(monkeypatch, caplog):
+    builds = []
+
+    def _unreachable(self):
+        builds.append(1)
+        raise OSError("credentials endpoint unreachable")
+
+    monkeypatch.setattr(type(get_config()), "get_object_store", _unreachable)
+    sandbox = _sandbox()
+    urls = [f"https://files.example/public/{n}.txt" for n in range(5)]
+    step = LoadArtifactTaskStep(id="load", version=None, sandbox_name="bundler", urls=urls, destination_path="/in")
+
+    with caplog.at_level(logging.WARNING):
+        await step.execute(_context(sandbox, monkeypatch))
+
+    assert sandbox.write_file_from_url.await_count == 5
+    assert len(builds) == 1
+    assert caplog.text.count("No object store to sign URLs (OSError)") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_signed_load_says_so_in_the_log(signing_store, monkeypatch, caplog):
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE, PUBLIC], destination_path="/work/inputs",
+    )
+
+    with caplog.at_level(logging.INFO):
+        await step.execute(_context(_sandbox(), monkeypatch))
+
+    assert f"through a signed URL: {PRIVATE} -> /work/inputs/report.pdf" in caplog.text
+    assert f"through a signed URL: {PUBLIC}" not in caplog.text
+    assert "signature=abc" not in caplog.text
+
+
 def test_a_store_signs_nothing_by_default(tmp_path):
     assert LocalFilesystemObjectStore(str(tmp_path)).signed_fetch_url(PRIVATE) is None
 

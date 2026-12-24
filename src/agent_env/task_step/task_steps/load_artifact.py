@@ -708,8 +708,11 @@ class LoadArtifactTaskStep(TaskStep):
             else:
                 target_desc = "agent"
 
-            def _signed(url: str) -> str | None:
-                return get_config().get_object_store().signed_fetch_url(url, task_instance_id=context.instance_id)
+            try:
+                store = await asyncio.to_thread(get_config().get_object_store)
+            except Exception as error:
+                logger.warning(f"No object store to sign URLs ({type(error).__name__}); fetching each as written")
+                store = None
 
             async def _fetch(fetch_url: str, dest: str) -> None:
                 if onto_vm_host or agent_on_host:
@@ -722,13 +725,14 @@ class LoadArtifactTaskStep(TaskStep):
                     await sandbox.write_file_from_url(fetch_url, dest, **into_container(agent_container))
 
             async def _fetch_signed(signed_url: str, dest: str) -> str | None:
-                """Why the download failed, with no signature in it; None when it loaded. Returned and not raised,
-                so the sandbox's error, which holds the signed URL, is not chained to what the step raises next."""
+                """The type of error the download failed with; None when it loaded. Returned and not raised, so the
+                sandbox's error, whose text holds the signed URL in a form of its choosing, is neither chained to
+                what the step raises next nor logged."""
                 fetching = _FETCHING_SIGNED.set(signed_url)
                 try:
                     await _fetch(signed_url, dest)
                 except Exception as error:
-                    return f"{type(error).__name__}: {_without_url_queries(str(error), signed_url)}"
+                    return type(error).__name__
                 finally:
                     _FETCHING_SIGNED.reset(fetching)
                 return None
@@ -736,19 +740,30 @@ class LoadArtifactTaskStep(TaskStep):
             async def _load_one(url: str, filename: str) -> None:
                 async with semaphore:
                     dest = f"{destination}/{filename}"
+                    signed_url = None
+                    if store is not None:
+                        try:
+                            signed_url = await asyncio.to_thread(
+                                store.signed_fetch_url, url, task_instance_id=context.instance_id
+                            )
+                        except Exception as error:
+                            logger.warning(
+                                f"The object store could not sign {url} ({type(error).__name__}); fetching it as written"
+                            )
+                    if signed_url is None or signed_url == url:
+                        await _fetch(url, dest)
+                        logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
+                        return
+                    failure = await _fetch_signed(signed_url, dest)
+                    if failure is None:
+                        logger.info(f"Loaded URL into {target_desc} through a signed URL: {url} -> {dest}")
+                        return
+                    logger.warning(f"Could not load {url} through its signed URL ({failure}); fetching it as written")
                     try:
-                        signed_url = await asyncio.to_thread(_signed, url)
+                        await _fetch(url, dest)
                     except Exception as error:
-                        reason = f"{type(error).__name__}: {_without_url_queries(str(error), '')}"
-                        logger.warning(f"The object store could not sign {url} ({reason}); fetching it as written")
-                        signed_url = None
-                    if signed_url is not None and signed_url != url:
-                        failure = await _fetch_signed(signed_url, dest)
-                        if failure is None:
-                            logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
-                            return
-                        logger.warning(f"Could not load {url} through its signed URL ({failure}); fetching it as written")
-                    await _fetch(url, dest)
+                        error.add_note(f"A signed URL for it was tried first and failed with {failure}.")
+                        raise
                     logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))
