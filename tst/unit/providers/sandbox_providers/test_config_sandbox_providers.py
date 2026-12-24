@@ -229,6 +229,9 @@ def test_a_mistyped_backend_list_stops_teardown_before_it_reaches_any_sandbox(mo
         teardown._sandbox_ids_of("a", "local", {"modal": "b"})
     with pytest.raises(ConfigError, match="list of backend names"):
         asyncio.run(teardown.terminate(RecordedSandbox("b", "modal", "env")))
+    with pytest.raises(ConfigError, match="list of backend names"):
+        build_sandbox_provider("no_such_backend", to_terminate=True)
+    assert teardown._sandbox_ids_of("a", "local", None) == [("a", "local")]
 
 
 def test_custom_provider_registered(monkeypatch, tmp_path):

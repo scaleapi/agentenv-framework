@@ -107,7 +107,8 @@ async def tear_down_rolled_back(context: TaskStepContext) -> TeardownReport:
     ``retry_resets`` marker still names them (never one a surviving record names: ``_rolled_back_sandboxes``), so no
     env is closed and no recording ended first. One that fails to terminate is logged and left to the run's teardown,
     and so is a local one's work folder, which that removes as it does any sandbox torn down before it, so the span waits
-    only for the terminates. Never raises but on cancellation."""
+    only for the terminates. Never raises but on cancellation, or as ``teardown_run`` does for a ``[sandbox]`` table
+    this host cannot read."""
     sandboxes = _pending(context, [*{sandbox.sandbox_id: sandbox for sandbox in _rolled_back(context)}.values()])
     if not sandboxes:
         return TeardownReport()
@@ -159,7 +160,8 @@ async def teardown_run(context: TaskStepContext, *, timeout: float = TERMINATE_T
     """Take down everything ``context`` records, as ``tear_down`` does, once the changelogs staged on its agents have
     reached the stores.
 
-    Best-effort: a failure is logged and reported, never raised. A sandbox already torn down, by a
+    Best-effort: a failure is logged and reported, never raised, but for a ``[sandbox]`` table this host cannot
+    read (``ConfigError``) when an env record names its sandboxes by backend. A sandbox already torn down, by a
     ``teardown_sandboxes`` step or an earlier call, isn't terminated again, though a local one's folder
     still goes. Under ``Interrupts.gather`` the first signal spares it. Cancelling it stops it early: it
     returns what it reached, with the rest in ``left``, rather than raising."""
@@ -348,7 +350,8 @@ async def _remove_folder(sandbox: RecordedSandbox) -> str | None:
 def _sandbox_ids_of(
     sandbox_id: Optional[str], sandbox_type: Optional[str], sandbox_ids: Optional[dict],
 ) -> list[tuple[str, Optional[str]]]:
-    listed_sandbox_backends()
+    if sandbox_ids:
+        listed_sandbox_backends()
     backends = {key for key in sandbox_ids or {} if _is_backend(key)}
     return [(i, key if key in backends else sandbox_type) for key, _, i in env_record_ids(sandbox_id, sandbox_ids)]
 

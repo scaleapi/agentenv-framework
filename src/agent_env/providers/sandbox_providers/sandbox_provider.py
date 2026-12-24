@@ -784,6 +784,7 @@ def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxP
     resolved through the open registry (built-ins + config.toml [sandbox.providers]).
     ``to_terminate`` builds one ``[sandbox] backends`` leaves out, to take down a sandbox it made earlier."""
     registry = _get_sandbox_registry()
+    allowed = listed_sandbox_backends()
     names = spec_links(spec)
     if not names:
         raise ValueError("sandbox spec must include at least one backend")
@@ -793,7 +794,6 @@ def build_sandbox_provider(spec: str, *, to_terminate: bool = False) -> SandboxP
                 f"Unknown sandbox backend: {n!r}{_registration.failure_note(_registration.SANDBOX_PROVIDERS, n)} "
                 f"(expected one of {sorted(registry)})"
             )
-    allowed = listed_sandbox_backends()
     for n in names:
         if allowed is not None and n not in allowed and not to_terminate:
             raise SandboxBackendNotListed(
