@@ -106,6 +106,7 @@ async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float
                                headers: Optional[dict[str, str]]) -> None:
     """Best-effort: push the object store's shared AWS creds + bucket to a service
     advertising add_s3_credentials, if the store shares any. Never raises (get_data falls back).
+    A bundle the service uploads with them goes under ``agentenv-snapshots/``; a url elsewhere is refused.
     An @local run's snapshots land in the local stores, so it hands a service no credentials to
     upload one to S3 with; the service returns it instead."""
     from agentenv_protocol import client as protocol_v1
@@ -605,11 +606,16 @@ class SnapshotEnvTaskStep(TaskStep):
                         raise ValueError(
                             f"FilePart for '{environment_name}' has neither bytes nor uri"
                         )
-                    # Any url but http(s) is an object the service uploaded itself — hand
-                    # it back as-is; export_one registers it directly (no download). Its
-                    # last segment carries the shape (e.g. gdrive.zip).
+                    # Any url but http(s) is an object the service uploaded itself, under the
+                    # store's snapshot prefix — hand it back; export_one registers it directly
+                    # (no download). Its last segment carries the shape (e.g. gdrive.zip).
                     scheme = urlparse(uri).scheme
                     if scheme and scheme not in ("http", "https"):
+                        if not get_config().get_object_store().get_object_key(uri).startswith(f"{_SNAPSHOT_KEY_PREFIX}/"):
+                            raise ValueError(
+                                f"FilePart for '{environment_name}' names {uri!r}, which is not under the "
+                                f"object store's {_SNAPSHOT_KEY_PREFIX}/"
+                            )
                         return uri
                     # A relative uri (e.g. "export-snapshot") means "stream it from
                     # my service endpoint" — resolve against the service base_url so
