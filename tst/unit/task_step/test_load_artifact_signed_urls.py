@@ -16,7 +16,7 @@ from agent_env.providers.sandbox_providers import sandbox as sandbox_module
 from agent_env.providers.sandbox_providers import sandbox_provider as sp_mod
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.store.routing import LocalRunObjectStore
-from agent_env.task.outcome import error_text
+from agent_env.task.outcome import FailedStep, error_text
 from agent_env.task_step.task_steps import load_artifact
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
@@ -617,16 +617,35 @@ async def test_a_copy_that_fails_after_a_signed_download_is_raised_and_not_downl
     assert len([script for script in vm.scripts if script.startswith("curl")]) == 1
 
 
+def _cancelled_while_handling(url):
+    try:
+        raise RuntimeError(f"curl failed {url}")
+    except RuntimeError:
+        raise asyncio.CancelledError() from None
+
+
+_CANCELLATIONS = {
+    "flat group": lambda url: BaseExceptionGroup(f"fetch {url}", [asyncio.CancelledError(), RuntimeError(url)]),
+    "nested group": lambda url: BaseExceptionGroup(
+        "g", [ExceptionGroup("inner", [RuntimeError(url)]), asyncio.CancelledError()]
+    ),
+    "while handling the sandbox error": None,
+}
+
+
 @pytest.mark.asyncio
-async def test_a_cancellation_grouped_with_an_error_that_holds_the_signed_url_ends_the_load_without_it(
-    signing_store, monkeypatch
+@pytest.mark.parametrize("shape", _CANCELLATIONS)
+async def test_a_cancellation_during_a_signed_download_ends_the_load_without_the_signed_url(
+    signing_store, monkeypatch, shape
 ):
     sandbox = _sandbox()
 
-    async def _cancelled_group(url, dest, **kwargs):
-        raise BaseExceptionGroup(f"fetch {url}", [asyncio.CancelledError(), RuntimeError(url)])
+    async def _cancelled(url, dest, **kwargs):
+        if _CANCELLATIONS[shape] is None:
+            _cancelled_while_handling(url)
+        raise _CANCELLATIONS[shape](url)
 
-    sandbox.write_file_from_url.side_effect = _cancelled_group
+    sandbox.write_file_from_url.side_effect = _cancelled
     step = LoadArtifactTaskStep(
         id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
     )
@@ -636,7 +655,67 @@ async def test_a_cancellation_grouped_with_an_error_that_holds_the_signed_url_en
 
     assert sandbox.write_file_from_url.await_count == 1
     assert "signature=abc" not in repr(ended.value)
-    assert ended.value.__context__ is None
+    assert ended.value.__context__ is None and ended.value.__cause__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signing", ["raises", "hangs", "no store"])
+async def test_a_failed_plain_download_says_that_signing_failed_first(tmp_path, monkeypatch, signing):
+    release = threading.Event()
+
+    class _Store(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
+            if signing == "hangs":
+                release.wait(5)
+            raise OSError(f"could not check {SIGNED}")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(load_artifact, "_SIGNING_TIMEOUT_S", 0.1)
+    configure(object_store=_Store(str(tmp_path / "objects")))
+    if signing == "no store":
+
+        def _unreachable(self):
+            raise OSError("credentials endpoint unreachable")
+
+        monkeypatch.setattr(type(get_config()), "get_object_store", _unreachable)
+    sandbox = _sandbox()
+    sandbox.write_file_from_url.side_effect = PermissionError("403 Forbidden")
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    try:
+        with pytest.raises(PermissionError) as failure:
+            await step.execute(_context(sandbox, monkeypatch))
+    finally:
+        release.set()
+        reset_config()
+
+    kind = "TimeoutError" if signing == "hangs" else "OSError"
+    recorded = FailedStep.from_exception(
+        step, failure.value, started_at_utc="2026-01-01T00:00:00Z", duration_seconds=1.0, is_fatal=True
+    )
+    assert recorded.error == f"403 Forbidden\nThe object store could not sign it ({kind})."
+
+
+@pytest.mark.asyncio
+async def test_a_failed_vm_download_notes_the_curl_exit_code_of_the_signed_attempt(signing_store, monkeypatch):
+    class _Refused(_Vm):
+        async def exec_script(self, script, **kw):
+            if script.startswith("curl"):
+                raise RuntimeError(f"Script failed (exit 22): {script} curl: (22) The requested URL returned error: 403")
+            return ""
+
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await step.execute(_context(_Refused(), monkeypatch, mode="vm"))
+
+    assert failure.value.__notes__ == [
+        "A signed URL for it was tried first and failed with RuntimeError, curl exit 22."
+    ]
 
 
 @pytest.mark.asyncio

@@ -798,3 +798,13 @@ def test_a_runner_that_sets_no_epoch_gets_each_steps_usage_once(store):
     store.record_teardown_sync(iid, context, attempt_epoch=0)
     assert _ledger(store, iid) == [(None, "a", "solver", 5), (None, "b", "solver", 9)]
     assert _doc(store, iid)["usage_total"]["input_tokens"] == 14
+
+
+def test_a_failure_is_recorded_with_the_notes_added_to_its_error(store):
+    iid = _new(store, total=1)
+    error = RuntimeError("boom")
+    error.add_note("A signed URL for it was tried first and failed with LookupError.")
+
+    store.record_task_failure_sync(iid, "A", TaskStepContext(metadata={}), error, "now")
+
+    assert _doc(store, iid)["error"] == "boom\nA signed URL for it was tried first and failed with LookupError."

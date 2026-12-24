@@ -170,7 +170,9 @@ class ObjectStore(ABC):
         without knowing who that is, so sign only what every task author may read. ``task_instance_id`` is
         the run asking, when there is one, to record with the signature.
 
-        Carry the signature in the URL's query: the query is what the caller keeps out of logs and errors. The
+        Carry the signature in the URL's query: the query is what the caller keeps out of its own logs and
+        errors, and out of what the httpx and local Docker sandbox loggers write during the download; a sandbox
+        that logs the URL on another logger logs it whole. The
         URL must stay valid for as long as a download and its retries take. Called from several threads at once,
         and given up on after a time limit, so bound and retry inside as this store needs."""
         return None
