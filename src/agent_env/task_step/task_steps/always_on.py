@@ -139,6 +139,7 @@ from types import ModuleType
 from typing import Any, ClassVar, Optional
 from zoneinfo import ZoneInfo
 
+import httpx
 from a2a.types import TaskState
 from agentenv_protocol.atif import FORMAT as ATIF_FORMAT
 
@@ -227,6 +228,7 @@ CONTACT_GRACE_SECONDS = 30.0
 # which the loop's turn is cut off.
 TURN_GRACE_SECONDS = 60.0
 READ_ASKS = 2
+USER_SIM_SEND_ATTEMPTS = 2
 GATEWAY_ALLOWANCE_SECONDS = 300.0
 # At the end, how long taking the agent's messages no turn took may take (the run's record comes first).
 LEFTOVER_TAKE_SECONDS = 60.0
@@ -2028,23 +2030,32 @@ class _Run:
 
     async def _ask_user_sim(self, text: str, deadline: float) -> dict:
         """One user sim turn on ``text``, cut off at its time limit and grace or at the read's ``deadline``
-        (time.monotonic()), whichever comes first."""
-        msg_id = uuid.uuid4().hex
-        limit = min(self.step.user_timeout_seconds + TURN_GRACE_SECONDS, deadline - time.monotonic())
-        if limit <= 0:
-            return {"text": None, "structured": None, "error": "the read's time limit passed"}
-        try:
-            turn = await asyncio.wait_for(send_and_wait(
-                self.user_url, [{"kind": "text", "text": text}],
-                agent=self.user_agent if self.user_agent.sandbox_id else None, message_id=msg_id,
-                context_id=self.user_context_id, timeout_seconds=min(self.step.user_timeout_seconds, limit),
-                poll_interval_seconds=self.step.poll_interval_seconds), limit)
-        except asyncio.CancelledError:
-            self.usage.cut_off(ModelRole.USER_SIMULATOR)
-            raise
-        except TimeoutError as e:
-            self.usage.cut_off(ModelRole.USER_SIMULATOR)
-            return {"text": None, "structured": None, "error": f"timeout: {e}"}
+        (time.monotonic()), whichever comes first. A connection that fails is sent once more as a new message, then
+        is the ask's error, so a user sim the run can't reach fails the read rather than the step."""
+        for attempt in range(1, USER_SIM_SEND_ATTEMPTS + 1):
+            msg_id = uuid.uuid4().hex
+            limit = min(self.step.user_timeout_seconds + TURN_GRACE_SECONDS, deadline - time.monotonic())
+            if limit <= 0:
+                return {"text": None, "structured": None, "error": "the read's time limit passed"}
+            try:
+                turn = await asyncio.wait_for(send_and_wait(
+                    self.user_url, [{"kind": "text", "text": text}],
+                    agent=self.user_agent if self.user_agent.sandbox_id else None, message_id=msg_id,
+                    context_id=self.user_context_id, timeout_seconds=min(self.step.user_timeout_seconds, limit),
+                    poll_interval_seconds=self.step.poll_interval_seconds), limit)
+                break
+            except asyncio.CancelledError:
+                self.usage.cut_off(ModelRole.USER_SIMULATOR)
+                raise
+            except TimeoutError as e:
+                self.usage.cut_off(ModelRole.USER_SIMULATOR)
+                return {"text": None, "structured": None, "error": f"timeout: {e}"}
+            except httpx.HTTPError as e:
+                self.usage.cut_off(ModelRole.USER_SIMULATOR)
+                error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                if attempt == USER_SIM_SEND_ATTEMPTS:
+                    return {"text": None, "structured": None, "error": f"user sim connection failed: {error}"}
+                logger.warning(f"always_on: user sim connection failed, sending again: {error}")
         user_task_id, term = turn.task_id, turn.reply
         self.usage.turn(ModelRole.USER_SIMULATOR, term)
         if turn.state != TaskState.completed and str(turn.state) != "completed":
