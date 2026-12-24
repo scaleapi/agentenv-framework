@@ -17,7 +17,6 @@ from urllib.parse import unquote, urlparse
 
 from agent_env.artifact import Artifact, EnvironmentArtifact, EnvironmentUniverseArtifact
 from agent_env.config import get_config
-from agent_env.config.errors import ConfigError
 from agent_env.env.env import Env
 from agent_env.providers.sandbox_providers.local_docker import provider as local_docker_provider
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
@@ -53,6 +52,11 @@ class _RedactUrlQueries(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if _FETCHING_SIGNED.get():
             record.msg, record.args = _without_url_queries(record.getMessage()), None
+            if record.exc_info:
+                traceback = record.exc_text or logging.Formatter().formatException(record.exc_info)
+                record.exc_text, record.exc_info = _without_url_queries(traceback), None
+            if record.stack_info:
+                record.stack_info = _without_url_queries(record.stack_info)
         return True
 
 
@@ -701,8 +705,8 @@ class LoadArtifactTaskStep(TaskStep):
 
             try:
                 sign = get_config().get_object_store().signed_fetch_url
-            except ConfigError:
-                logger.warning("No object store is configured to sign URLs; fetching each as written", exc_info=True)
+            except Exception:
+                logger.warning("No object store could be built to sign URLs; fetching each as written", exc_info=True)
 
                 def sign(url: str) -> str | None:
                     return None

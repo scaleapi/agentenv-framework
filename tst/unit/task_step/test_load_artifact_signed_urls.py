@@ -6,14 +6,16 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from agent_env.config import configure, reset_config
+from agent_env.config import configure, get_config, reset_config
 from agent_env.providers.sandbox_providers.local_docker import (
     provider as local_docker_provider,
 )
+from agent_env.providers.sandbox_providers import sandbox as sandbox_module
 from agent_env.providers.sandbox_providers import sandbox_provider as sp_mod
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.store.routing import LocalRunObjectStore
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
+from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 
 PRIVATE = "https://files.example/private/report.pdf"
@@ -242,9 +244,16 @@ async def test_a_signed_url_the_client_respells_keeps_the_signature_out_of_the_l
 
 
 @pytest.mark.asyncio
-async def test_urls_still_load_when_no_object_store_can_be_built(monkeypatch):
+@pytest.mark.parametrize("failure", ["config", "credentials"])
+async def test_urls_still_load_when_no_object_store_can_be_built(monkeypatch, failure):
     monkeypatch.setenv("AGENT_ENV_OBJECT_STORE", "nonsense")
     reset_config()
+    if failure == "credentials":
+
+        def _unreachable(self):
+            raise OSError("credentials endpoint unreachable")
+
+        monkeypatch.setattr(type(get_config()), "get_object_store", _unreachable)
     sandbox = _sandbox()
     step = LoadArtifactTaskStep(
         id="load", version=None, sandbox_name="bundler", urls=[PUBLIC], destination_path="/work/inputs",
@@ -314,6 +323,53 @@ async def test_a_failed_download_of_an_unsigned_url_raises_what_the_sandbox_rais
 
     with pytest.raises(httpx.HTTPStatusError):
         await step.execute(_context(_http_sandbox(403), monkeypatch))
+
+
+@pytest.mark.asyncio
+async def test_the_local_sandbox_keeps_the_signature_out_of_its_log_and_error(tmp_path, monkeypatch, caplog):
+    class _LoopbackStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url):
+            return f"{url}?signature=abc"
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sandbox_module, "CURL_RETRY_FLAGS", "--retry 0")
+    configure(object_store=_LoopbackStore(str(tmp_path / "objects")))
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=["http://127.0.0.1:9/report.pdf"],
+        destination_path=str(tmp_path / "inputs"),
+    )
+
+    try:
+        with caplog.at_level(logging.DEBUG), pytest.raises(RuntimeError) as failure:
+            await step.execute(_context(LocalSandbox(sandbox_id="local-1"), monkeypatch, mode="vm"))
+    finally:
+        reset_config()
+
+    assert "http://127.0.0.1:9/report.pdf?<redacted>" in caplog.text
+    assert "signature=abc" not in caplog.text
+    assert "signature=abc" not in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_a_traceback_a_sandbox_logs_during_a_signed_download_loses_the_signature(signing_store, monkeypatch, caplog):
+    sandbox = _sandbox()
+
+    async def write_file_from_url(url, destination_path, **kw):
+        try:
+            raise RuntimeError(f"hiccup fetching {url}")
+        except RuntimeError:
+            logging.getLogger("httpx").warning("retrying", exc_info=True)
+
+    sandbox.write_file_from_url = write_file_from_url
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="httpx"):
+        await step.execute(_context(sandbox, monkeypatch))
+
+    assert f"hiccup fetching {PRIVATE}?<redacted>" in caplog.text
+    assert "signature=abc" not in caplog.text
 
 
 @pytest.mark.asyncio
