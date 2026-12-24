@@ -106,6 +106,7 @@ async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float
                                headers: Optional[dict[str, str]]) -> None:
     """Best-effort: push the object store's shared AWS creds + bucket to a service
     advertising add_s3_credentials, if the store shares any. Never raises (get_data falls back).
+    A bundle the service uploads with them goes under ``agentenv-snapshots/``; a url elsewhere is refused.
     An @local run's snapshots land in the local stores, so it hands a service no credentials to
     upload one to S3 with; the service returns it instead."""
     from agentenv_protocol import client as protocol_v1

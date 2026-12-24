@@ -893,6 +893,32 @@ async def test_export_service_to_file_refuses_an_object_url_outside_the_snapshot
 
 
 @pytest.mark.asyncio
+async def test_export_service_to_file_takes_the_snapshot_prefix_without_the_fixture_prefix(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_ENV_FIXTURE_PREFIX", "fx")
+    store = FakeObjectStore()
+    set_object_store(store)
+    uploaded = store.put("agentenv-snapshots/0a1b/gdrive.zip", b"PK\x03\x04")
+    _serve_filepart_uri(monkeypatch, uploaded)
+
+    assert await SnapshotEnvTaskStep._export_environment_to_file(
+        "https://gw", "gdrive", str(tmp_path / "export-tmp"), 30) == uploaded
+
+
+@pytest.mark.asyncio
+async def test_a_service_naming_an_object_outside_the_snapshot_prefix_fails_the_snapshot(local_stores, monkeypatch):
+    store = FakeObjectStore()
+    set_object_store(store)
+    reset_artifact_store()
+    _serve_filepart_uri(monkeypatch, store.put("artifacts/file/other-run/1/data.zip", b"PK\x03\x04"))
+
+    with pytest.raises(RuntimeError, match="not under"):
+        await SnapshotEnvTaskStep.snapshot_env_state(
+            env=_FakeMultiEnv(["gdrive"]), gateway_url="https://gw", snapshot_id="snap-g",
+        )
+    assert list(store.objects) == ["fake://home/artifacts/file/other-run/1/data.zip"]
+
+
+@pytest.mark.asyncio
 async def test_export_service_to_file_refuses_an_object_url_in_another_root(monkeypatch, tmp_path):
     store = FakeObjectStore()
     set_object_store(store)
@@ -936,11 +962,11 @@ async def test_export_service_to_file_refuses_an_absolute_uri_off_its_service_ad
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("upload_url", ["fake://home/snapshots/gdrive#v2.zip", "fake://shared/snapshots/gdrive#v2.zip"])
+@pytest.mark.parametrize("upload_url", ["fake://home/agentenv-snapshots/0a1b/gdrive#v2.zip", "fake://shared/snapshots/gdrive#v2.zip"])
 async def test_core_registers_a_service_upload_in_place_and_it_loads_back(local_stores, monkeypatch, tmp_path, upload_url):
-    """Registered where the service put it, in the store's own root or anywhere else the store
-    can read (no re-upload), named by the url's last segment so a '#' survives (urlparse would
-    end the path there), and readable through the store."""
+    """An exported url is registered where it is, in the store's own root or anywhere else the
+    store can read (no re-upload), named by the url's last segment so a '#' survives (urlparse
+    would end the path there), and readable through the store."""
     store = FakeObjectStore()
     set_object_store(store)
     reset_artifact_store()
