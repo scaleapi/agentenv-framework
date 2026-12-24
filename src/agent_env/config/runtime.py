@@ -133,6 +133,17 @@ def validated_agents_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
         )
     return section
 
+def validated_references_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The ``[references]`` table, checked as the reader checks it; ``config show`` runs this too. A key it does not
+    take, or a value that is not a list of names, is an error: a misspelled limit must not read as no limit."""
+    if unknown := sorted(set(section) - {"env", "secret"}):
+        raise ConfigError(f"[references] takes env and secret, not {', '.join(unknown)}")
+    for kind, allowed in section.items():
+        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
+            raise ConfigError(f"[references] {kind} must be a list of names")
+    return section
+
+
 @dataclass(frozen=True)
 class ResolvedKey:
     """A single key resolved as ``env > configure() field > config.toml > built-in default``.
@@ -403,17 +414,9 @@ class Config:
         return self._listed("env", name)
 
     def _listed(self, kind: str, name: str) -> bool:
-        """Whether ``[references] <kind>`` lists ``name`` or is absent. A key the table does not take, or a value
-        that is not a list of names, is a ConfigError: a misspelled limit must not read as no limit."""
-        references = self.section("references")
-        if unknown := sorted(set(references) - {"env", "secret"}):
-            raise ConfigError(f"[references] takes env and secret, not {', '.join(unknown)}")
-        allowed = references.get(kind)
-        if allowed is None:
-            return True
-        if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
-            raise ConfigError(f"[references] {kind} must be a list of names")
-        return name in allowed
+        """Whether ``[references] <kind>`` lists ``name`` or is absent."""
+        allowed = validated_references_section(self.section("references")).get(kind)
+        return allowed is None or name in allowed
 
     def get_litellm_api_key(self) -> str:
         return self._model_config().resolve_api_key(secret_resolver=self._resolve_secret)

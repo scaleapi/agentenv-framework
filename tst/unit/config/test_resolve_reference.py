@@ -6,9 +6,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_env.config import ConfigError, get_config, reset_config
+from agent_env.config.describe import describe_config
 from agent_env.providers.sandbox_providers.lume.provider import LumeSandboxProvider
 from agent_env.providers.sandbox_providers.modal_sandbox import ModalSandboxProvider
 from agent_env.store.secret_store import LocalSecretStore, SecretStore
+
+
+def _sections(report):
+    return {section.name: section for section in report.sections}
 
 
 def test_an_env_reference_resolves_and_anything_else_passes_through(monkeypatch):
@@ -103,15 +108,20 @@ def test_the_local_store_reads_no_variable_the_list_leaves_out(tmp_path, monkeyp
         reset_config()
 
 
+@pytest.mark.parametrize("kind", ["env", "secret"])
 @pytest.mark.parametrize("value", ['"PER_RUN_KEY"', "3", '["PER_RUN_KEY", 3]'])
-def test_a_list_that_is_not_a_list_of_names_is_a_config_error(tmp_path, monkeypatch, value):
-    (tmp_path / "config.toml").write_text(f"[references]\nenv = {value}\n")
+def test_a_list_that_is_not_a_list_of_names_is_a_config_error_for_every_reference(tmp_path, monkeypatch, kind, value):
+    (tmp_path / "config.toml").write_text(f"[references]\n{kind} = {value}\n")
     monkeypatch.setenv("AGENT_ENV_CONFIG", str(tmp_path / "config.toml"))
     monkeypatch.setenv("KEY", "sk-from-env")
     reset_config()
     try:
-        with pytest.raises(ConfigError, match="list of names"):
-            get_config().resolve_reference("env:KEY")
+        config = get_config()
+        config.set_secret_store(LocalSecretStore({"in_file": "file-value"}, use_env=False))
+        for reference in ("env:KEY", "secret:in_file"):
+            with pytest.raises(ConfigError, match=f"{kind} must be a list of names"):
+                config.resolve_reference(reference)
+        assert f"{kind} must be a list of names" in _sections(describe_config())["references"].unresolved
     finally:
         reset_config()
 
