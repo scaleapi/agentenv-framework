@@ -1510,7 +1510,8 @@ class TriggerEngine:
             text = result if isinstance(result, str) else json.dumps(result, default=str)
             return CallToolResult(content=[TextContent(type="text", text=text)], isError=False)
         caller = Caller(role=role) if role is not None else None
-        return await gw._call_child_tool(server_url, tool_name, arguments, caller=caller, report=False)
+        return await gw._call_child_tool(server_url, tool_name, arguments, caller=caller, report=False,
+                                         timeout=gw.TRIGGER_TOOL_CALL_TIMEOUT_S)
 
     async def _fire(self, tid: str, trig: dict, ctx: dict, since: float, ticket: dict) -> None:
         """Run the actions for one provoking call, then drain any calls queued while firing (repeat

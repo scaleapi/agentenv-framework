@@ -583,3 +583,112 @@ async def test_a_replaced_session_whose_transport_fails_while_the_next_one_opens
             opener.gate.set()
             await opening
         await gw._close_child_sessions()
+
+
+class _HangingSession(_FakeSession):
+    """A session whose first call never answers (a stuck stream); later calls answer at once."""
+
+    def __init__(self):
+        super().__init__()
+        self.stuck = asyncio.Event()  # never set
+
+    async def call_tool(self, name, arguments, *args, meta=None, **kwargs):
+        self.calls.append(name)
+        if len(self.calls) == 1:
+            await self.stuck.wait()
+        return _result()
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_times_out_retires_its_session_and_the_next_call_reopens(monkeypatch):
+    # FD-7164: a child call that hung kept its session current, so every later call to that child (the trigger
+    # engine's world actions among them) waited out its own timeout on the same stuck stream, for hours.
+    sessions = [_HangingSession(), _FakeSession()]
+    opener = _Opener(sessions[0])
+    gw = _gateway(opener)
+    monkeypatch.setattr(gw, "TOOL_CALL_TIMEOUT_S", 0.05)
+    try:
+        await gw._ensure_child_sessions()
+        first_owner = _owner(gw)
+        with pytest.raises(TimeoutError):
+            await gw._call_child_tool(URL, "svc_thing", {}, report=True)
+        await asyncio.gather(*gw._sessions.retirements)
+        assert first_owner.done() and URL not in gw._sessions.current
+        opener.session = sessions[1]
+        assert not (await gw._call_child_tool(URL, "svc_thing", {}, report=True)).isError  # a fresh session answers
+        assert opener.opened == 2 and sessions[0].calls == ["svc_thing"] and sessions[1].calls == ["svc_thing"]
+    finally:
+        await gw._close_child_sessions()
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_times_out_on_the_replacement_session_retires_that_session_too(monkeypatch):
+    # The first session is dead before the call reaches the child, so the call is retried on a replacement; when
+    # that one hangs, it is retired as well, not left current for the next call to wait on.
+    dead, hanging, good = _FakeSession(), _HangingSession(), _FakeSession()
+    dead.failures.append(anyio.ClosedResourceError())
+    opener = _Opener(dead)
+    gw = _gateway(opener)
+    monkeypatch.setattr(gw, "TOOL_CALL_TIMEOUT_S", 0.05)
+    try:
+        await gw._ensure_child_sessions()
+        opener.session = hanging
+        with pytest.raises(TimeoutError):
+            await gw._call_child_tool(URL, "svc_thing", {}, report=True)
+        await asyncio.gather(*gw._sessions.retirements)
+        assert URL not in gw._sessions.current
+        opener.session = good
+        assert not (await gw._call_child_tool(URL, "svc_thing", {}, report=True)).isError
+        assert opener.opened == 3 and hanging.calls == ["svc_thing"] and good.calls == ["svc_thing"]
+    finally:
+        await gw._close_child_sessions()
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_call_fails_the_calls_waiting_on_the_same_session_at_once(monkeypatch):
+    session = _HangingSession()
+    gate = asyncio.Event()
+
+    async def slow_second(name, arguments, *args, meta=None, **kwargs):
+        session.calls.append(name)
+        if len(session.calls) == 1:
+            await session.stuck.wait()
+        await gate.wait()  # the second call is still in flight when the first times out
+        return _result()
+
+    session.call_tool = slow_second  # type: ignore[method-assign]
+    gw = _gateway(_Opener(session))
+    monkeypatch.setattr(gw, "TOOL_CALL_TIMEOUT_S", 0.05)
+    try:
+        await gw._ensure_child_sessions()
+        first = asyncio.ensure_future(gw._call_child_tool(URL, "svc_thing", {}, report=True))
+        await asyncio.sleep(0.01)
+        second = asyncio.ensure_future(gw._call_child_tool(URL, "svc_thing", {}, report=True,
+                                                           timeout=30.0))
+        with pytest.raises(TimeoutError):
+            await first
+        with pytest.raises(McpError, match="Connection closed"):
+            await asyncio.wait_for(second, timeout=2.0)  # not its own 30 s
+    finally:
+        gate.set()
+        await gw._close_child_sessions()
+
+
+@pytest.mark.asyncio
+async def test_the_trigger_engine_s_calls_use_the_shorter_trigger_timeout():
+    gw = _gateway(_Opener(_FakeSession()))
+    seen: list[float] = []
+    original = gw._sessions.call
+
+    async def call(url, tool_name, arguments, meta, *, timeout):
+        seen.append(timeout)
+        return await original(url, tool_name, arguments, meta, timeout=timeout)
+
+    gw._sessions.call = call  # type: ignore[method-assign]
+    try:
+        await gw._call_child_tool(URL, "svc_thing", {}, report=True)
+        await gw._trigger_engine._internal_call("svc_thing", {})
+        assert seen == [gw.TOOL_CALL_TIMEOUT_S, gw.TRIGGER_TOOL_CALL_TIMEOUT_S]
+        assert gw.TRIGGER_TOOL_CALL_TIMEOUT_S < gw.TOOL_CALL_TIMEOUT_S
+    finally:
+        await gw._close_child_sessions()
