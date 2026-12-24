@@ -162,19 +162,9 @@ class ObjectStore(ABC):
         return None
 
     def signed_fetch_url(self, url: str, *, task_instance_id: str | None = None) -> str | None:
-        """A short-lived URL to GET in place of ``url``, an https URL a task names for download, when
-        this store can sign a read of what it addresses; None to fetch ``url`` as written, which is also what
-        the caller does when this raises or when the URL returned does not download.
-
-        Whoever writes a task or starts a run chooses ``url``, and the store signs with its own identity
-        without knowing who that is, so sign only what every task author may read. ``task_instance_id`` is
-        the run asking, when there is one, to record with the signature.
-
-        Carry the signature in the URL's query: the query is what the caller keeps out of its own logs and
-        errors, and out of what the httpx and local Docker sandbox loggers write during the download; a sandbox
-        that logs the URL on another logger logs it whole. The
-        URL must stay valid for as long as a download and its retries take. Called from several threads at once,
-        and given up on after a time limit, so bound and retry inside as this store needs."""
+        """A short-lived URL to GET in place of ``url``, an https URL a task names for download; None, or a raise,
+        to fetch ``url`` as written. Whoever writes a task or starts a run chooses ``url``, so sign only what every
+        task author may read. ``store/object_store/AGENTS.md`` holds the rest of what an implementation must keep."""
         return None
 
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:

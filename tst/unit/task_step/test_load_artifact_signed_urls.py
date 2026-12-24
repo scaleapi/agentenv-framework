@@ -17,7 +17,6 @@ from agent_env.providers.sandbox_providers import sandbox_provider as sp_mod
 from agent_env.store.object_store import LocalFilesystemObjectStore
 from agent_env.store.routing import LocalRunObjectStore
 from agent_env.task.outcome import FailedStep, error_text
-from agent_env.task_step.task_steps import load_artifact
 from agent_env.task_step.context import DeployedSandbox, TaskStepContext
 from agent_env.providers.sandbox_providers.local_docker.provider import LocalSandbox
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
@@ -659,18 +658,13 @@ async def test_a_cancellation_during_a_signed_download_ends_the_load_without_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("signing", ["raises", "hangs", "no store"])
+@pytest.mark.parametrize("signing", ["raises", "no store"])
 async def test_a_failed_plain_download_says_that_signing_failed_first(tmp_path, monkeypatch, signing):
-    release = threading.Event()
-
     class _Store(LocalFilesystemObjectStore):
         def signed_fetch_url(self, url, *, task_instance_id=None):
-            if signing == "hangs":
-                release.wait(5)
             raise OSError(f"could not check {SIGNED}")
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(load_artifact, "_SIGNING_TIMEOUT_S", 0.1)
     configure(object_store=_Store(str(tmp_path / "objects")))
     if signing == "no store":
 
@@ -688,14 +682,12 @@ async def test_a_failed_plain_download_says_that_signing_failed_first(tmp_path, 
         with pytest.raises(PermissionError) as failure:
             await step.execute(_context(sandbox, monkeypatch))
     finally:
-        release.set()
         reset_config()
 
-    kind = "TimeoutError" if signing == "hangs" else "OSError"
     recorded = FailedStep.from_exception(
         step, failure.value, started_at_utc="2026-01-01T00:00:00Z", duration_seconds=1.0, is_fatal=True
     )
-    assert recorded.error == f"403 Forbidden\nThe object store could not sign it ({kind})."
+    assert recorded.error == "403 Forbidden\nThe object store could not sign it (OSError)."
 
 
 @pytest.mark.asyncio
@@ -718,32 +710,12 @@ async def test_a_failed_vm_download_notes_the_curl_exit_code_of_the_signed_attem
     ]
 
 
-@pytest.mark.asyncio
-async def test_a_store_that_hangs_while_signing_is_given_up_on(tmp_path, monkeypatch, caplog):
-    release = threading.Event()
+@pytest.mark.parametrize("notes", [[1, "two"], "not a list"])
+def test_recording_an_error_whose_notes_are_not_strings_does_not_fail(notes):
+    error = RuntimeError("boom")
+    error.__notes__ = notes
 
-    class _HungStore(LocalFilesystemObjectStore):
-        def signed_fetch_url(self, url, *, task_instance_id=None):
-            release.wait(5)
-            return SIGNED
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(load_artifact, "_SIGNING_TIMEOUT_S", 0.1)
-    configure(object_store=_HungStore(str(tmp_path / "objects")))
-    sandbox = _sandbox()
-    step = LoadArtifactTaskStep(
-        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
-    )
-
-    try:
-        with caplog.at_level(logging.WARNING):
-            await step.execute(_context(sandbox, monkeypatch))
-    finally:
-        release.set()
-        reset_config()
-
-    sandbox.write_file_from_url.assert_awaited_once_with(PRIVATE, "/work/inputs/report.pdf")
-    assert "could not sign" in caplog.text and "TimeoutError" in caplog.text
+    assert error_text(error) == ("boom\n1\ntwo" if isinstance(notes, list) else "boom")
 
 
 def test_a_store_signs_nothing_by_default(tmp_path):

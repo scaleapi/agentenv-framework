@@ -98,7 +98,8 @@ def classify_failure(exc: BaseException) -> FailureCause:
 
 def error_text(error: BaseException) -> str:
     """``str(error)`` followed by the notes added to it: what a run records of a failure."""
-    return "\n".join([str(error), *getattr(error, "__notes__", ())])
+    notes = getattr(error, "__notes__", ())
+    return "\n".join([str(error), *(str(note) for note in (notes if isinstance(notes, (list, tuple)) else ()))])
 
 
 @dataclass(frozen=True)

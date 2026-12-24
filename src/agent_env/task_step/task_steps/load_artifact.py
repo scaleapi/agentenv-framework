@@ -40,7 +40,6 @@ _FETCHING_SIGNED: ContextVar[str | None] = ContextVar("load_artifact_fetching_si
 _URL_QUERY_RE = re.compile(r"(?i)(https?://[^\s?#]+)\?\S*")
 
 
-_SIGNING_TIMEOUT_S = 30.0
 _CURL_EXIT_RE = re.compile(r"curl: \((\d+)\)")
 
 
@@ -783,9 +782,8 @@ class LoadArtifactTaskStep(TaskStep):
                     signed_url, unsigned_because = None, no_store
                     if store is not None:
                         try:
-                            signed_url = await asyncio.wait_for(
-                                asyncio.to_thread(store.signed_fetch_url, url, task_instance_id=context.instance_id),
-                                _SIGNING_TIMEOUT_S,
+                            signed_url = await asyncio.to_thread(
+                                store.signed_fetch_url, url, task_instance_id=context.instance_id
                             )
                         except Exception as error:
                             unsigned_because = type(error).__name__
