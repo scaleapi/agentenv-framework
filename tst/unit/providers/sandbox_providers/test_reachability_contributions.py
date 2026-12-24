@@ -392,4 +392,27 @@ def test_a_backend_list_that_cannot_be_read_contributes_nothing(monkeypatch, tmp
     _list_backends(tmp_path, '"cf"')
 
     assert all_sandbox_container_env() == {}
+    assert sandbox_request_headers_for_url(_PLATFORM_MCP_URL) == {}
     assert sandbox_provider.all_sandbox_egress_hosts() == ()
+    assert sandbox_provider.all_sandbox_url_rewrites() == {}
+
+
+def test_a_provider_registered_under_two_names_contributes_when_either_is_listed(monkeypatch, tmp_path):
+    monkeypatch.setenv(_CF_ID, "id")
+    monkeypatch.setenv(_CF_SECRET, "secret")
+    (tmp_path / "config.toml").write_text(
+        '[sandbox]\nbackends = ["cf2"]\n' + _CF_TOML + _CF_TOML.replace("providers.cf]", "providers.cf2]"))
+    reset_config()
+
+    assert all_sandbox_container_env() == {_CF_ID: "id", _CF_SECRET: "secret"}
+
+
+def test_a_provider_the_list_leaves_out_still_adds_its_own_hosts_to_the_sandboxes_it_runs(tmp_path):
+    from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
+
+    _list_backends(tmp_path, '["local"]')
+    policy = NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=("example.com",))
+
+    assert _CfProvider.effective_network_policy(policy).allow_hosts == (
+        "example.com", "gw.internal.platform.test", "gw.external.platform.test")
+    assert LocalSandboxProvider.effective_network_policy(policy).allow_hosts == ("example.com",)

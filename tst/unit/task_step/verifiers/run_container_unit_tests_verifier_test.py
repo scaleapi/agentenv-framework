@@ -171,6 +171,21 @@ def test_seed_key_colliding_with_a_reserved_env_var_is_skipped(col):
     assert extra_env == {}
 
 
+def test_a_backend_the_host_does_not_list_still_reserves_its_env_names(monkeypatch, tmp_path):
+    from agent_env.config import reset_config
+
+    (tmp_path / "config.toml").write_text(
+        '[sandbox]\nbackends = ["local"]\n[sandbox.providers.cf]\n'
+        'impl = "tst.unit.providers.sandbox_providers.test_reachability_contributions:_CfProvider"\n')
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(tmp_path / "config.toml"))
+    reset_config()
+    try:
+        _, extra_env = _step()._resolve_command(_ctx(seed={"platform_cf_access_client_id": "x", "plain": "y"}))
+    finally:
+        reset_config()
+    assert extra_env == {"PLAIN": "y"}
+
+
 def test_explicit_override_may_still_set_a_reserved_env_var():
     """Only the seed channel is guarded — an override is deliberate, not an odd column."""
     step = _step()

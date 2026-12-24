@@ -378,10 +378,11 @@ class SandboxProvider(ABC):
 
     @classmethod
     def effective_network_policy(cls, policy: Optional[NetworkPolicy]) -> NetworkPolicy:
-        """``policy`` with the platform's own hosts unioned in; identity unless it allowlists."""
+        """``policy`` with every contributing platform's hosts and this one's own unioned in; identity unless it
+        allowlists."""
         if policy is None:
             return NetworkPolicy()
-        return policy.with_hosts(all_sandbox_egress_hosts())
+        return policy.with_hosts(dict.fromkeys((*all_sandbox_egress_hosts(), *_egress_hosts_of([cls]))))
 
 
 # --- Provider registry: built-ins + config.toml [sandbox.providers] ---
@@ -603,7 +604,8 @@ def contributing_sandbox_provider_classes() -> list[type[SandboxProvider]]:
         allowed = listed_sandbox_backends()
         names = [name for name in _get_sandbox_registry() if allowed is None or name in allowed]
     except Exception:
-        logger.warning("Sandbox registry unavailable; no provider reachability contributions", exc_info=True)
+        logger.warning("Sandbox registry or [sandbox] backends unreadable; no provider reachability contributions",
+                       exc_info=True)
         return []
     return _provider_classes(names)
 
@@ -651,8 +653,12 @@ def all_sandbox_egress_hosts() -> tuple[str, ...]:
     Provider-agnostic like ``all_sandbox_container_env``: at deploy time we do not know
     which platform's URLs the workload will be handed.
     """
+    return _egress_hosts_of(contributing_sandbox_provider_classes())
+
+
+def _egress_hosts_of(classes: list[type[SandboxProvider]]) -> tuple[str, ...]:
     hosts: list[str] = []
-    for cls in contributing_sandbox_provider_classes():
+    for cls in classes:
         hosts += [*cls.URL_REWRITES, *cls.URL_REWRITES.values(), *cls.EGRESS_HOSTS]
     kept: dict[str, None] = {}
     for host in hosts:
