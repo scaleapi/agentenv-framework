@@ -610,6 +610,11 @@ class SnapshotEnvTaskStep(TaskStep):
                     # last segment carries the shape (e.g. gdrive.zip).
                     scheme = urlparse(uri).scheme
                     if scheme and scheme not in ("http", "https"):
+                        snapshots = get_config().get_object_store().object_url(f"{_SNAPSHOT_KEY_PREFIX}/")
+                        if not uri.startswith(snapshots):
+                            raise ValueError(
+                                f"FilePart for '{environment_name}' names {uri!r}, which is not under {snapshots}"
+                            )
                         return uri
                     # A relative uri (e.g. "export-snapshot") means "stream it from
                     # my service endpoint" — resolve against the service base_url so

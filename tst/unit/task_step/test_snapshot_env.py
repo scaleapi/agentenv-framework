@@ -869,7 +869,7 @@ async def test_export_service_to_file_returns_an_object_url_as_the_services_uplo
     nothing streamed or written."""
     store = FakeObjectStore()
     set_object_store(store)
-    uploaded = store.put("snapshots/gdrive.zip", b"PK\x03\x04")
+    uploaded = store.put("agentenv-snapshots/0a1b/gdrive.zip", b"PK\x03\x04")
     _serve_filepart_uri(monkeypatch, uploaded)
 
     out = tmp_path / "export-tmp"
@@ -877,6 +877,32 @@ async def test_export_service_to_file_returns_an_object_url_as_the_services_uplo
 
     assert result == uploaded
     assert not out.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["artifacts/file/other-run/1/data.zip", "agentenv-snapshots-old/gdrive.zip"])
+async def test_export_service_to_file_refuses_an_object_url_outside_the_snapshot_prefix(monkeypatch, tmp_path, key):
+    """A service names only an object under the prefix it uploads snapshots to, not any object the store holds."""
+    store = FakeObjectStore()
+    set_object_store(store)
+    _serve_filepart_uri(monkeypatch, store.put(key, b"PK\x03\x04"))
+
+    out = tmp_path / "export-tmp"
+    with pytest.raises(ValueError, match="not under"):
+        await SnapshotEnvTaskStep._export_environment_to_file("https://gw", "gdrive", str(out), 30)
+    assert not out.exists()
+
+
+@pytest.mark.asyncio
+async def test_export_service_to_file_refuses_an_object_url_in_another_root(monkeypatch, tmp_path):
+    store = FakeObjectStore()
+    set_object_store(store)
+    bundle = tmp_path / "bundle.zip"
+    bundle.write_bytes(b"PK\x03\x04")
+    _serve_filepart_uri(monkeypatch, store.put_file_at("fake://shared/agentenv-snapshots/0a1b/gdrive.zip", str(bundle)))
+
+    with pytest.raises(ValueError, match="not under"):
+        await SnapshotEnvTaskStep._export_environment_to_file("https://gw", "gdrive", str(tmp_path / "export-tmp"), 30)
 
 
 @pytest.mark.asyncio
