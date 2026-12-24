@@ -711,8 +711,13 @@ class LoadArtifactTaskStep(TaskStep):
             async def _load_one(url: str, filename: str) -> None:
                 async with semaphore:
                     dest = f"{destination}/{filename}"
-                    fetch_url = await asyncio.to_thread(sign, url) or url
+                    try:
+                        fetch_url = await asyncio.to_thread(sign, url) or url
+                    except Exception:
+                        logger.warning(f"The object store could not sign {url}; fetching it as written", exc_info=True)
+                        fetch_url = url
                     fetching = _FETCHING_SIGNED.set(fetch_url != url)
+                    failure = None
                     try:
                         if onto_vm_host or agent_on_host:
                             await self._load_url_onto_vm(sandbox, fetch_url, dest)
@@ -725,9 +730,12 @@ class LoadArtifactTaskStep(TaskStep):
                     except Exception as error:
                         if fetch_url == url:
                             raise
-                        raise RuntimeError(f"Could not load {url}: {_without_url_queries(str(error))}") from None
+                        failure = f"Could not load {url}: {_without_url_queries(str(error))}"
                     finally:
                         _FETCHING_SIGNED.reset(fetching)
+                    if failure is not None:
+                        # Raised here, outside the handler, so the sandbox's error and the signature in it are not chained.
+                        raise RuntimeError(failure)
                     logger.info(f"Loaded URL into {target_desc}: {url} -> {dest}")
 
             await asyncio.gather(*(_load_one(u, f) for u, f in downloads))

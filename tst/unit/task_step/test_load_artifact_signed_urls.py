@@ -171,7 +171,7 @@ async def test_a_failed_vm_download_names_the_url_as_written(
 
     assert PRIVATE in str(failure.value)
     assert "signature=abc" not in str(failure.value)
-    assert failure.value.__suppress_context__
+    assert failure.value.__context__ is None
 
 
 def _http_sandbox(status, redirect_to=None):
@@ -314,6 +314,29 @@ async def test_a_failed_download_of_an_unsigned_url_raises_what_the_sandbox_rais
 
     with pytest.raises(httpx.HTTPStatusError):
         await step.execute(_context(_http_sandbox(403), monkeypatch))
+
+
+@pytest.mark.asyncio
+async def test_a_url_is_fetched_as_written_when_the_store_fails_to_sign(tmp_path, monkeypatch, caplog):
+    class _BrokenStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url):
+            raise OSError("token endpoint unreachable")
+
+    monkeypatch.chdir(tmp_path)
+    configure(object_store=_BrokenStore(str(tmp_path / "objects")))
+    sandbox = _sandbox()
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PUBLIC], destination_path="/work/inputs",
+    )
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            await step.execute(_context(sandbox, monkeypatch))
+    finally:
+        reset_config()
+
+    sandbox.write_file_from_url.assert_awaited_once_with(PUBLIC, "/work/inputs/notes.txt")
+    assert "could not sign" in caplog.text
 
 
 def test_a_store_signs_nothing_by_default(tmp_path):

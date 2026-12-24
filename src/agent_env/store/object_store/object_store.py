@@ -163,7 +163,8 @@ class ObjectStore(ABC):
 
     def signed_fetch_url(self, url: str) -> str | None:
         """A short-lived URL to GET in place of ``url``, an https URL a task names for download, when
-        this store can sign a read of what it addresses; None to fetch ``url`` as written."""
+        this store can sign a read of what it addresses; None to fetch ``url`` as written, which is also what
+        the caller does when this raises."""
         return None
 
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
