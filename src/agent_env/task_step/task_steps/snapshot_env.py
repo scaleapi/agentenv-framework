@@ -104,7 +104,7 @@ def _snapshot_upload(card: dict, timeout_seconds: float, sandbox_type: Optional[
 
 async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float,
                                headers: Optional[dict[str, str]]) -> None:
-    """Best-effort: push the object store's shared AWS creds + bucket to a service
+    """Best-effort: push the object store's snapshot AWS creds + bucket to a service
     advertising add_s3_credentials, if the store shares any. Never raises (get_data falls back).
     An @local run's snapshots land in the local stores, so it hands a service no credentials to
     upload one to S3 with; the service returns it instead."""
@@ -120,7 +120,7 @@ async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float
         store = get_config().get_object_store()
         if not isinstance(store, S3ObjectStore):
             return
-        env = await asyncio.to_thread(store.shared_credentials_env)
+        env = await asyncio.to_thread(store.snapshot_credentials_env)
         if "AWS_ACCESS_KEY_ID" not in env:
             return
         params = {

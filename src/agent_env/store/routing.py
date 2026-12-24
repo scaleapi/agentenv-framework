@@ -687,6 +687,9 @@ class LocalRunObjectStore(ObjectStore):
         configured store's credentials, the caller's own, stay with the caller."""
         return {}
 
+    def snapshot_credentials_env(self) -> dict[str, str]:
+        return {}
+
     def issue_read_grant(self, object_url: str, *, expires_in: int | None = None) -> HttpGetGrant:
         return self._at(object_url).issue_read_grant(object_url, **_lifetime(expires_in))
 
