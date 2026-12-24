@@ -470,6 +470,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             services:
               servicedb:
                 image: public.ecr.aws/docker/library/postgres:16-alpine
+                command: ["postgres", "-c", "max_connections=300"]
                 environment:
                   - POSTGRES_USER=agentenv
                   - POSTGRES_PASSWORD=agentenv
@@ -1634,6 +1635,7 @@ class EnvironmentGatewayProvider(_SandboxEnvironmentProvider):
             image_name=self._state_provider.container_store_image(),
             port=spec.port,
             env=spec.env,
+            command=spec.command,
             **_size_kwargs(deploy.cpu, None),
             disk_size_gb=deploy.disk_size_gb, timeout=deploy.ttl_seconds,
             expose_externally=False,

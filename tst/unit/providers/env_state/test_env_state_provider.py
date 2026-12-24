@@ -1,7 +1,11 @@
 """Tests for the EnvStateProvider abstraction + LocalPostgresStateProvider"""
 
-import pytest
+import json
 
+import pytest
+import yaml
+
+from agent_env.env.bootstrap import SERVICE_DB_DOCKERFILE
 from agent_env.env.envs.service_db import DB_NAME, DB_PASSWORD, DB_USER, SERVICE_DB_PORT, ServiceDBConfig
 from agent_env.providers.env_state import (
     EnvStateInstance,
@@ -18,7 +22,7 @@ from agent_env.providers.env_state import (
 from agent_env.providers.env_state.store import ENV_STATE_INSTANCES_COLLECTION
 from agent_env.store.document_store import Filter
 from agent_env.config import get_config, set_document_store
-from agent_env.providers.env_state.local_postgres import _STOCK_POSTGRES_IMAGE
+from agent_env.providers.env_state.local_postgres import _STOCK_POSTGRES_IMAGE, SERVICE_DB_COMMAND
 from agent_env.store import EcrImageStore, OciRegistryImageStore
 from tst.unit.store.fakes import FakeDocumentStore
 
@@ -148,8 +152,21 @@ def test_local_store_spec():
         "retries": 5,
     }
     assert spec.port == SERVICE_DB_PORT
+    assert spec.command == ["postgres", "-c", "max_connections=300"]
     assert 'CREATE SCHEMA IF NOT EXISTS "slack";' in spec.init_sql
     assert "public._changelog" in spec.init_sql
+
+
+def test_the_compose_servicedb_starts_postgres_with_300_connections():
+    lines = LocalPostgresStateProvider(service_db_config=ServiceDBConfig()).render_healthcheck_service(["slack"])
+    servicedb = yaml.safe_load("\n".join(["services:", *lines]))["services"]["servicedb"]
+    assert servicedb["command"] == ["postgres", "-c", "max_connections=300"]
+
+
+def test_the_service_db_image_started_with_no_command_runs_the_command_a_deploy_passes():
+    (cmd,) = [line.removeprefix("CMD ") for line in SERVICE_DB_DOCKERFILE.read_text().splitlines()
+              if line.startswith("CMD ")]
+    assert json.loads(cmd) == list(SERVICE_DB_COMMAND) == ["postgres", "-c", "max_connections=300"]
 
 
 def test_get_init_script_schemas_and_changelog():

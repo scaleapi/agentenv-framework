@@ -807,6 +807,14 @@ async def test_the_deploys_cpu_reaches_every_container():
 
 
 @pytest.mark.asyncio
+async def test_container_mode_starts_the_servicedb_with_300_connections():
+    """The container may run stock postgres, which has no CMD of agent-env's, so the deploy passes the command."""
+    calls = await _run_container_deploy()
+    db = next(c for c in calls if c["image_name"].endswith("postgres"))
+    assert db["command"] == ["postgres", "-c", "max_connections=300"]
+
+
+@pytest.mark.asyncio
 async def test_container_mode_injects_the_registered_environment_name():
     """As in compose mode, the MCP server gets its registered name, which the SDK serves as its card name."""
     calls = await _run_container_deploy()
