@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from unittest.mock import AsyncMock
 
 import httpx
@@ -24,7 +25,7 @@ SIGNED = "https://files.example/private/report.pdf?signature=abc"
 
 
 class _SigningStore(LocalFilesystemObjectStore):
-    def signed_fetch_url(self, url: str) -> str | None:
+    def signed_fetch_url(self, url: str, *, task_instance_id: str | None = None) -> str | None:
         return SIGNED if url == PRIVATE else None
 
 
@@ -181,7 +182,7 @@ def _http_sandbox(status, redirect_to=None):
     sandbox = _sandbox()
 
     def reply(request):
-        if redirect_to and request.url.host == "files.example":
+        if redirect_to and request.url.host == "files.example" and request.url.query:
             return httpx.Response(307, headers={"location": redirect_to})
         return httpx.Response(status, content=b"pdf")
 
@@ -209,7 +210,7 @@ async def test_a_redirected_signed_download_keeps_the_signature_out_of_the_log_a
     with caplog.at_level(logging.INFO, logger="httpx"):
         try:
             await step.execute(_context(_http_sandbox(status, REDIRECT), monkeypatch))
-        except RuntimeError as error:
+        except httpx.HTTPStatusError as error:
             failure = str(error)
 
     assert "eu.files.example/private/report.pdf" in caplog.text
@@ -223,7 +224,7 @@ async def test_a_signed_url_the_client_respells_keeps_the_signature_out_of_the_l
     tmp_path, monkeypatch, caplog
 ):
     class _PortStore(LocalFilesystemObjectStore):
-        def signed_fetch_url(self, url):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
             return "https://FILES.example:443/private/report.pdf?signature=abc"
 
     monkeypatch.chdir(tmp_path)
@@ -233,7 +234,7 @@ async def test_a_signed_url_the_client_respells_keeps_the_signature_out_of_the_l
     )
 
     try:
-        with caplog.at_level(logging.INFO, logger="httpx"), pytest.raises(RuntimeError) as failure:
+        with caplog.at_level(logging.INFO, logger="httpx"), pytest.raises(httpx.HTTPStatusError) as failure:
             await step.execute(_context(_http_sandbox(403), monkeypatch))
     finally:
         reset_config()
@@ -300,11 +301,13 @@ async def test_a_failed_http_download_names_the_url_as_written(
 
     with (
         caplog.at_level(logging.INFO, logger="httpx"),
-        pytest.raises(RuntimeError) as failure,
+        pytest.raises(httpx.HTTPStatusError) as failure,
     ):
         await step.execute(_context(_http_sandbox(403), monkeypatch))
 
-    assert "HTTPStatusError" in str(failure.value) and "403" in str(failure.value) and PRIVATE in str(failure.value)
+    assert "403" in str(failure.value) and PRIVATE in str(failure.value)
+    assert failure.value.__context__ is None
+    assert "through its signed URL (HTTPStatusError" in caplog.text
     assert "signature=abc" not in str(failure.value)
     assert "signature=abc" not in caplog.text
 
@@ -328,7 +331,7 @@ async def test_a_failed_download_of_an_unsigned_url_raises_what_the_sandbox_rais
 @pytest.mark.asyncio
 async def test_the_local_sandbox_keeps_the_signature_out_of_its_log_and_error(tmp_path, monkeypatch, caplog):
     class _LoopbackStore(LocalFilesystemObjectStore):
-        def signed_fetch_url(self, url):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
             return f"{url}?signature=abc"
 
     monkeypatch.chdir(tmp_path)
@@ -375,7 +378,7 @@ async def test_a_traceback_a_sandbox_logs_during_a_signed_download_loses_the_sig
 @pytest.mark.asyncio
 async def test_a_url_is_fetched_as_written_when_the_store_fails_to_sign(tmp_path, monkeypatch, caplog):
     class _BrokenStore(LocalFilesystemObjectStore):
-        def signed_fetch_url(self, url):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
             raise OSError("token endpoint unreachable")
 
     monkeypatch.chdir(tmp_path)
@@ -393,6 +396,88 @@ async def test_a_url_is_fetched_as_written_when_the_store_fails_to_sign(tmp_path
 
     sandbox.write_file_from_url.assert_awaited_once_with(PUBLIC, "/work/inputs/notes.txt")
     assert "could not sign" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_signed_url_that_does_not_download_is_fetched_as_written(signing_store, monkeypatch, caplog):
+    sandbox = _sandbox()
+    fetched = []
+
+    async def _only_the_plain_host_is_reachable(url, dest, **kwargs):
+        fetched.append(url)
+        if url == SIGNED:
+            raise ConnectionError(f"egress refused {url}")
+
+    sandbox.write_file_from_url.side_effect = _only_the_plain_host_is_reachable
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        await step.execute(_context(sandbox, monkeypatch))
+
+    assert fetched == [SIGNED, PRIVATE]
+    assert "through its signed URL (ConnectionError" in caplog.text
+    assert "signature=abc" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_signing_error_that_holds_a_signed_url_is_logged_without_the_signature(tmp_path, monkeypatch, caplog):
+    class _LeakyStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
+            raise OSError(f"could not check {SIGNED}")
+
+    monkeypatch.chdir(tmp_path)
+    configure(object_store=_LeakyStore(str(tmp_path / "objects")))
+    sandbox = _sandbox()
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PRIVATE], destination_path="/work/inputs",
+    )
+
+    try:
+        with caplog.at_level(logging.DEBUG):
+            await step.execute(_context(sandbox, monkeypatch))
+    finally:
+        reset_config()
+
+    sandbox.write_file_from_url.assert_awaited_once_with(PRIVATE, "/work/inputs/report.pdf")
+    assert "could not sign" in caplog.text and "OSError" in caplog.text
+    assert "signature=abc" not in caplog.text
+    assert not any(record.exc_info for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_the_store_is_told_which_run_asks_and_is_built_off_the_event_loop(tmp_path, monkeypatch):
+    asked = []
+
+    class _RecordingStore(LocalFilesystemObjectStore):
+        def signed_fetch_url(self, url, *, task_instance_id=None):
+            asked.append((url, task_instance_id, threading.current_thread() is threading.main_thread()))
+            return None
+
+    monkeypatch.chdir(tmp_path)
+    configure(object_store=_RecordingStore(str(tmp_path / "objects")))
+    built_on_main = []
+    build = type(get_config()).get_object_store
+
+    def _recording_build(self):
+        built_on_main.append(threading.current_thread() is threading.main_thread())
+        return build(self)
+
+    monkeypatch.setattr(type(get_config()), "get_object_store", _recording_build)
+    context = _context(_sandbox(), monkeypatch)
+    context.instance_id = "run-7"
+    step = LoadArtifactTaskStep(
+        id="load", version=None, sandbox_name="bundler", urls=[PUBLIC], destination_path="/work/inputs",
+    )
+
+    try:
+        await step.execute(context)
+    finally:
+        reset_config()
+
+    assert asked == [(PUBLIC, "run-7", False)]
+    assert built_on_main == [False]
 
 
 def test_a_store_signs_nothing_by_default(tmp_path):

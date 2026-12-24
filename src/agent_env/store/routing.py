@@ -667,8 +667,8 @@ class LocalRunObjectStore(ObjectStore):
     def signed_get_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         return self._at(object_url).signed_get_url(object_url, expires_in)
 
-    def signed_fetch_url(self, url: str) -> str | None:
-        return self.configured.signed_fetch_url(url)
+    def signed_fetch_url(self, url: str, *, task_instance_id: str | None = None) -> str | None:
+        return self.configured.signed_fetch_url(url, task_instance_id=task_instance_id)
 
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         return self._writing(object_url).signed_put_url(object_url, expires_in)
