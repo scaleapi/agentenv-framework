@@ -1823,6 +1823,7 @@ class Gateway:
             parameters=input_schema,
             fn_metadata=FuncMetadata(arg_model=arg_model),
             is_async=True,
+            annotations=tool.annotations,  # the server's own hints: a client decides on readOnlyHint whether to ask
         )
 
     @staticmethod
