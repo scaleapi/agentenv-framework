@@ -585,8 +585,7 @@ def registered_sandbox_provider_classes() -> list[type[SandboxProvider]]:
     """Every registered provider class, de-duplicated, in registry order.
 
     Best-effort: an unbuildable registry or an unloadable provider is skipped
-    rather than raised. These feed *contribution* helpers on deploy paths — a
-    provider nobody is deploying to must not be able to fail a deploy. Genuine
+    rather than raised, so a provider nobody is deploying to cannot fail a deploy. Genuine
     config errors still fail loud wherever a provider is actually built.
     """
     try:
@@ -647,7 +646,7 @@ def all_sandbox_container_env() -> dict[str, str]:
 
 
 def all_sandbox_egress_hosts() -> tuple[str, ...]:
-    """Every sandbox platform's own hosts, so a restricted workload can still reach its env.
+    """Every contributing platform's own hosts, so a restricted workload can still reach its env.
 
     Provider-agnostic like ``all_sandbox_container_env``: at deploy time we do not know
     which platform's URLs the workload will be handed.
