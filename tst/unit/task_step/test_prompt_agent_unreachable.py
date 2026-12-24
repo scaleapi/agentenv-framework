@@ -98,16 +98,19 @@ async def test_a_user_sim_that_stops_answering_ends_the_conversation_not_the_run
 @pytest.fixture
 def retried(tmp_path, monkeypatch):
     """A run's instance, and what its solver is sent in order: ``("send", url)`` and ``("cancel", url, task id)``.
-    The first poll gives up without its cancel landing; ``cancel_lands`` says whether a later cancel does."""
+    The first poll gives up without its cancel landing, raising ``give_up(sandbox_id, task_id)``; ``cancel_lands`` says
+    whether a later cancel does."""
     set_document_store(LocalSqliteDocumentStore(str(tmp_path / "instances.db")))
     run = type("Run", (), {"instance_id": TaskInstanceStore().create_instance("task", 1, 1).instance_id,
-                           "sent": [], "cancel_lands": True})
+                           "sent": [], "cancel_lands": True,
+                           "give_up": staticmethod(lambda sandbox_id, task_id: AgentUnreachableError(
+                               f"The agent on sandbox {sandbox_id} stopped answering", task_id=task_id))})
     polls = []
 
     async def poll(url, task_id, timeout, interval, *, sandbox_id=None):
         polls.append(task_id)
         if len(polls) == 1:
-            raise AgentUnreachableError(f"The agent on sandbox {sandbox_id} stopped answering", task_id=task_id)
+            raise run.give_up(sandbox_id, task_id)
         return _completed("done")
 
     async def cancel(url, task_id):
@@ -130,6 +133,25 @@ def retried(tmp_path, monkeypatch):
 async def test_a_retry_ends_the_task_its_earlier_try_gave_up_on_before_it_sends(retried):
     step = PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver")
     with pytest.raises(AgentUnreachableError):
+        await step.execute(_context(instance_id=retried.instance_id))
+
+    result = await step.execute(_context(instance_id=retried.instance_id))
+
+    assert result.prompt_responses[-1].response == "done"
+    assert retried.sent == [("send", "http://solver"), ("cancel", "http://solver", "http://solver#task"),
+                            ("send", "http://solver")]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_ends_the_task_an_earlier_try_ran_out_of_time_on_before_it_sends(retried):
+    def timed_out(sandbox_id, task_id):
+        error = TimeoutError(f"A2A task {task_id} did not complete within 60s")
+        error.task_id, error.canceled = task_id, False
+        return error
+
+    retried.give_up = timed_out
+    step = PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver")
+    with pytest.raises(TimeoutError, match="did not complete"):
         await step.execute(_context(instance_id=retried.instance_id))
 
     result = await step.execute(_context(instance_id=retried.instance_id))

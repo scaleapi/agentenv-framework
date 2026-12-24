@@ -27,7 +27,9 @@ UNREACHABLE_AFTER_SECONDS = 60
 _UNREACHABLE_MIN_POLLS = 3
 # What a proxy in front of the agent answers when it can't reach it; any other status is the agent answering.
 _GATEWAY_STATUSES = frozenset({502, 503, 504})
-_CANCEL_TIMEOUT_SECONDS = 10
+# Each try's timeout for tasks/cancel. A busy agent is the one whose first cancel times out, so a try that gets no
+# answer (a transport error or a 5xx) is sent again with a longer one.
+_CANCEL_TIMEOUTS_SECONDS = (10, 30)
 # The A2A tasks ``poll_a2a_task`` is polling in this process, or that ``wake_poll`` woke before their poll began, each
 # with the event ``wake_poll`` sets. A task its waker just ended can show as working for a moment longer, so a woken
 # poll asks again every _WOKEN_POLL_SECONDS for up to _WOKEN_FOR_SECONDS before going back to its interval.
@@ -247,8 +249,11 @@ async def _poll(
                 f"The agent on sandbox {sandbox_id} stopped answering: {unanswered} polls in a row over "
                 f"{silent:.0f}s got no reply (last: {last_failure})", task_id=task_id, canceled=canceled)
 
-    await cancel_a2a_task(a2a_url, task_id)
-    raise TimeoutError(f"A2A task {task_id} did not complete within {timeout_seconds}s")
+    timed_out = TimeoutError(f"A2A task {task_id} did not complete within {timeout_seconds}s")
+    # A plain TimeoutError, as runs record it by name, carrying what AgentUnreachableError does: a step whose cancel
+    # went unanswered keeps the task for its next try to end.
+    timed_out.task_id, timed_out.canceled = task_id, await cancel_a2a_task(a2a_url, task_id)
+    raise timed_out
 
 
 async def _nap(woken: asyncio.Event, seconds: float) -> bool:
@@ -261,24 +266,32 @@ async def _nap(woken: asyncio.Event, seconds: float) -> bool:
 
 
 async def cancel_a2a_task(a2a_url: str, task_id: str) -> bool:
-    """POST /a2a tasks/cancel, so the agent stops working on ``task_id``; whether the agent answered it. Best
+    """POST /a2a tasks/cancel, so the agent stops working on ``task_id``; whether the agent answered it. A try the
+    agent doesn't answer (a transport error or a 5xx) is sent again, up to one per _CANCEL_TIMEOUTS_SECONDS. Best
     effort: an agent that can't be reached, or won't cancel, is only logged."""
-    try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(f"{a2a_url}/a2a", json={
-                "jsonrpc": "2.0", "id": "cancel", "method": "tasks/cancel",
-                "params": {"id": task_id},
-            }, timeout=_CANCEL_TIMEOUT_SECONDS)
-        resp.raise_for_status()
-        error = resp.json().get("error")
-    except (httpx.HTTPError, ValueError) as e:
-        logger.warning(f"Couldn't cancel A2A task {task_id}: {type(e).__name__}: {e}")
-        return False
-    if error:
-        logger.warning(f"The agent didn't cancel A2A task {task_id}: {error}")
-    else:
-        logger.info(f"Canceled A2A task {task_id}")
-    return True
+    for attempt, timeout in enumerate(_CANCEL_TIMEOUTS_SECONDS, start=1):
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(f"{a2a_url}/a2a", json={
+                    "jsonrpc": "2.0", "id": "cancel", "method": "tasks/cancel",
+                    "params": {"id": task_id},
+                }, timeout=timeout)
+            resp.raise_for_status()
+            error = resp.json().get("error")
+        except (httpx.HTTPError, ValueError) as e:
+            unanswered = isinstance(e, httpx.TransportError) or (
+                isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500)
+            logger.warning(f"Couldn't cancel A2A task {task_id} (try {attempt}/{len(_CANCEL_TIMEOUTS_SECONDS)}): "
+                           f"{type(e).__name__}: {e}")
+            if unanswered and attempt < len(_CANCEL_TIMEOUTS_SECONDS):
+                continue
+            return False
+        if error:
+            logger.warning(f"The agent didn't cancel A2A task {task_id}: {error}")
+        else:
+            logger.info(f"Canceled A2A task {task_id}")
+        return True
+    return False
 
 
 _USAGE_FIELDS = frozenset(f.name for f in fields(Usage)) - {"provider_details"}
