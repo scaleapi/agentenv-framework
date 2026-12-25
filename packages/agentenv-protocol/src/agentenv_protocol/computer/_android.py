@@ -6,14 +6,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import math
 import os
 import re
 import shlex
 import subprocess
 import time
+import xml.etree.ElementTree as ElementTree
 
 from PIL import Image as PILImage
 from pydantic import Field
+
+from ..agent_env_environment import tool
+from ..tool_context import ToolContext
 
 from ._android_backend import AndroidBackend, NoNewFrame, Shot
 from ._android_helper import MAX_TEXT_BYTES, HelperKeyboard, adb_path
@@ -23,7 +28,7 @@ from .driver import ComputerDriverEnvironment
 from .errors import (ComputerError, DeliveryFailed, DeviceUnavailable, LimitExceeded, TargetUnavailable,
                      Unsupported)
 from .operations import (Display, Effect, Image, ReadyCheck, capture, click, display, drag, phone_button, phone_open,
-                         press, scroll, type_text)
+                         press, scroll, set_display, type_text)
 from .platform import Platform
 from .settings import ComputerSettings
 
@@ -32,6 +37,9 @@ __all__ = ["AndroidDriver", "AndroidGrpcDriver", "AndroidSettings", "GRPC_ENV", 
 GETPROP_TIMEOUT_S = 30.0
 #: Android takes taps closer than 40 ms apart for one; the design's double tap waits twice that.
 DOUBLE_TAP_GAP_S = 0.08
+#: How long a turned phone may take to send frames turned with it.
+TURN_WAIT_S = 5.0
+TURN_POLL_S = 0.2
 #: Android flings a finger that lifts within 40 ms of moving; a moved finger rests this long first.
 SETTLE_S = 0.1
 #: A scroll is a swipe the other way: the emulator drops wheel input on a phone AVD, whose only pointer is its
@@ -58,12 +66,128 @@ OPEN_TIMEOUT_S = 30.0
 NS_PER_MS = 1_000_000
 #: The zone a deploy gives the computer, its ``timezone`` setting, which the phone is put in once it has booted.
 TIMEZONE_ENV = "AGENTENV_SETTING_TIMEZONE"
+#: The helper keyboard, which typing goes through, so the phone isn't ready until it's the selected one.
+HELPER_IME = "dev.agentenv.helper/.HelperIme"
+#: How long the emulator's gRPC API, adb or the Android framework may stay down before a ready check says the
+#: computer has failed for good; the emulator dying stops the computer itself.
+DOWN_FOR_GOOD_S = 60.0
+#: How many times system_server may restart under one driver before the framework counts as crash-looping.
+SERVER_RESTARTS = 3
+#: What the phone says of its framework and keyboard, a ``name=value`` a line; the keyboard only once it has booted,
+#: since ``settings`` waits on the framework.
+STATE = ('echo "boot=$(getprop sys.boot_completed)"; echo "zygote=$(getprop init.svc.zygote)"; '
+         'echo "server=$(pidof system_server)"; '
+         '[ "$(getprop sys.boot_completed)" = 1 ] && echo "ime=$(settings get secure default_input_method)"; true')
+#: Where uiautomator writes the screen's UI tree: the shell user's scratch folder, under a name of each dump's own.
+UI_DUMP_DIR = "/data/local/tmp"
+#: The most elements ``get_ui_tree`` lists, so a long list can't flood the agent's context.
+UI_TREE_LINES = 300
+#: The most characters ``get_ui_tree``'s lines add up to, and that one element's text or description shows; past
+#: either, what's left out is counted.
+UI_TREE_CHARS = 30_000
+UI_TEXT_CHARS = 200
+#: The states an element's line names, as uiautomator's attribute says each.
+UI_STATES = ("clickable", "long-clickable", "scrollable", "checkable", "checked", "focused", "selected", "password")
+_BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
 _ABI_ARCH = {"x86_64": "amd64", "arm64-v8a": "arm64"}
 
 
 class AndroidSettings(ComputerSettings):
-    #: The width of a captured frame; its height keeps the screen's aspect.
+    #: The width of a captured frame with the phone in portrait, its height in landscape; the other side keeps the
+    #: screen's aspect.
     frame_width: int = Field(default=720, ge=1, le=4096)
+
+
+def _shown_text(text: str) -> str:
+    """An element's text on one line, its newlines as ``\\n``, cut at ``UI_TEXT_CHARS`` with the rest counted."""
+    text = text.replace("\\", "\\\\").replace("\n", "\\n")
+    return text if len(text) <= UI_TEXT_CHARS else f"{text[:UI_TEXT_CHARS]}… ({len(text) - UI_TEXT_CHARS} more chars)"
+
+
+def to_panel(x: float, y: float, screen: tuple[int, int], turns: int) -> tuple[float, float]:
+    """(x, y) on a ``screen`` (width, height) turned ``turns`` quarter turns, in the panel's own portrait pixels."""
+    width, height = screen
+    return {0: (x, y), 1: (height - 1 - y, x), 2: (width - 1 - x, height - 1 - y), 3: (y, width - 1 - x)}[turns]
+
+
+def from_panel(x: float, y: float, screen: tuple[int, int], turns: int) -> tuple[float, float]:
+    """``to_panel`` undone: the panel's (x, y) on a ``screen`` (width, height) turned ``turns`` quarter turns."""
+    width, height = screen
+    return {0: (x, y), 1: (y, height - 1 - x), 2: (width - 1 - x, height - 1 - y), 3: (width - 1 - y, x)}[turns]
+
+
+def ui_tree_lines(dump: str, scale: float, limit: int = UI_TREE_LINES, chars: int = UI_TREE_CHARS,
+                  screen: tuple[int, int] | None = None, turns: int = 0) -> list[str]:
+    """uiautomator's ``dump`` as a line an element, indented by depth: each that says something (text, a
+    description, a resource id) or that takes input, with its class, its states, and its centre and bounds in the
+    frame's pixels (the screen's at ``scale``), where a tap lands on it. Layout that does neither is left out, its
+    children shown at its depth. Each text is cut to ``UI_TEXT_CHARS`` on one line; past ``limit`` lines or
+    ``chars`` characters, the rest are counted.
+
+    The dump is in Android's display, turned by its ``rotation``; the frame, a ``screen`` turned ``turns``. They
+    differ when the phone is turned but the app stays upright, so the bounds are turned from the one to the other."""
+    lines: list[str] = []
+    root = _parsed(dump)
+    rotation = int(root.get("rotation", "0") or 0) % 4
+    if screen is None or rotation == turns:
+        def placed(x: int, y: int) -> tuple[float, float]:
+            return x, y
+    else:
+        # Android's display, as wide and tall as the screen when the two are turned alike, else the other way.
+        display = screen if (rotation - turns) % 2 == 0 else (screen[1], screen[0])
+
+        def placed(x: int, y: int) -> tuple[float, float]:
+            return from_panel(*to_panel(x, y, display, rotation), screen, turns)
+    left = 0
+    used = 0
+
+    def walk(node: ElementTree.Element, depth: int) -> None:
+        nonlocal left, used
+        for child in node.findall("node"):
+            a = child.attrib
+            states = [state for state in UI_STATES if a.get(state) == "true"]
+            if a.get("class", "").endswith("EditText"):
+                states.insert(0, "editable")
+            said = [f'"{_shown_text(a["text"])}"' if a.get("text") else "",
+                    f'desc="{_shown_text(a["content-desc"])}"' if a.get("content-desc") else "",
+                    f"id={a['resource-id']}" if a.get("resource-id") else ""]
+            shown = any(said) or {"clickable", "editable", "scrollable", "checkable"} & set(states)
+            if shown and (m := _BOUNDS.fullmatch(a.get("bounds", ""))):
+                (ax, ay), (bx, by) = (placed(int(m[1]), int(m[2])), placed(int(m[3]), int(m[4])))
+                x1, y1, x2, y2 = (round(v * scale) for v in (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)))
+                parts = [a.get("class", "").rsplit(".", 1)[-1], *filter(None, said), *states]
+                line = f"{'  ' * depth}{' '.join(parts)} at ({(x1 + x2) // 2}, {(y1 + y2) // 2}) [{x1},{y1}][{x2},{y2}]"
+                if not left and len(lines) < limit and used + len(line) <= chars:
+                    lines.append(line)
+                    used += len(line) + 1
+                else:
+                    left += 1
+            walk(child, depth + 1 if shown else depth)
+
+    walk(root, 0)
+    return lines + ([f"... and {left} more elements"] if left else [])
+
+
+def _parsed(dump: str) -> ElementTree.Element:
+    try:
+        return ElementTree.fromstring(dump)
+    except ElementTree.ParseError as e:
+        raise DeliveryFailed(f"uiautomator's dump isn't XML: {e}") from None
+
+
+def device_screen() -> tuple[int, int] | None:
+    """The device's screen in portrait, from ``wm size`` through adb: its override size where it has one, else its
+    physical size; None when adb or the window manager can't say."""
+    try:
+        out = subprocess.run([adb_path(), "shell", "wm size"], capture_output=True, text=True,
+                             timeout=GETPROP_TIMEOUT_S, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sizes = dict(re.findall(r"^\s*(Physical|Override) size: (\d+x\d+)\s*$", out, re.M))
+    if not (size := sizes.get("Override") or sizes.get("Physical")):
+        return None
+    width, height = sorted(map(int, size.split("x")))
+    return width, height
 
 
 def device_platform() -> Platform:
@@ -91,14 +215,22 @@ class AndroidDriver(ComputerDriverEnvironment):
     keys = ("Enter", "Backspace", "Tab", "Escape", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
             "Home", "End", "PageUp", "PageDown")
     Settings = AndroidSettings
+    #: The phone in portrait and turned to landscape, at the launcher's default screen: what the card a put records
+    #: lists. A driver reading its platform from the device lists that device's own two sizes instead.
+    display_modes = ((1080, 2400), (2400, 1080))
     #: From this Android release (API 29), an AVD with hw.keyboard = no gets only the system keys.
     KEYBOARD_REQUIRED_FROM = 10
 
     def __init__(self, settings: ComputerSettings | None = None, platform: Platform | None = None) -> None:
         super().__init__(settings, platform if platform is not None else device_platform())
+        if platform is None and (upright := device_screen()) is not None:
+            # The phone's own two sizes, which the card served from here lists; the class's are the default screen's.
+            self.display_modes = (upright, upright[::-1])
         self.backend = self.make_backend()
         self.keyboard = HelperKeyboard()
         self._screen: tuple[int, int] | None = None
+        #: How far the phone is turned, as the frame it gave ``_screen`` from said.
+        self._turns = 0
         self._held: tuple[float, float] | None = None
         #: When this driver last sent the device an input, in Unix microseconds: frames drawn before it can't show it.
         self._input_us = 0
@@ -108,6 +240,12 @@ class AndroidDriver(ComputerDriverEnvironment):
         self._grabbing = asyncio.Lock()
         #: The zone this driver last put the phone in, with its time: None until it has.
         self._zone: str | None = None
+        #: Since when each ready check that's down has been down, by its name, in ``time.monotonic`` seconds.
+        self._down_since: dict[str, float] = {}
+        #: The system_server processes this driver has seen, by pid: more than one is a restart.
+        self._servers: set[str] = set()
+        #: Whether this driver has seen Android booted: once it has, a framework that's down is restarting.
+        self._was_booted = False
 
     def make_backend(self) -> AndroidBackend:
         """The backend this driver's calls go through: the emulator's gRPC API."""
@@ -115,22 +253,30 @@ class AndroidDriver(ComputerDriverEnvironment):
 
     async def _screenshot(self, width: int = 0, height: int = 0, png: bool = False) -> Shot:
         """A frame at ``width`` x ``height``, or at the screen's size when they are 0, of a screen that's on and
-        upright; raw unless ``png``, so ``NoNewFrame`` when nothing has been drawn since the last."""
+        turned as the driver last saw it; raw unless ``png``, so ``NoNewFrame`` when nothing has been drawn since the
+        last."""
         shot = await self.backend.screenshot(width, height, png)
         if not shot.width:
             raise DeviceUnavailable("the screen is off")
-        if not shot.portrait:
-            raise Unsupported("the screen is rotated, and this driver works in portrait only")
+        if self._screen is not None and shot.turns != self._turns:
+            # Turned by something other than this driver: the screen is read afresh on the next call, and the last
+            # frame, the screen as it was turned, is never shown for it (a half turn keeps its size).
+            self._screen, self._last = None, None
+            raise DeviceUnavailable("the phone was turned while its screen was being read: read it again")
         return shot
 
     async def _screen_size(self) -> tuple[int, int]:
+        """The screen's size as the phone is turned now."""
         if self._screen is None:
             shot = await self._screenshot(png=True)
-            self._screen = (shot.width, shot.height)
+            self._screen, self._turns = (shot.width, shot.height), shot.turns
         return self._screen
 
     def _scale(self, screen: tuple[int, int]) -> float:
-        return min(self.settings.frame_width, screen[0]) / screen[0]
+        """Frame pixels a screen pixel: ``frame_width`` across the screen's shorter side, however the phone is
+        turned."""
+        side = min(screen)
+        return min(self.settings.frame_width, side) / side
 
     def _frame_size(self, screen: tuple[int, int]) -> tuple[int, int]:
         """The capture's size as the base class checks it: the screen's at ``_scale``."""
@@ -142,6 +288,8 @@ class AndroidDriver(ComputerDriverEnvironment):
         self._input_us = time.time_ns() // 1000
 
     async def _touch(self, x: float, y: float, pressure: int) -> None:
+        """The finger at (x, y) on the screen as it's turned, which the emulator takes in portrait's pixels."""
+        x, y = to_panel(x, y, await self._screen_size(), self._turns)
         self._sending()
         await self.backend.touch(round(x), round(y), pressure)
 
@@ -187,7 +335,31 @@ class AndroidDriver(ComputerDriverEnvironment):
     @display
     async def screen(self) -> Display:
         screen = await self._screen_size()
-        return Display(screen[0], screen[1], self._scale(screen))
+        return Display(screen[0], screen[1], self._scale(screen), self._turns)
+
+    @set_display
+    async def turn(self, width, height, scale) -> Display:
+        """Turn the phone to portrait or landscape, its two sizes: frames turn with it, and Android turns its UI when
+        auto-rotate is on (as it is by default) and the app in front allows it."""
+        screen = await self._screen_size()
+        upright = (min(screen), max(screen))
+        if (width, height) not in (upright, upright[::-1]):
+            raise Unsupported(f"this phone's screen is {upright[0]}×{upright[1]}: it turns to that or "
+                              f"{upright[1]}×{upright[0]}")
+        if not math.isclose(scale, self._scale(screen)):
+            raise Unsupported(f"a phone's frames are at scale {self._scale(screen):.3g}, set by its frame_width setting")
+        if (width, height) != screen:
+            await self.backend.turn(0 if width < height else 1)
+            deadline = time.monotonic() + TURN_WAIT_S
+            while True:
+                self._screen, self._last = None, None
+                if await self._screen_size() == (width, height):
+                    break
+                if time.monotonic() >= deadline:
+                    raise DeliveryFailed(f"the phone didn't turn to {width}×{height} within {TURN_WAIT_S:.0f} s")
+                await asyncio.sleep(TURN_POLL_S)
+        await self._screen_size()
+        return Display(width, height, self._scale((width, height)), self._turns)
 
     @capture
     async def grab(self) -> Image | PILImage.Image:
@@ -238,18 +410,65 @@ class AndroidDriver(ComputerDriverEnvironment):
         return frame if frame.size == size else frame.resize(size)
 
     async def ready_checks(self) -> list[ReadyCheck]:
+        """The emulator's gRPC API and adb answering, Android booted with its framework up, the helper keyboard
+        selected and the clock set. One down for ``DOWN_FOR_GOOD_S`` has failed for good, as has a framework that's
+        stopped or that crash-loops."""
         try:
             status = await self.backend.status()
+            checks = [self._lasting("grpc", True, f"emulator {status.version}")]
         except DeviceUnavailable as e:
-            return [ReadyCheck("grpc", False, e.message)]
-        major = (self.platform.version or "").split(".")[0]
-        older = major.isdigit() and int(major) < self.KEYBOARD_REQUIRED_FROM
-        keyboard = status.hardware.get("hw.keyboard", "true") not in ("false", "no") or older
-        return [ReadyCheck("grpc", True, f"emulator {status.version}"),
-                ReadyCheck("booted", status.booted, "booted" if status.booted else "still booting"),
-                ReadyCheck("keyboard", keyboard, "hw.keyboard" if keyboard else
-                           "the AVD has hw.keyboard = no, so the emulator drops typed letters", final=not keyboard),
-                await self._clock() if status.booted else ReadyCheck("clock", False, "waiting for Android to boot")]
+            status, checks = None, [self._lasting("grpc", False, e.message)]
+        if status is not None:
+            major = (self.platform.version or "").split(".")[0]
+            older = major.isdigit() and int(major) < self.KEYBOARD_REQUIRED_FROM
+            keyboard = status.hardware.get("hw.keyboard", "true") not in ("false", "no") or older
+            checks.append(ReadyCheck("keyboard", keyboard, "hw.keyboard" if keyboard else
+                                     "the AVD has hw.keyboard = no, so the emulator drops typed letters",
+                                     final=not keyboard))
+        try:
+            code, out = await self._adb_shell(STATE)
+        except ComputerError as e:
+            code, out = 1, e.message
+        if code:
+            return [*checks, self._lasting("adb", False, f"adb shell failed: {out.splitlines()[-1] if out else code}")]
+        checks.append(self._lasting("adb", True, "answering"))
+        state = dict(line.partition("=")[::2] for line in out.splitlines())
+        booted = self._booted(state)
+        checks.append(booted)
+        if not booted.ok:
+            return [*checks, ReadyCheck("ime", False, "waiting for Android to boot"),
+                    ReadyCheck("clock", False, "waiting for Android to boot")]
+        ime = state.get("ime", "")
+        checks.append(ReadyCheck("ime", ime == HELPER_IME, "the helper keyboard" if ime == HELPER_IME else
+                                 f"the selected keyboard is {ime or 'none'}, not the helper keyboard ({HELPER_IME})"))
+        return [*checks, await self._clock()]
+
+    def _booted(self, state: dict[str, str]) -> ReadyCheck:
+        """Android booted with system_server running; failed for good when its framework is stopped, or when
+        system_server has restarted more than ``SERVER_RESTARTS`` times."""
+        if state.get("zygote") == "stopped":
+            return self._lasting("booted", False, "the Android framework is stopped", final=True)
+        if server := state.get("server", "").strip():
+            self._servers.add(server)
+        if (restarts := len(self._servers) - 1) > SERVER_RESTARTS:
+            return self._lasting("booted", False, f"the Android framework is crash-looping: system_server has "
+                                                  f"restarted {restarts} times", final=True)
+        if state.get("boot") == "1" and server:
+            self._was_booted = True
+            return self._lasting("booted", True, "booted")
+        return self._lasting("booted", False, "the Android framework is restarting" if self._was_booted else
+                             "Android is still booting")
+
+    def _lasting(self, name: str, ok: bool, detail: str, final: bool = False) -> ReadyCheck:
+        """The check ``name``, failed for good when it's been down for ``DOWN_FOR_GOOD_S``, as it has been since it
+        last passed."""
+        if ok:
+            self._down_since.pop(name, None)
+            return ReadyCheck(name, True, detail)
+        down_s = time.monotonic() - self._down_since.setdefault(name, time.monotonic())
+        if down_s >= DOWN_FOR_GOOD_S:
+            return ReadyCheck(name, False, f"{detail}, for {down_s:.0f} s", final=True)
+        return ReadyCheck(name, False, detail, final=final)
 
     async def _clock(self) -> ReadyCheck:
         """The phone in the computer's zone (``TIMEZONE_ENV``, else UTC) and on this machine's time, set as root once
@@ -363,6 +582,35 @@ class AndroidDriver(ComputerDriverEnvironment):
             return []
         return [] if code else sorted({line.strip().split("/")[0] for line in out.splitlines()
                                        if PACKAGE.fullmatch(line.strip().split("/")[0]) and "/" in line})
+
+    @tool(annotations={"readOnlyHint": True, "openWorldHint": False})
+    async def get_ui_tree(self, ctx: ToolContext) -> str:
+        """The phone's screen as its elements, one a line, indented by nesting: class, text, description, resource
+        id, states (clickable, editable, checked...), then its centre and bounds in the pixels of a full screenshot
+        it takes with it and names, so tapping the centre with that frame_id taps it. Layout with nothing to say is
+        left out."""
+        await self._computer.ensure_ready()
+        # Hold the input queue across both reads, so no input can change the screen between the tree and its frame.
+        async with self._computer.queue.turn(self.settings.queue_wait_s):
+            dump = await self._ui_dump()
+            frame = await self._computer.capture(self.caller_identity(ctx))
+        lines = ui_tree_lines(dump, frame.display.scale, screen=await self._screen_size(), turns=self._turns)
+        said = "\n".join(lines) if lines else "nothing on the screen has text, a description or takes input"
+        return (f"Points are in frame {frame.id}, a full screenshot ({frame.width}×{frame.height}): tap one with "
+                f'frame_id={frame.id} and space="frame".\n{said}')
+
+    async def _ui_dump(self) -> str:
+        """uiautomator's XML of the screen; a dump it couldn't take is tried once more, since it fails while the
+        screen is still changing."""
+        # uiautomator exits 0 when it can't dump: what it says is the reason, and there's no file to cat.
+        command = f"f={UI_DUMP_DIR}/agentenv-ui-$$.xml; uiautomator dump $f; cat $f 2>/dev/null; rm -f $f"
+        said = ""
+        for _ in range(2):
+            code, out = await self._adb_shell(command)
+            if (start := out.find("<?xml")) >= 0:
+                return out[start:]
+            said = out.splitlines()[-1] if out else f"exit {code}"
+        raise DeliveryFailed(f"uiautomator couldn't read the screen: {said}")
 
     async def _adb_shell(self, command: str) -> tuple[int, str]:
         """``command`` run in the device's shell: its exit code, and its output and errors. Once sent, it's never sent

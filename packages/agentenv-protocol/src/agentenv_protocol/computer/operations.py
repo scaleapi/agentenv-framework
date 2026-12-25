@@ -62,10 +62,12 @@ _OP_ATTR = "_aec_operation"
 
 @dataclass(frozen=True)
 class Display:
-    """The display: its resolution in screen pixels, and how many image pixels a capture has per screen pixel."""
+    """The display: its resolution in screen pixels, how many image pixels a capture has per screen pixel, and, for a
+    screen that turns, the quarter turns it is turned from its natural way up (a half turn keeps its size)."""
     width: int
     height: int
     scale: float = 1.0
+    turns: int = 0
 
 
 @dataclass(frozen=True)
