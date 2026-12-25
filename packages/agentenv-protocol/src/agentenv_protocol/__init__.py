@@ -61,6 +61,7 @@ from .types import (
     CONTROL_TOKEN_HEADER,
     CONTROL_TOKEN_SHA256_ENV,
     DATA_OBJECTS_EXTENSION_URI,
+    TRANSFERS_EXTENSION_URI,
     INTAKE_EXTENSION_URI,
     MCP_PATH,
     MCP_TRANSPORT,
@@ -89,6 +90,8 @@ from .types import (
     error_body,
     intake_extension,
     uploaded_file_part,
+    uploaded_object,
+    uploaded_object_part,
     uploaded_object_path,
 )
 
@@ -138,7 +141,10 @@ __all__ = [
     "INTAKE_EXTENSION_URI",
     "DATA_OBJECTS_EXTENSION_URI",
     "SKILL_EXTENSION_URI",
+    "TRANSFERS_EXTENSION_URI",
     "uploaded_file_part",
+    "uploaded_object",
+    "uploaded_object_part",
     "uploaded_object_path",
     "MCP_PATH",
     "MCP_TRANSPORT",
