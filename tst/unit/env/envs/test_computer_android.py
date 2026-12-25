@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -509,3 +511,74 @@ def test_the_launcher_refuses_an_image_of_another_layout_naming_the_one_it_boots
 
     assert ran.returncode == 2
     assert f"this launcher boots v{android_emulator.LAYOUT_VERSION}:" in ran.stderr
+
+
+def _start_device(tmp_path: Path, log: str, boots_after_s: int) -> subprocess.CompletedProcess:
+    """launch-android's ``start_device snapshot 1``, its cold time 10 s, on a stand-in emulator that writes ``log`` and
+    whose Android finishes booting ``boots_after_s`` seconds after it starts; the emulator's port taken as listening."""
+    source = LAUNCH_ANDROID.read_text()
+    functions = "".join(re.search(rf"^{name}\(\) {{\n.*?^}}\n", source, re.M | re.S)[0]
+                        for name in ("booted", "start_device", "cold_booting"))
+    functions = re.sub(r"\(exec 3<>\S+\) 2>/dev/null", "true", functions)
+    (tmp_path / "sdk" / "emulator").mkdir(parents=True)
+    emulator = tmp_path / "sdk" / "emulator" / "emulator"
+    emulator.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(log)}\n"
+                        f"sleep {boots_after_s}; touch {tmp_path}/booted; exec sleep 60\n")
+    emulator.chmod(0o755)
+    adb = tmp_path / "adb"
+    adb.write_text(f'#!/bin/sh\ncase "$*" in\n'
+                   f'  *boot_completed*) [ -e {tmp_path}/booted ] && echo 1;;\n  *bootanim*) echo stopped;;\nesac\n')
+    adb.chmod(0o755)
+    for folder in ("run", "control"):
+        (tmp_path / folder).mkdir()
+    script = (f"sdk={tmp_path}/sdk adb={adb} run={tmp_path}/run control={tmp_path}/control serial=emulator-5554\n"
+              "as=() cpus=1 memory=1024 snapshot=clean cold_wait_s=10\n"
+              f"{functions}start_device snapshot 1; status=$?\n"
+              'kill "$(cat "$control/qemu.pid")" 2>/dev/null; exit "$status"\n')
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("log, status", [
+    ("INFO | The emulator is performing a cold boot because the saved state could not be loaded. Reason: x", 0),
+    ("INFO | Loading snapshot 'clean'", 2)])
+def test_a_snapshot_boot_the_emulator_turned_cold_is_given_the_cold_time_and_one_still_loading_is_not(
+        tmp_path, log, status):
+    assert _start_device(tmp_path, log, boots_after_s=3).returncode == status
+
+
+PREPARE_ANDROID = Path(agent_env.__file__).parent / "computers" / "emulator" / "prepare-android"
+
+
+@pytest.mark.parametrize("new_pid_after, services_after, back", [(3, 6, True), (3, 10**6, False), (10**6, 0, False)])
+def test_the_framework_counts_as_restarted_only_under_a_new_system_server_whose_services_answer(
+        tmp_path, new_pid_after, services_after, back):
+    """``restarted`` after a zygote restart, which leaves sys.boot_completed at 1, under prepare-android's shell flags:
+    system_server is gone for the first two adb calls (pidof fails), then runs under its old pid until
+    ``new_pid_after`` calls, then a new one; the package and activity services answer after ``services_after``."""
+    source = PREPARE_ANDROID.read_text()
+    restarted = re.search(r"^restarted\(\) {\n.*?^}\n", source, re.M | re.S)[0]
+    adb = tmp_path / "adb"
+    adb.write_text(f'#!/bin/sh\nn=$(($(cat {tmp_path}/calls 2>/dev/null || echo 0) + 1)); echo $n > {tmp_path}/calls\n'
+                   'case "$*" in\n'
+                   f'  *pidof*) [ $n -le 2 ] && exit 1; [ $n -gt {new_pid_after} ] && echo 200 || echo 100;;\n'
+                   f'  *"service check"*) [ $n -gt {services_after} ] && echo "Service ${{5}}: found" || '
+                   'echo "Service ${5}: not found";;\nesac\n')
+    adb.chmod(0o755)
+    script = (f"set -euo pipefail\nadb={adb} serial=emulator-5554 boot_wait_s=1\nsleep 60 >/dev/null 2>&1 & emulator=$!\n"
+              f"trap 'kill $emulator' EXIT\n{restarted}restarted 100\n")
+    ran = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert (ran.returncode == 0) == back
+    if not back:
+        assert "didn't come back within 1 s of its restart" in ran.stderr
+
+
+def test_the_android_drivers_helper_pin_is_the_built_helpers_sha256():
+    """build.sh --write records the helper's sha256 in apks.sha256 and the pin in the driver's env.toml: a rebuild that
+    moved one and not the other would pass its own check and fail the driver's."""
+    root = Path(agent_env.__file__).parents[2]
+    driver = root / "src" / "agent_env" / "drivers" / "envs" / "android"
+    [pin] = [apk for apk in tomllib.loads((driver / "env.toml").read_text())["install"]["android"]["apks"]
+             if apk["path"] == "helper/helper.apk"]
+    recorded = dict(line.split()[::-1] for line in (root / "scripts" / "android" / "apks.sha256").read_text().splitlines())
+    built = hashlib.sha256((driver / "helper" / "helper.apk").read_bytes()).hexdigest()
+    assert pin["sha256"] == recorded["src/agent_env/drivers/envs/android/helper/helper.apk"] == built
