@@ -764,7 +764,7 @@ reserved, and a class that names it is refused. agent-env's `computer_driver` en
   `computer_upload` gives its open file chooser files in `~/Uploads`. With the phone group,
   `computer_button` presses one of the device's buttons its card lists (`back`, `home`, `recents`, `power`,
   `volume_up`, `volume_down`; a driver narrows them with `phone_buttons`), and `computer_open` opens an installed
-  app, by package name or launcher label, or a URL in the app that handles it.
+  app, by package name, or a URL in the app that handles it (an app by its icon's label is a tap on the icon).
 - **Frames and spaces.** Points are pixels of a named frame (your latest by default), or a
   0..`norm_scale` grid over it with `space: "norm"`. A point outside the frame or the range is
   refused (`out_of_bounds`), never clamped. The last 64 frames are kept, and a frame goes stale

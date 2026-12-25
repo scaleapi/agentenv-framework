@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import io
 import re
+import struct
+import tempfile
 import time
 from importlib.resources import files
 
@@ -19,10 +22,13 @@ from google.protobuf import empty_pb2  # noqa: E402
 from agentenv_protocol.computer._android import FRESH_WAIT_S, GRPC_ENV, GRPC_TOKEN_ENV, SETTLE_S, AndroidDriver  # noqa: E402
 from agentenv_protocol.computer._emulator import emulator_controller_pb2 as pb  # noqa: E402
 from agentenv_protocol.computer._emulator import emulator_controller_pb2_grpc as pb_grpc  # noqa: E402
-from agentenv_protocol.computer._android import AndroidSettings  # noqa: E402
+from agentenv_protocol.computer._android import LAUNCHER_APPS, AndroidSettings  # noqa: E402
 from agentenv_protocol.computer._android_backend import NoNewFrame  # noqa: E402
 from agentenv_protocol.computer._android_grpc import GrpcBackend  # noqa: E402
-from agentenv_protocol.computer.errors import DeliveryFailed, DeviceUnavailable, Unsupported  # noqa: E402
+from agentenv_protocol.computer import _android_helper as android_helper  # noqa: E402
+from agentenv_protocol.computer._android_helper import MAX_TEXT_BYTES  # noqa: E402
+from agentenv_protocol.computer.errors import (  # noqa: E402
+    DeliveryFailed, DeviceUnavailable, LimitExceeded, TargetUnavailable, Unsupported)  # noqa: E402
 from agentenv_protocol.computer.frames import to_pil  # noqa: E402
 from agentenv_protocol.computer.platform import Platform  # noqa: E402
 
@@ -106,10 +112,7 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
 
     async def sendKey(self, request, context):
         await self._authorized(context)
-        if request.text:
-            self.keys.append(("text", request.text))
-        else:
-            self.keys.append(("down" if request.eventType == pb.KeyboardEvent.keydown else "up", request.key))
+        self.keys.append(("down" if request.eventType == pb.KeyboardEvent.keydown else "up", request.key))
         return await self._answered("sendKey", request, context)
 
 
@@ -315,19 +318,151 @@ async def test_a_scroll_with_no_room_on_the_screen_touches_nothing(emulator):
     assert emulator.touches == [] and "no room" in effect.detail
 
 
-@pytest.mark.asyncio
-async def test_text_is_typed_in_chunks(emulator):
-    text = "hello world\n" * 30
-    await driver(type_delay_ms=0).type_in(text)
-    assert all(kind == "text" and len(chunk) <= 256 for kind, chunk in emulator.keys)
-    assert "".join(chunk for _, chunk in emulator.keys) == text
+class FakeHelper:
+    """The helper keyboard's socket, as the forward reaches it: reads a request, records it, answers."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.focused = True
+        self.requests: list[tuple[int, int, str]] = []
+        #: How long it takes to type, before it answers.
+        self.typing_s = 0.0
+
+    async def answer(self, reader, writer) -> None:
+        hold, delay, length = struct.unpack(">iii", await reader.readexactly(12))
+        self.requests.append((hold, delay, (await reader.readexactly(length)).decode()))
+        await asyncio.sleep(self.typing_s)
+        writer.write(struct.pack(">i", 0 if self.focused else 1))
+        await writer.drain()
+        writer.close()
+
+
+@pytest_asyncio.fixture
+async def helper():
+    fake = FakeHelper(os.path.join(tempfile.mkdtemp(), "h.sock"))
+    server = await asyncio.start_unix_server(fake.answer, fake.path)
+    yield fake
+    server.close()
+
+
+def typing(helper: FakeHelper, **settings) -> AndroidDriver:
+    """A driver whose helper keyboard is already forwarded, to ``helper``."""
+    d = driver(**settings)
+    d.keyboard._path = helper.path
+    return d
 
 
 @pytest.mark.asyncio
-async def test_text_the_emulator_would_drop_is_refused_before_anything_is_typed(emulator):
-    with pytest.raises(Unsupported, match="printable ASCII"):
-        await driver().type_in("café")
-    assert emulator.keys == []
+async def test_text_goes_to_the_helper_keyboard_whole_with_the_tap_hold_and_type_delay(emulator, helper):
+    text = "café 日本 👋\nnext line\t" * 50
+    await typing(helper, tap_hold_ms=30, type_delay_ms=5).type_in(text)
+    assert helper.requests == [(30, 5, text)] and emulator.keys == []
+
+
+@pytest.mark.asyncio
+async def test_text_the_helper_found_no_focused_field_for_may_have_arrived_in_part(emulator, helper):
+    helper.focused = False
+    with pytest.raises(DeliveryFailed, match="no text field has focus, or the field lost it") as failed:
+        await typing(helper).type_in("hi")
+    assert failed.value.applied == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_capitals_are_given_time_for_the_shift_the_helper_holds_with_each(emulator, helper, monkeypatch):
+    monkeypatch.setattr(android_helper, "ANSWER_SLACK_S", 0.0)
+    helper.typing_s = 2 * (2 * 0.1)  # Shift and the letter, each held 100 ms
+    await typing(helper, tap_hold_ms=100, type_delay_ms=0).type_in("AB")
+    assert helper.requests == [(100, 0, "AB")]
+
+
+@pytest.mark.asyncio
+async def test_a_forward_nothing_answers_on_is_removed_with_its_folder_and_set_up_again_next_time(emulator, tmp_path,
+                                                                                                 monkeypatch):
+    log = tmp_path / "adb.log"
+    adb = tmp_path / "adb"
+    adb.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')  # forwards, but nothing listens: as after adb restarted
+    adb.chmod(0o755)
+    monkeypatch.setenv("AGENTENV_ADB", str(adb))
+    d = driver()
+    for _ in range(2):
+        with pytest.raises(DeviceUnavailable, match="can't reach the helper keyboard"):
+            await d.type_in("hi")
+    calls = log.read_text().splitlines()
+    first, second = calls[0].split()[1], calls[2].split()[1]
+    assert calls == [f"forward {first} localabstract:agentenv-helper", f"forward --remove {first}",
+                     f"forward {second} localabstract:agentenv-helper", f"forward --remove {second}"]
+    assert first != second and d.keyboard._path is None
+    assert not any(os.path.exists(os.path.dirname(f.removeprefix("localfilesystem:"))) for f in (first, second))
+
+
+@pytest.mark.asyncio
+async def test_typing_cancelled_part_way_holds_its_caller_until_the_helper_has_stopped(emulator, helper):
+    helper.typing_s = 0.3
+    d = typing(helper)
+    started = time.monotonic()
+    task = asyncio.create_task(d.type_in("hi"))
+    for _ in range(2):  # a second cancel, while it waits, releases it no sooner
+        await asyncio.sleep(0.05)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert time.monotonic() - started >= 0.3
+
+
+@pytest.mark.asyncio
+async def test_an_adb_shell_cancelled_part_way_is_stopped(emulator, tmp_path, monkeypatch):
+    adb = tmp_path / "adb"
+    adb.write_text(f'#!/bin/sh\necho $$ > {tmp_path}/adb.pid\nexec sleep 30\n')
+    adb.chmod(0o755)
+    monkeypatch.setenv("AGENTENV_ADB", str(adb))
+    task = asyncio.create_task(driver().open_target("com.android.settings"))
+    while not (tmp_path / "adb.pid").exists():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "adb.pid").read_text()), 0)
+
+
+@pytest.mark.asyncio
+async def test_text_over_the_helpers_limit_is_refused_before_anything_is_sent(emulator, helper):
+    with pytest.raises(LimitExceeded):
+        await typing(helper).type_in("é" * (MAX_TEXT_BYTES // 2 + 1))
+    assert helper.requests == []
+
+
+@pytest.mark.asyncio
+async def test_the_helper_keyboard_is_forwarded_from_a_unix_socket_never_a_tcp_port(emulator, tmp_path, monkeypatch):
+    """An app in the phone reaches the host's loopback, so a TCP forward would let it type as adb's shell user."""
+    log = tmp_path / "adb.log"
+    adb = tmp_path / "adb"
+    adb.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    adb.chmod(0o755)
+    monkeypatch.setenv("AGENTENV_ADB", str(adb))
+    with pytest.raises(DeviceUnavailable):  # nothing listens on the socket the fake adb "forwarded"
+        await driver().type_in("hi")
+    args = log.read_text().splitlines()[0]
+    assert re.fullmatch(r"forward localfilesystem:/\S+ localabstract:agentenv-helper", args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adb_does", ["exec sleep 30", "echo no device >&2; exit 1"])
+async def test_a_forward_that_fails_or_hangs_leaves_no_adb_running_and_no_folder_behind(emulator, tmp_path, monkeypatch,
+                                                                                    adb_does):
+    monkeypatch.setattr(android_helper, "FORWARD_TIMEOUT_S", 0.5)
+    adb = tmp_path / "adb"
+    adb.write_text(f'#!/bin/sh\necho "$$ $2" > {tmp_path}/adb.log\n{adb_does}\n')
+    adb.chmod(0o755)
+    monkeypatch.setenv("AGENTENV_ADB", str(adb))
+    d = driver()
+    with pytest.raises(DeviceUnavailable):
+        await d.type_in("hi")
+    pid, socket = (tmp_path / "adb.log").read_text().split()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid), 0)
+    assert not os.path.exists(os.path.dirname(socket.removeprefix("localfilesystem:")))
+    assert d.keyboard._path is None
 
 
 @pytest.mark.asyncio
@@ -352,6 +487,89 @@ def test_the_vendored_proto_is_the_one_its_record_names_with_its_license_beside_
     assert "Apache License" in api.joinpath("LICENSE").read_text()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("button, key", [("back", "GoBack"), ("home", "GoHome"), ("recents", "AppSwitch"),
+                                         ("power", "Power"), ("volume_down", "AudioVolumeDown")])
+async def test_a_phone_button_is_its_system_key_pressed_and_released(emulator, button, key):
+    await driver().press_button(button)
+    assert emulator.keys == [("down", key), ("up", key)]
+
+
+@pytest.mark.asyncio
+async def test_a_phone_button_whose_press_fails_is_still_released(emulator):
+    emulator.failing = lambda rpc, request: request.eventType == pb.KeyboardEvent.keydown
+    with pytest.raises(DeliveryFailed):
+        await driver().press_button("home")
+    assert emulator.keys == [("down", "GoHome"), ("up", "GoHome")]
+
+
+@pytest.mark.asyncio
+async def test_a_phone_button_whose_release_fails_says_so(emulator):
+    emulator.failing = lambda rpc, request: request.eventType == pb.KeyboardEvent.keyup
+    with pytest.raises(DeliveryFailed):
+        await driver().press_button("home")
+    assert emulator.keys == [("down", "GoHome"), ("up", "GoHome")]
+
+
+@pytest.fixture
+def adb(tmp_path, monkeypatch):
+    """A stand-in adb that logs its arguments, one call a line, prints ``adb.out`` and exits with ``adb.code``."""
+    script = tmp_path / "adb"
+    script.write_text(STAND_IN_ADB.format(dir=tmp_path))
+    script.chmod(0o755)
+    monkeypatch.setenv("AGENTENV_ADB", str(script))
+    return tmp_path
+
+
+STAND_IN_ADB = """#!/bin/sh
+printf '%s\\n' "$*" >> {dir}/adb.log
+cat {dir}/adb.out 2>/dev/null
+exit $(cat {dir}/adb.code 2>/dev/null || echo 0)
+"""
+
+
+def adb_calls(adb) -> list[str]:
+    log = adb / "adb.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+#: A URL whose query a shell would run, were it not quoted.
+SHELLY_URL = "https://example.com/a?b=1&c=" + "$" + "(id)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target, command", [
+    ("com.android.settings", "shell monkey -p com.android.settings -c android.intent.category.LAUNCHER 1"),
+    (SHELLY_URL, f"shell am start -a android.intent.action.VIEW -d '{SHELLY_URL}'")])
+async def test_an_app_opens_by_package_and_a_link_by_its_url_quoted_for_the_devices_shell(emulator, adb, target,
+                                                                                          command):
+    await driver().open_target(target)
+    assert adb_calls(adb) == [command]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["Settings", "com.x;id", "com.x\nid", "http://a b"])
+async def test_anything_but_a_package_or_a_url_is_refused_with_the_apps_the_phone_has_and_never_sent(emulator, adb,
+                                                                                                    target):
+    (adb / "adb.out").write_text("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n"
+                                 "com.android.settings/.Settings\ncom.android.chrome/com.google.Main\n"
+                                 "com.android.settings/.Other\n")
+    with pytest.raises(Unsupported, match=r"The phone's apps: com\.android\.chrome, com\.android\.settings$"):
+        await driver().open_target(target)
+    assert adb_calls(adb) == [f"shell {LAUNCHER_APPS}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target, out", [
+    ("com.not.installed", "** No activities found to run, monkey aborted."),
+    ("myapp://nowhere", "Error: Activity not started, unable to resolve Intent")])
+async def test_an_app_or_link_nothing_on_the_phone_opens_is_unavailable(emulator, adb, target, out):
+    (adb / "adb.out").write_text(out)
+    (adb / "adb.code").write_text("1")
+    with pytest.raises(TargetUnavailable, match="nothing on the phone opens"):
+        await driver().open_target(target)
+
+
 #: Every backend, each made to reach the fake device: what AndroidBackend promises, each must keep.
 BACKENDS = {"grpc": GrpcBackend}
 
@@ -373,9 +591,9 @@ async def test_a_backend_sends_raw_frames_stamped_when_drawn_and_says_when_none_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("send", ["touch", "key", "text"])
+@pytest.mark.parametrize("send", ["touch", "key"])
 async def test_a_backend_reports_an_input_that_may_have_landed_as_not_delivered(emulator, backend, send):
     b = BACKENDS[backend]()
     emulator.failing = lambda rpc, request: True
     with pytest.raises(DeliveryFailed):
-        await {"touch": lambda: b.touch(1, 1, 1), "key": lambda: b.key("a", True), "text": lambda: b.text("a")}[send]()
+        await {"touch": lambda: b.touch(1, 1, 1), "key": lambda: b.key("a", True)}[send]()
