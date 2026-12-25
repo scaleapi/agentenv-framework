@@ -3,8 +3,10 @@ deploy, how the proxy is installed through the sandbox's root channel, and the s
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -736,3 +738,39 @@ def test_a_computer_boots_with_the_trust_variables_only_when_a_site_it_routes_is
 
     assert sites.trust_environment("linux", local) == {}
     assert sites.trust_environment("linux", secure) == sites.TRUST_ENVIRONMENTS["linux"]
+
+
+class VmHere(FakeVm):
+    """A VM sandbox whose exec runs here, as a Modal VM's runs as root with no ``sudo``."""
+
+    async def exec_with_output(self, *argv):
+        process = await asyncio.create_subprocess_exec(*[a for a in argv if a != "sudo"],
+                                                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await process.communicate()
+        return process.returncode, out.decode(), err.decode()
+
+
+#: A command whose quotes a shell would take apart, were it not quoted.
+QUOTED = ["sh", "-c", """echo "on the sandbox: it's 'quoted'\""""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("launcher, argv, said", [
+    (True, QUOTED, "on the sandbox: it's 'quoted'\n"),
+    (True, ["echo", "sudo", "/app/config.json"], "sudo /app/config.json\n"),
+    (False, QUOTED, "docker exec -u 0 computer-1 sh -c echo \"on the sandbox: it's 'quoted'\"\n"),
+    (False, ["echo", "sudo"], "docker exec -u 0 computer-1 echo sudo\n")])
+async def test_root_on_a_vm_runs_on_the_sandbox_that_is_the_launcher_else_in_its_container(
+        tmp_path, monkeypatch, launcher, argv, said):
+    """A Modal VM booting a disk or an emulator is the launcher itself, with no Docker to exec into."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "docker").write_text('#!/bin/sh\necho docker "$@"\n')
+    (bin_ / "docker").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}:{os.environ['PATH']}")
+    launch = tmp_path / "launch"
+    if launcher:
+        launch.write_text("#!/bin/sh\n")
+        launch.chmod(0o755)
+    monkeypatch.setattr(sites, "LAUNCH", str(launch))
+    assert await sites.RootChannel(VmHere(_REPORT)).exec(argv) == (0, said, "")

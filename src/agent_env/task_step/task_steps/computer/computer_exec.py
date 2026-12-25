@@ -53,6 +53,10 @@ HOME_TIMEOUT_S = 30.0
 SYSTEM_MARGIN_S = 30.0
 #: How long ``timeout`` gives a ``system`` command after its stop signal before it kills it.
 SYSTEM_KILL_AFTER_S = 5
+#: On an Android emulator, the launcher's script that runs a command line on the device as root, and the folder a
+#: session run starts in there, which a ``system`` command runs in too.
+DEVICE_ROOT = "device-root"
+ANDROID_HOME = "/sdcard"
 #: What ``timeout`` exits with when it stopped the command, and when it had to kill it (128 + SIGKILL).
 TIMED_OUT_EXIT = 124
 KILLED_EXIT = 137
@@ -105,7 +109,9 @@ class ComputerExecTaskStep(TaskStep):
     has one.
 
     With ``scope: "system"`` it runs as root instead, through the computer's sandbox rather than its driver, in the
-    same folder and with the session user's ``HOME``; a computer booted from a disk has no such route.
+    same folder and with the session user's ``HOME``; a computer booted from a disk has no such route. On an Android
+    emulator it runs on the device as ``su 0``, from ``/sdcard``: an app's private files (``/data/data/<package>``)
+    are read by querying them in place (``sqlite3``) or copying them under ``/sdcard`` for ``data/get``.
 
     The run is recorded in ``context.metadata["computer_exec"][step_id]``: its exit code, the end of its stdout and
     stderr, and whether it timed out or was cut. A run that exits non-zero or times out fails the step, unless
@@ -240,20 +246,24 @@ class ComputerExecTaskStep(TaskStep):
         """``argv`` run as root through the computer's sandbox (``RootChannel``), in the folder and with the ``HOME`` a
         session run has, so ``cwd`` and ``~`` name the same files, under ``timeout``, its output capped in the computer
         (``_CAPPED``); answered as ``run`` answers. It timed out when ``timeout`` stopped or killed it past the
-        deadline, which a command exiting with that status of its own, earlier, didn't."""
+        deadline, which a command exiting with that status of its own, earlier, didn't. On an Android emulator the
+        container is the launcher beside the device, so the command goes on through ``DEVICE_ROOT`` to the device, in
+        ``ANDROID_HOME``; a timeout there closes adb's shell, which ends the command on the device."""
         form = (deployed.metadata.get("computer") or {}).get("form")
         if form == "disk":
             raise RuntimeError(f"{self.type} {self.id!r}: a 'system' command runs through the computer's container, "
                                f"and env {self.env_id!r}'s computer boots from a disk, which core can't reach as root")
-        if form == "emulator":
-            raise RuntimeError(f"{self.type} {self.id!r}: env {self.env_id!r}'s computer is an Android emulator, whose "
-                               "container is the launcher beside the device, not the device; a 'system' command on "
-                               "Android isn't supported yet")
-        home = (await inside.run(deployed, ["pwd"], timeout_s=HOME_TIMEOUT_S))["stdout"].strip()
         variables = [f"{name}={value}" for name, value in (self.env or {}).items()]
+        if form == "emulator":
+            folder = posixpath.join(ANDROID_HOME, self.cwd or "")
+            run = [DEVICE_ROOT, f"cd {shlex.quote(folder)} || exit 125; "
+                                f"exec {shlex.join(['env', f'HOME={ANDROID_HOME}', *variables, *argv])}"]
+        else:
+            home = (await inside.run(deployed, ["pwd"], timeout_s=HOME_TIMEOUT_S))["stdout"].strip()
+            run = ["env", "-C", posixpath.join(home, self.cwd) if self.cwd else home, f"HOME={home}", *variables,
+                   *argv]
         command = ["sh", "-c", _CAPPED, "computer_exec", str(SYSTEM_OUTPUT_BYTES),
-                   "timeout", "-k", str(SYSTEM_KILL_AFTER_S), f"{self.timeout_s:g}", "env", "-C",
-                   posixpath.join(home, self.cwd) if self.cwd else home, f"HOME={home}", *variables, *argv]
+                   "timeout", "-k", str(SYSTEM_KILL_AFTER_S), f"{self.timeout_s:g}", *run]
         sandbox = await build_sandbox_provider(deployed.sandbox_type).get_sandbox(deployed.sandbox_id)
         started = time.monotonic()
         code, stdout, stderr = await asyncio.wait_for(RootChannel(sandbox).exec(command),

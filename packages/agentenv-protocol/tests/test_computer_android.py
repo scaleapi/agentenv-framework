@@ -10,6 +10,7 @@ import struct
 import tempfile
 import time
 from importlib.resources import files
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -19,7 +20,8 @@ PIL = pytest.importorskip("PIL.Image")
 
 from google.protobuf import empty_pb2  # noqa: E402
 
-from agentenv_protocol.computer._android import FRESH_WAIT_S, GRPC_ENV, GRPC_TOKEN_ENV, SETTLE_S, AndroidDriver  # noqa: E402
+from agentenv_protocol.computer._android import (  # noqa: E402
+    FRESH_WAIT_S, GRPC_ENV, GRPC_TOKEN_ENV, SETTLE_S, TIMEZONE_ENV, AndroidDriver)
 from agentenv_protocol.computer._emulator import emulator_controller_pb2 as pb  # noqa: E402
 from agentenv_protocol.computer._emulator import emulator_controller_pb2_grpc as pb_grpc  # noqa: E402
 from agentenv_protocol.computer._android import LAUNCHER_APPS, AndroidSettings  # noqa: E402
@@ -30,6 +32,7 @@ from agentenv_protocol.computer._android_helper import MAX_TEXT_BYTES  # noqa: E
 from agentenv_protocol.computer.errors import (  # noqa: E402
     DeliveryFailed, DeviceUnavailable, LimitExceeded, TargetUnavailable, Unsupported)  # noqa: E402
 from agentenv_protocol.computer.frames import to_pil  # noqa: E402
+from agentenv_protocol.computer.operations import ReadyCheck  # noqa: E402
 from agentenv_protocol.computer.platform import Platform  # noqa: E402
 
 ANDROID = Platform(os="android", version="13", arch="amd64", display="surfaceflinger")
@@ -232,18 +235,94 @@ async def test_a_rotated_screen_is_refused(emulator):
 
 
 @pytest.mark.asyncio
-async def test_ready_needs_the_device_booted(emulator):
+async def test_ready_needs_the_device_booted_before_it_sets_the_clock(emulator, adb):
     emulator.booted = False
-    assert {c.name: c.ok for c in await driver().ready_checks()} == {"grpc": True, "booted": False, "keyboard": True}
+    assert {c.name: c.ok for c in await driver().ready_checks()} == {"grpc": True, "booted": False, "keyboard": True,
+                                                                    "clock": False}
+    assert adb_calls(adb) == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version, ok", [("13", False), ("10", False), ("9", True), ("8.1.0", True), (None, False)])
-async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, version, ok):
+async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, adb, version, ok):
     emulator.keyboard = "false"
     d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="surfaceflinger"))
-    [*_, check] = await d.ready_checks()
+    [check] = [check for check in await d.ready_checks() if check.name == "keyboard"]
     assert (check.name, check.ok, check.final) == ("keyboard", ok, not ok)
+
+
+@pytest.fixture
+def phone_shell(tmp_path, monkeypatch):
+    """A stand-in adb whose ``shell`` runs its line here, as root's would on the phone: ``su 0`` runs its command,
+    ``settings`` and ``cmd alarm`` log what they're given, and the zone is set as Android sets it, a zone it doesn't
+    know (``Nowhere/Never``) put in GMT without a word, for ``getprop`` to read back."""
+    bin_ = tmp_path / "phone"
+    bin_.mkdir()
+    scripts = {
+        "adb": f'#!/bin/sh\n[ "$1" = shell ] || exit 99\nPATH={bin_}:$PATH exec sh -c "$2"\n',
+        "su": '#!/bin/sh\n[ "$1" = 0 ] || exit 98\nshift\nexec "$@"\n',
+        "settings": f'#!/bin/sh\necho "settings $*" >>{tmp_path}/phone.log\n',
+        "cmd": (f'#!/bin/sh\necho "cmd $*" >>{tmp_path}/phone.log\n'
+                f'[ "$2" = set-timezone ] && {{ [ "$3" = Nowhere/Never ] && echo GMT || echo "$3"; }} >{tmp_path}/zone\n'
+                'exit 0\n'),
+        "getprop": f'#!/bin/sh\n[ "$1" = persist.sys.timezone ] && cat {tmp_path}/zone\n'}
+    for name, text in scripts.items():
+        (bin_ / name).write_text(text)
+        (bin_ / name).chmod(0o755)
+    monkeypatch.setenv("AGENTENV_ADB", str(bin_ / "adb"))
+    return SimpleNamespace(log=lambda: (tmp_path / "phone.log").read_text().splitlines()
+                           if (tmp_path / "phone.log").exists() else [])
+
+
+def clock_check(checks) -> ReadyCheck:
+    [check] = [check for check in checks if check.name == "clock"]
+    return check
+
+
+@pytest.mark.asyncio
+async def test_once_booted_the_phone_is_put_in_the_computers_zone_and_on_this_machines_time_as_root_once(
+        emulator, phone_shell, monkeypatch):
+    monkeypatch.setenv(TIMEZONE_ENV, "America/Chicago")
+    d = driver()
+    before = time.time_ns() // 1_000_000
+
+    check = clock_check(await d.ready_checks())
+    await d.ready_checks()
+
+    assert (check.ok, check.detail) == (True, "America/Chicago")
+    *told, sent = phone_shell.log()
+    assert told == ["settings put global auto_time 0", "settings put global auto_time_zone 0",
+                    "cmd alarm set-timezone America/Chicago"]
+    assert before <= int(sent.removeprefix("cmd alarm set-time ")) <= time.time_ns() // 1_000_000
+
+
+@pytest.mark.asyncio
+async def test_without_a_zone_given_the_phone_is_put_in_utc(emulator, phone_shell, monkeypatch):
+    monkeypatch.delenv(TIMEZONE_ENV, raising=False)
+    assert clock_check(await driver().ready_checks()).detail == "UTC"
+    assert "cmd alarm set-timezone UTC" in phone_shell.log()
+
+
+@pytest.mark.asyncio
+async def test_a_zone_android_doesnt_know_fails_the_clock_for_good(emulator, phone_shell, monkeypatch):
+    monkeypatch.setenv(TIMEZONE_ENV, "Nowhere/Never")
+    check = clock_check(await driver().ready_checks())
+    assert (check.ok, check.final, check.detail) == (
+        False, True, "setting the phone's zone and time failed: Android has no zone Nowhere/Never")
+
+
+@pytest.mark.asyncio
+async def test_a_clock_adb_fails_to_set_isnt_ready_and_is_tried_again(emulator, adb, monkeypatch):
+    monkeypatch.delenv(TIMEZONE_ENV, raising=False)
+    (adb / "adb.out").write_text("error: closed")
+    (adb / "adb.code").write_text("1")
+    d = driver()
+
+    check = clock_check(await d.ready_checks())
+    assert (check.ok, check.final, check.detail) == (False, False, "setting the phone's zone and time failed: error: closed")
+
+    (adb / "adb.code").write_text("0")
+    assert clock_check(await d.ready_checks()).ok and len(adb_calls(adb)) == 2
 
 
 @pytest.mark.asyncio
