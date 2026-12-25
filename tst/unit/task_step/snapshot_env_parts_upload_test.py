@@ -7,6 +7,8 @@ import asyncio
 import dataclasses
 import json
 import threading
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import boto3
@@ -144,7 +146,7 @@ async def test_each_export_gets_an_object_of_its_own(store, pushes, monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reported", [len(_BUNDLE) - 1, len(_BUNDLE) + 1, 1, _MAX_BYTES + 1])
+@pytest.mark.parametrize("reported", [len(_BUNDLE) - 1, len(_BUNDLE) + 1, 1, _MAX_BYTES + 1, 10**18])
 async def test_an_upload_other_than_reported_fails_the_service_and_leaves_no_object(store, pushes, monkeypatch, reported):
     _serve(monkeypatch, _uploading(reported=reported))
 
@@ -153,6 +155,17 @@ async def test_an_upload_other_than_reported_fails_the_service_and_leaves_no_obj
 
     assert store.list("agentenv-snapshots/") == []
     assert _open_uploads() == []
+
+
+@pytest.mark.asyncio
+async def test_the_grant_expires_with_the_credentials_that_sign_it(store, pushes, monkeypatch):
+    expiry = datetime.now(UTC) + timedelta(minutes=5)
+    monkeypatch.setattr(store, "_signing_credentials", lambda: SimpleNamespace(temporary=True, expiry=expiry))
+    sent = _serve(monkeypatch, _uploading())
+
+    await _snapshot(await _record(_PARTS))
+
+    assert datetime.fromisoformat(sent[0]["write_object"]["write"]["expires_at"]) == expiry
 
 
 @pytest.mark.asyncio
