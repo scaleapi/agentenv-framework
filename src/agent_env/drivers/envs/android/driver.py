@@ -3,12 +3,12 @@ beside the device in its launcher, through the emulator's gRPC API and adb. It n
 ``agentenv-framework-protocol[computer,android]`` where it runs."""
 from __future__ import annotations
 
-from agentenv_protocol.computer import AndroidDriver, computer_driver
+from agentenv_protocol.computer import AndroidGrpcDriver, computer_driver
 
 
 @computer_driver(name="android",
                  supports=[{"os": {"type": "android", "display": ["surfaceflinger"]}, "arch": ["amd64"]}])
-class PhoneDriver(AndroidDriver):
+class PhoneDriver(AndroidGrpcDriver):
     pass
 
 
