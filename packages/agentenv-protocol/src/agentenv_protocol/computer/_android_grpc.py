@@ -23,6 +23,8 @@ DEFAULT_GRPC = "127.0.0.1:8554"
 #: A raw 1080x2400 frame is over gRPC's default 4 MB limit.
 MAX_MESSAGE_BYTES = 32 << 20
 CALL_TIMEOUT_S = 10.0
+#: Degrees in one quarter turn: the physical model's rotation is in degrees about each axis.
+DEGREES_PER_TURN = 90
 
 
 class GrpcBackend:
@@ -55,12 +57,18 @@ class GrpcBackend:
         fmt = pb.ImageFormat.PNG if png else pb.ImageFormat.RGB888
         shot = await self._call("getScreenshot", pb.ImageFormat(format=fmt, width=width, height=height))
         return Shot(shot.format.width, shot.format.height, "png" if shot.format.format == pb.ImageFormat.PNG else "rgb",
-                    shot.image, portrait=shot.format.rotation.rotation == pb.Rotation.PORTRAIT,
+                    shot.image, turns=shot.format.rotation.rotation,
                     taken_us=shot.timestampUs)
 
     async def touch(self, x: int, y: int, pressure: int) -> None:
         touch = pb.Touch(x=x, y=y, identifier=0, pressure=pressure)
         await self._call("sendTouch", pb.TouchEvent(touches=[touch]), DeliveryFailed)
+
+    async def turn(self, turns: int) -> None:
+        # Its physical model, the phone's sensors: frames turn with it, and Android with them when auto-rotate is on.
+        value = pb.ParameterValue(data=[0, 0, DEGREES_PER_TURN * turns])
+        await self._call("setPhysicalModel", pb.PhysicalModelValue(target=pb.PhysicalModelValue.ROTATION, value=value),
+                         DeliveryFailed)
 
     async def key(self, key: str, down: bool) -> None:
         event = pb.KeyboardEvent.keydown if down else pb.KeyboardEvent.keyup

@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 from agent_env.config.paths import cache_root
-from agent_env.env.envs.computer.utils.android_emulator import (layout, libraries, library_path, sdk_path,
+from agent_env.env.envs.computer.utils.android_emulator import (layout, libraries, library_path, sdk_path, signing_tools,
                                                                 unpack_deb, unzip)
 from agent_env.env.envs.computer.utils.pinned import fetched
 from agent_env.providers.sandbox_providers.host_images import SOURCES_LABEL
@@ -65,7 +65,23 @@ exec sleep infinity
 """
 
 DRIVER = "from agentenv_protocol.computer import AndroidDriver\n"
-DRIVER_SERVICE = "../../base/python/bin/python3 -m agentenv_protocol.computer.serve driver.py:AndroidDriver\n"
+DRIVER_SERVICE = "./driver-up\n"
+#: The driver's service: the helper keyboard installed and selected, as prepare-android leaves a composed phone (this
+#: disk's Android is Google's own, and each reset starts it afresh), then the driver.
+DRIVER_UP = """\
+#!/bin/sh
+set -e
+"$AGENTENV_ADB" install -r -g helper.apk >/dev/null
+for _ in $(seq 50); do
+    "$AGENTENV_ADB" shell ime list -a -s | tr -d '\\r' | grep -qx dev.agentenv.helper/.HelperIme && break
+    sleep 0.2
+done
+"$AGENTENV_ADB" shell ime enable dev.agentenv.helper/.HelperIme >/dev/null
+"$AGENTENV_ADB" shell ime set dev.agentenv.helper/.HelperIme >/dev/null
+exec ../../base/python/bin/python3 -m agentenv_protocol.computer.serve driver.py:AndroidDriver
+"""
+HELPER_APK = Path(__file__).resolve().parents[3] / "src" / "agent_env" / "drivers" / "envs" / "android" / "helper" / \
+    "helper.apk"
 
 PYTHON_BUILD = f"""\
 FROM {UV} AS uv
@@ -78,6 +94,18 @@ RUN uv python install 3.12 && found=$(uv python find --managed-python 3.12) \\
     && uv pip install --python /python/bin/python3 --break-system-packages --no-deps -r /requirements.txt
 RUN --mount=from=protocol,target=/protocol,rw uv pip install --python /python/bin/python3 --break-system-packages \\
     --no-deps /protocol
+"""
+
+#: The helper APK, committed unsigned, signed with a key made for this image alone, in the amd64 Linux the pinned
+#: signing tools run on (``signing_tools``, as prepare-android signs it), whatever this host is: Android installs only
+#: signed APKs.
+SIGN_HELPER = f"""\
+FROM {UBUNTU} AS signed
+COPY helper.apk /helper.apk
+RUN --mount=from=signing,target=/signing export JAVA_HOME=/signing/java PATH=/signing/java/bin:$PATH \\
+    && keytool -genkeypair -storetype PKCS12 -keystore /key -storepass android -alias agentenv -keyalg RSA \\
+        -keysize 2048 -validity 10000 -dname CN=agentenv -noprompt \\
+    && /signing/build-tools/apksigner sign --ks /key --ks-pass pass:android --out /signed.apk /helper.apk
 """
 
 
@@ -119,15 +147,20 @@ def android_disk_image(launcher: str, driver: bool = False) -> str:
     if not driver:
         return tag
     requirements = _requirements()
-    dockerfile = (f"{PYTHON_BUILD}FROM {tag}\nCOPY --from=build /python /disk/base/python\n"
-                  "COPY driver.py services /disk/composed/beside/\n")
-    key = hashlib.sha256(json.dumps([dockerfile, DRIVER, DRIVER_SERVICE, requirements, _protocol_digest()]).encode())
+    dockerfile = (f"{PYTHON_BUILD}{SIGN_HELPER}FROM {tag}\nCOPY --from=build /python /disk/base/python\n"
+                  "COPY --from=signed /signed.apk /disk/composed/beside/helper.apk\n"
+                  "COPY driver.py driver-up services /disk/composed/beside/\n")
+    key = hashlib.sha256(json.dumps([dockerfile, DRIVER, DRIVER_SERVICE, DRIVER_UP, requirements, _protocol_digest(),
+                                     hashlib.sha256(HELPER_APK.read_bytes()).hexdigest()]).encode())
     with tempfile.TemporaryDirectory() as context:
         (Path(context) / "requirements.txt").write_text(requirements)
         (Path(context) / "driver.py").write_text(DRIVER)
+        (Path(context) / "driver-up").write_text(DRIVER_UP)
+        (Path(context) / "driver-up").chmod(0o755)
+        shutil.copy(HELPER_APK, Path(context) / "helper.apk")
         (Path(context) / "services").write_text(DRIVER_SERVICE)
         return _image(f"agentenv-android-disk:driver-{key.hexdigest()[:16]}", dockerfile, Path(context),
-                      "--build-context", f"protocol={PROTOCOL}")
+                      "--build-context", f"protocol={PROTOCOL}", "--build-context", f"signing={signing_tools(print)}")
 
 
 def _imported(tag: str, disk: Path) -> str:

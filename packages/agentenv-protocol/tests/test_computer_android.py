@@ -21,19 +21,23 @@ PIL = pytest.importorskip("PIL.Image")
 from google.protobuf import empty_pb2  # noqa: E402
 
 from agentenv_protocol.computer._android import (  # noqa: E402
-    FRESH_WAIT_S, GRPC_ENV, GRPC_TOKEN_ENV, SETTLE_S, TIMEZONE_ENV, AndroidDriver)
+    FRESH_WAIT_S, GRPC_ENV, GRPC_TOKEN_ENV, HELPER_IME, SETTLE_S, TIMEZONE_ENV, AndroidDriver)
 from agentenv_protocol.computer._emulator import emulator_controller_pb2 as pb  # noqa: E402
 from agentenv_protocol.computer._emulator import emulator_controller_pb2_grpc as pb_grpc  # noqa: E402
-from agentenv_protocol.computer._android import LAUNCHER_APPS, AndroidSettings  # noqa: E402
+
+from agentenv_protocol.computer import _android as android  # noqa: E402
+from agentenv_protocol.computer._android import LAUNCHER_APPS, AndroidGrpcDriver, AndroidSettings, ui_tree_lines  # noqa: E402
 from agentenv_protocol.computer._android_backend import NoNewFrame  # noqa: E402
 from agentenv_protocol.computer._android_grpc import GrpcBackend  # noqa: E402
 from agentenv_protocol.computer import _android_helper as android_helper  # noqa: E402
 from agentenv_protocol.computer._android_helper import MAX_TEXT_BYTES  # noqa: E402
 from agentenv_protocol.computer.errors import (  # noqa: E402
-    DeliveryFailed, DeviceUnavailable, LimitExceeded, TargetUnavailable, Unsupported)  # noqa: E402
+    DeliveryFailed, DeviceUnavailable, InputBusy, LimitExceeded, TargetUnavailable, Unsupported)  # noqa: E402
 from agentenv_protocol.computer.frames import to_pil  # noqa: E402
+from agentenv_protocol.computer.errors import StaleFrame  # noqa: E402
 from agentenv_protocol.computer.operations import ReadyCheck  # noqa: E402
 from agentenv_protocol.computer.platform import Platform  # noqa: E402
+from agentenv_protocol.tool_context import ToolContext  # noqa: E402
 
 ANDROID = Platform(os="android", version="13", arch="amd64", display="surfaceflinger")
 SCREEN = (1080, 2400)
@@ -49,6 +53,9 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
         self.keyboard = "true"
         self.screen_on = True
         self.rotation = pb.Rotation.PORTRAIT
+        #: Each z rotation setPhysicalModel was asked for, in degrees; the phone stays as it is while ``stuck``.
+        self.turned: list[float] = []
+        self.stuck = False
         #: Refuse raw screenshots as an emulator does when the screen hasn't changed.
         self.unchanged = False
         #: Send the next raw screenshot, then refuse the rest, as an emulator does once it has sent the newest.
@@ -85,7 +92,8 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
     async def getScreenshot(self, request, context):
         await self._authorized(context)
         self.formats.append(request.format)
-        width, height = ((request.width, request.height) if request.width else SCREEN) if self.screen_on else (0, 0)
+        screen = SCREEN[::-1] if self.rotation % 2 else SCREEN
+        width, height = ((request.width, request.height) if request.width else screen) if self.screen_on else (0, 0)
         height -= self.short and request.width > 0
         fmt = pb.ImageFormat(format=request.format, width=width, height=height,
                              rotation=pb.Rotation(rotation=self.rotation))
@@ -112,6 +120,15 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
         if self.redraw_s is not None and any(t.pressure == 0 for t in request.touches):
             asyncio.get_running_loop().call_later(self.redraw_s, self._redraw)
         return await self._answered("sendTouch", request, context)
+
+    async def setPhysicalModel(self, request, context):
+        await self._authorized(context)
+        if request.target == pb.PhysicalModelValue.ROTATION:
+            z = request.value.data[2]
+            self.turned.append(z)
+            if not self.stuck:
+                self.rotation = round(z / 90) % 4
+        return await self._answered("setPhysicalModel", request, context)
 
     async def sendKey(self, request, context):
         await self._authorized(context)
@@ -228,108 +245,402 @@ async def test_a_screen_that_is_off_is_unavailable_until_it_comes_on(emulator):
 
 
 @pytest.mark.asyncio
-async def test_a_rotated_screen_is_refused(emulator):
+async def test_turning_the_phone_to_landscape_and_back_turns_its_frames_at_the_same_scale(emulator):
+    d = driver()
+    display = await d.turn(2400, 1080, 2 / 3)
+    assert (display.width, display.height, display.scale) == (2400, 1080, pytest.approx(2 / 3))
+    assert emulator.turned == [90]
+    assert (await d.screen()).width == 2400 and (await captured(d))[0] == (1600, 720)
+    assert (await d.turn(1080, 2400, 2 / 3)).width == 1080
+    assert emulator.turned == [90, 0] and (await captured(d))[0] == (720, 1600)
+
+
+@pytest.mark.asyncio
+async def test_turning_the_phone_the_way_it_already_is_sends_nothing(emulator):
+    assert (await driver().turn(1080, 2400, 2 / 3)).height == 2400
+    assert emulator.turned == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size, scale, refused", [
+    ((1440, 3120), 2 / 3, "this phone's screen is 1080×2400"), ((1080, 2400), 1.0, "scale 0.667")])
+async def test_a_size_the_phone_doesnt_have_or_another_scale_is_refused(emulator, size, scale, refused):
+    with pytest.raises(Unsupported, match=re.escape(refused)):
+        await driver().turn(*size, scale)
+    assert emulator.turned == []
+
+
+@pytest.mark.asyncio
+async def test_a_phone_that_doesnt_turn_fails_the_turn(emulator, monkeypatch):
+    monkeypatch.setattr(android, "TURN_WAIT_S", 0.3)
+    emulator.stuck = True
+    with pytest.raises(DeliveryFailed, match="didn't turn to 2400×1080"):
+        await driver().turn(2400, 1080, 2 / 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotation, corner", [
+    (pb.Rotation.PORTRAIT, (0, 0)), (pb.Rotation.LANDSCAPE, (1079, 0)),
+    (pb.Rotation.REVERSE_PORTRAIT, (1079, 2399)), (pb.Rotation.REVERSE_LANDSCAPE, (0, 2399))])
+async def test_a_tap_on_a_turned_phone_lands_where_the_portrait_screen_has_that_point(emulator, rotation, corner):
+    emulator.rotation = rotation
+    await driver().click_at(0, 0, "left", 1, [])
+    assert emulator.touches == [(*corner, 1), (*corner, 0)]
+
+
+@pytest.mark.asyncio
+async def test_a_phone_turned_by_something_else_is_read_afresh(emulator):
+    d = driver()
+    await d.screen()
     emulator.rotation = pb.Rotation.LANDSCAPE
-    with pytest.raises(Unsupported, match="portrait"):
-        await driver().grab()
+    with pytest.raises(DeviceUnavailable, match="turned while"):
+        await d.grab()
+    assert (await d.screen()).width == 2400 and (await captured(d))[0] == (1600, 720)
 
 
 @pytest.mark.asyncio
-async def test_ready_needs_the_device_booted_before_it_sets_the_clock(emulator, adb):
-    emulator.booted = False
-    assert {c.name: c.ok for c in await driver().ready_checks()} == {"grpc": True, "booted": False, "keyboard": True,
-                                                                    "clock": False}
-    assert adb_calls(adb) == []
+async def test_a_phone_turned_upside_down_by_something_else_never_shows_the_frame_from_before(emulator):
+    d = driver()
+    before = await d.grab()
+    emulator.rotation = pb.Rotation.REVERSE_PORTRAIT  # the same size, so the old frame would still fit
+    emulator.unchanged_after_next = True  # the turned screen is sent once, to the capture that finds the turn
+    with pytest.raises(DeviceUnavailable, match="turned while"):
+        await d.grab()
+    assert await d.grab() is not before
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version, ok", [("13", False), ("10", False), ("9", True), ("8.1.0", True), (None, False)])
-async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, adb, version, ok):
-    emulator.keyboard = "false"
-    d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="surfaceflinger"))
-    [check] = [check for check in await d.ready_checks() if check.name == "keyboard"]
-    assert (check.name, check.ok, check.final) == ("keyboard", ok, not ok)
+async def test_a_frame_from_before_a_half_turn_by_something_else_is_stale_for_a_tap(emulator):
+    d = driver()
+    frame = await d._computer.capture("agent")
+    emulator.rotation = pb.Rotation.REVERSE_PORTRAIT
+    with pytest.raises(DeviceUnavailable, match="turned while"):
+        await d.grab()
+    with pytest.raises(StaleFrame, match="2 quarter turns"):
+        d._computer.frames.check_current(frame, await d._computer.display_now())
 
 
 @pytest.fixture
-def phone_shell(tmp_path, monkeypatch):
-    """A stand-in adb whose ``shell`` runs its line here, as root's would on the phone: ``su 0`` runs its command,
-    ``settings`` and ``cmd alarm`` log what they're given, and the zone is set as Android sets it, a zone it doesn't
-    know (``Nowhere/Never``) put in GMT without a word, for ``getprop`` to read back."""
+def phone(tmp_path, monkeypatch):
+    """A stand-in adb whose ``shell`` runs its line here, as the phone's shell would, on a phone whose state is files:
+    ``getprop`` reads ``prop.<name>``, ``pidof system_server`` reads ``server``, ``settings`` gets and puts
+    ``setting.<namespace>.<key>``, and ``su 0`` runs its command. ``cmd alarm`` logs what it's given and sets the zone
+    as Android does, a zone it doesn't know (``Nowhere/Never``) put in GMT without a word; it fails while ``cmd.fails``
+    exists. Every ``settings put`` is logged too. ``uiautomator dump`` writes ``ui.xml`` where it's told, after
+    failing as many times as ``ui.fails`` says, and ``rm`` logs what it removes. adb fails, as for an offline device,
+    while ``offline`` exists.
+    Booted, with system_server running and the helper keyboard selected, until a test says otherwise."""
     bin_ = tmp_path / "phone"
     bin_.mkdir()
     scripts = {
-        "adb": f'#!/bin/sh\n[ "$1" = shell ] || exit 99\nPATH={bin_}:$PATH exec sh -c "$2"\n',
+        "adb": (f'#!/bin/sh\n[ -e {tmp_path}/offline ] && {{ echo "error: device offline" >&2; exit 1; }}\n'
+                f'[ "$1" = shell ] || exit 99\nPATH={bin_}:$PATH exec sh -c "$2"\n'),
         "su": '#!/bin/sh\n[ "$1" = 0 ] || exit 98\nshift\nexec "$@"\n',
-        "settings": f'#!/bin/sh\necho "settings $*" >>{tmp_path}/phone.log\n',
-        "cmd": (f'#!/bin/sh\necho "cmd $*" >>{tmp_path}/phone.log\n'
-                f'[ "$2" = set-timezone ] && {{ [ "$3" = Nowhere/Never ] && echo GMT || echo "$3"; }} >{tmp_path}/zone\n'
-                'exit 0\n'),
-        "getprop": f'#!/bin/sh\n[ "$1" = persist.sys.timezone ] && cat {tmp_path}/zone\n'}
+        "getprop": f'#!/bin/sh\ncat "{tmp_path}/prop.$1" 2>/dev/null\ntrue\n',
+        "pidof": f'#!/bin/sh\ncat {tmp_path}/server 2>/dev/null\ntrue\n',
+        "settings": (f'#!/bin/sh\ncase "$1" in\nget) cat "{tmp_path}/setting.$2.$3" 2>/dev/null || echo null;;\n'
+                     f'put) echo "settings $*" >>{tmp_path}/phone.log; echo "$4" >"{tmp_path}/setting.$2.$3";;\n'
+                     'esac\n'),
+        "cmd": (f'#!/bin/sh\n[ -e {tmp_path}/cmd.fails ] && {{ echo "Error: closed"; exit 1; }}\n'
+                f'echo "cmd $*" >>{tmp_path}/phone.log\n'
+                f'[ "$2" = set-timezone ] && {{ [ "$3" = Nowhere/Never ] && echo GMT || echo "$3"; }} '
+                f'>{tmp_path}/prop.persist.sys.timezone\nexit 0\n'),
+        "uiautomator": (f'#!/bin/sh\n[ "$1" = dump ] || exit 99\n'
+                        f'if [ -s {tmp_path}/ui.fails ]; then\n'
+                        f'  n=$(cat {tmp_path}/ui.fails); echo $((n - 1)) >{tmp_path}/ui.fails\n'
+                        f'  [ "$n" -gt 0 ] && {{ echo "ERROR: could not get idle state."; exit 0; }}\nfi\n'
+                        f'cp {tmp_path}/ui.xml "$2" && echo "UI hierchary dumped to: $2"\n'),
+        "rm": f'#!/bin/sh\necho "rm $*" >>{tmp_path}/phone.log\nexec /bin/rm "$@"\n'}
     for name, text in scripts.items():
         (bin_ / name).write_text(text)
         (bin_ / name).chmod(0o755)
     monkeypatch.setenv("AGENTENV_ADB", str(bin_ / "adb"))
-    return SimpleNamespace(log=lambda: (tmp_path / "phone.log").read_text().splitlines()
-                           if (tmp_path / "phone.log").exists() else [])
+    monkeypatch.delenv(TIMEZONE_ENV, raising=False)
+
+    def set_(name: str, value: str | None) -> None:
+        path = tmp_path / name
+        if value is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(value + "\n")
+    phone = SimpleNamespace(set=set_, log=lambda: (tmp_path / "phone.log").read_text().splitlines()
+                            if (tmp_path / "phone.log").exists() else [])
+    set_("prop.sys.boot_completed", "1")
+    set_("prop.init.svc.zygote", "running")
+    set_("server", "100")
+    set_("setting.secure.default_input_method", HELPER_IME)
+    return phone
 
 
-def clock_check(checks) -> ReadyCheck:
-    [check] = [check for check in checks if check.name == "clock"]
-    return check
+def checked(checks) -> dict[str, ReadyCheck]:
+    return {check.name: check for check in checks}
+
+
+@pytest.mark.asyncio
+async def test_a_booted_phone_with_the_helper_keyboard_selected_is_ready(emulator, phone):
+    checks = checked(await driver().ready_checks())
+    assert {name: check.ok for name, check in checks.items()} == {
+        "grpc": True, "keyboard": True, "adb": True, "booted": True, "ime": True, "clock": True}
+
+
+@pytest.mark.asyncio
+async def test_until_android_has_booted_neither_the_keyboard_nor_the_clock_is_looked_at(emulator, phone):
+    phone.set("prop.sys.boot_completed", None)
+    checks = checked(await driver().ready_checks())
+    assert (checks["booted"].ok, checks["booted"].final, checks["booted"].detail) == (
+        False, False, "Android is still booting")
+    assert not checks["ime"].ok and not checks["clock"].ok and phone.log() == []
+
+
+@pytest.mark.asyncio
+async def test_another_keyboard_selected_isnt_ready(emulator, phone):
+    phone.set("setting.secure.default_input_method", "com.android.inputmethod.latin/.LatinIME")
+    check = checked(await driver().ready_checks())["ime"]
+    assert (check.ok, check.final) == (False, False) and "com.android.inputmethod.latin/.LatinIME" in check.detail
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_framework_has_failed_for_good_at_once(emulator, phone):
+    d = driver()
+    assert checked(await d.ready_checks())["booted"].ok
+
+    phone.set("prop.init.svc.zygote", "stopped")
+    phone.set("server", None)
+    check = checked(await d.ready_checks())["booted"]
+    assert (check.ok, check.final, check.detail) == (False, True, "the Android framework is stopped")
+
+
+@pytest.mark.asyncio
+async def test_a_framework_that_restarts_comes_back_and_one_that_crash_loops_has_failed_for_good(emulator, phone):
+    d = driver()
+    for pid in ("100", "", "200"):
+        phone.set("server", pid)
+        check = checked(await d.ready_checks())["booted"]
+        assert check.ok == bool(pid) and not check.final
+    for pid in ("300", "400", "500"):
+        phone.set("server", pid)
+        check = checked(await d.ready_checks())["booted"]
+    assert (check.ok, check.final, check.detail) == (
+        False, True, "the Android framework is crash-looping: system_server has restarted 4 times")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("down, name", [("offline", "adb"), ("no token", "grpc"), ("server", "booted")])
+async def test_a_check_down_for_a_minute_has_failed_for_good(emulator, phone, monkeypatch, down, name):
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    if down == "offline":
+        phone.set("offline", "")
+    elif down == "no token":
+        monkeypatch.delenv(GRPC_TOKEN_ENV)
+    else:
+        phone.set("server", None)
+    d = driver()
+
+    assert not checked(await d.ready_checks())[name].final
+    now[0] += 59
+    assert not checked(await d.ready_checks())[name].final
+    now[0] += 1
+    check = checked(await d.ready_checks())[name]
+    assert (check.ok, check.final) == (False, True) and check.detail.endswith("for 60 s")
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_comes_back_starts_its_minute_afresh(emulator, phone, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    d = driver()
+    phone.set("offline", "")
+    await d.ready_checks()
+    now[0] += 50
+    phone.set("offline", None)
+    assert checked(await d.ready_checks())["adb"].ok
+    phone.set("offline", "")
+    now[0] += 50
+    assert not checked(await d.ready_checks())["adb"].final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version, ok", [("13", False), ("10", False), ("9", True), ("8.1.0", True), (None, False)])
+async def test_an_avd_without_a_hardware_keyboard_fails_for_good_from_android_10(emulator, phone, version, ok):
+    emulator.keyboard = "false"
+    d = AndroidDriver(AndroidSettings(), platform=Platform(os="android", version=version, arch="amd64", display="surfaceflinger"))
+    check = checked(await d.ready_checks())["keyboard"]
+    assert (check.ok, check.final) == (ok, not ok)
 
 
 @pytest.mark.asyncio
 async def test_once_booted_the_phone_is_put_in_the_computers_zone_and_on_this_machines_time_as_root_once(
-        emulator, phone_shell, monkeypatch):
+        emulator, phone, monkeypatch):
     monkeypatch.setenv(TIMEZONE_ENV, "America/Chicago")
     d = driver()
     before = time.time_ns() // 1_000_000
 
-    check = clock_check(await d.ready_checks())
+    check = checked(await d.ready_checks())["clock"]
     await d.ready_checks()
 
     assert (check.ok, check.detail) == (True, "America/Chicago")
-    *told, sent = phone_shell.log()
+    *told, sent = phone.log()
     assert told == ["settings put global auto_time 0", "settings put global auto_time_zone 0",
                     "cmd alarm set-timezone America/Chicago"]
     assert before <= int(sent.removeprefix("cmd alarm set-time ")) <= time.time_ns() // 1_000_000
 
 
 @pytest.mark.asyncio
-async def test_without_a_zone_given_the_phone_is_put_in_utc(emulator, phone_shell, monkeypatch):
-    monkeypatch.delenv(TIMEZONE_ENV, raising=False)
-    assert clock_check(await driver().ready_checks()).detail == "UTC"
-    assert "cmd alarm set-timezone UTC" in phone_shell.log()
+async def test_without_a_zone_given_the_phone_is_put_in_utc(emulator, phone):
+    assert checked(await driver().ready_checks())["clock"].detail == "UTC"
+    assert "cmd alarm set-timezone UTC" in phone.log()
 
 
 @pytest.mark.asyncio
-async def test_a_zone_android_doesnt_know_fails_the_clock_for_good(emulator, phone_shell, monkeypatch):
+async def test_a_zone_android_doesnt_know_fails_the_clock_for_good(emulator, phone, monkeypatch):
     monkeypatch.setenv(TIMEZONE_ENV, "Nowhere/Never")
-    check = clock_check(await driver().ready_checks())
+    check = checked(await driver().ready_checks())["clock"]
     assert (check.ok, check.final, check.detail) == (
         False, True, "setting the phone's zone and time failed: Android has no zone Nowhere/Never")
 
 
 @pytest.mark.asyncio
-async def test_a_clock_adb_fails_to_set_isnt_ready_and_is_tried_again(emulator, adb, monkeypatch):
-    monkeypatch.delenv(TIMEZONE_ENV, raising=False)
-    (adb / "adb.out").write_text("error: closed")
-    (adb / "adb.code").write_text("1")
+async def test_a_clock_the_phone_fails_to_set_isnt_ready_and_is_tried_again(emulator, phone):
     d = driver()
+    phone.set("cmd.fails", "")
+    check = checked(await d.ready_checks())["clock"]
+    assert (check.ok, check.final, check.detail) == (
+        False, False, "setting the phone's zone and time failed: Error: closed")
 
-    check = clock_check(await d.ready_checks())
-    assert (check.ok, check.final, check.detail) == (False, False, "setting the phone's zone and time failed: error: closed")
+    phone.set("cmd.fails", None)
+    assert checked(await d.ready_checks())["clock"].ok and "cmd alarm set-timezone UTC" in phone.log()
 
-    (adb / "adb.code").write_text("0")
-    assert clock_check(await d.ready_checks()).ok and len(adb_calls(adb)) == 2
+
+#: A screen as uiautomator dumps it: a layout holding a search box (text, an id, clickable) that holds an empty
+#: field, a bare layout holding an icon with only a description, and a switch that's checkable and checked.
+UI_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
+<node class="android.widget.FrameLayout" text="" content-desc="" resource-id="" bounds="[0,0][1080,2400]">
+<node class="android.widget.TextView" text="Search settings" resource-id="com.android.settings:id/search" content-desc=""
+ clickable="true" bounds="[42,200][1038,340]">
+<node class="android.widget.EditText" text="" resource-id="" content-desc="" focused="true" bounds="[0,400][1080,520]"/>
+</node>
+<node class="android.widget.LinearLayout" text="" resource-id="" content-desc="" bounds="[0,600][1080,900]">
+<node class="android.widget.ImageView" text="" resource-id="" content-desc="Wi-Fi &amp; more" bounds="[60,660][180,780]"/>
+</node>
+<node class="android.widget.Switch" text="" resource-id="" content-desc="" checkable="true" checked="true"
+ bounds="[900,1000][1020,1080]"/>
+</node></hierarchy>"""
+
+
+def test_the_ui_tree_lists_what_says_something_or_takes_input_indented_in_the_frames_pixels():
+    assert ui_tree_lines(UI_XML, 2 / 3) == [
+        'TextView "Search settings" id=com.android.settings:id/search clickable at (360, 180) [28,133][692,227]',
+        "  EditText editable focused at (360, 307) [0,267][720,347]",
+        'ImageView desc="Wi-Fi & more" at (80, 480) [40,440][120,520]',
+        "Switch checkable checked at (640, 693) [600,667][680,720]"]
+
+
+@pytest.mark.parametrize("limits, kept", [({"limit": 2}, 2), ({"chars": 170}, 2)])
+def test_a_ui_tree_past_its_lines_or_characters_counts_the_rest(limits, kept):
+    lines = ui_tree_lines(UI_XML, 1, **limits)
+    assert lines[kept:] == [f"... and {4 - kept} more elements"] and len(lines) == kept + 1
+
+
+def test_an_elements_long_or_multiline_text_is_cut_to_one_line():
+    text = "line one\nline two " + "x" * 500  # its newline shows as two characters
+    dump = UI_XML.replace('text="Search settings"', f'text="{text.replace(chr(10), "&#10;")}"')
+    [first] = [line for line in ui_tree_lines(dump, 1) if line.startswith("TextView")]
+    shown = "line one\\nline two " + "x" * (android.UI_TEXT_CHARS - 19)
+    assert first.startswith(f'TextView "{shown}… ({len(text) + 1 - android.UI_TEXT_CHARS} more chars)" id=')
+
+
+@pytest.mark.parametrize("rotation, turns", [(0, 1), (0, 2), (0, 3), (1, 3), (1, 1), (3, 3)])
+def test_a_ui_tree_point_on_a_turned_screen_taps_its_element_whichever_way_the_app_is_drawn(rotation, turns):
+    """The app may stay upright (rotation 0) while the phone, and so the frame, is turned: a listed point, which a tap
+    takes back to the panel, lands on the element's centre there."""
+    natural = (1080, 2400)
+    screen = natural if turns % 2 == 0 else natural[::-1]
+    display = natural if rotation % 2 == 0 else natural[::-1]
+    dump = UI_XML.replace('rotation="0"', f'rotation="{rotation}"')
+    # Search settings, drawn where the display at ``rotation`` puts it.
+    corners = [android.to_panel(x, y, display, rotation) for x, y in ((42, 200), (1037, 339))]
+    [line] = [line for line in ui_tree_lines(dump, 1, screen=screen, turns=turns) if "Search settings" in line]
+    x, y = map(int, re.search(r"at \((\d+), (\d+)\)", line).groups())
+    px, py = android.to_panel(x, y, screen, turns)
+    assert min(c[0] for c in corners) <= px <= max(c[0] for c in corners)
+    assert min(c[1] for c in corners) <= py <= max(c[1] for c in corners)
+    if rotation == turns:
+        assert line.endswith("at (540, 270) [42,200][1038,340]")
+
+
+def test_a_dump_that_isnt_xml_fails():
+    with pytest.raises(DeliveryFailed, match="isn't XML"):
+        ui_tree_lines("<?xml version='1.0'?><hierarchy><node", 1)
 
 
 @pytest.mark.asyncio
-async def test_without_the_token_the_emulator_is_unavailable(emulator, monkeypatch):
+async def test_get_ui_tree_dumps_the_screen_on_the_phone_and_leaves_no_file(emulator, phone, tmp_path, monkeypatch):
+    (tmp_path / "ui.xml").write_text(UI_XML)
+    (tmp_path / "scratch").mkdir()
+    monkeypatch.setattr(android, "UI_DUMP_DIR", str(tmp_path / "scratch"))
+    d = driver()
+    tree = (await d.get_ui_tree(ToolContext())).splitlines()
+    frame = d._computer.frames.latest(d.caller_identity(ToolContext()))
+    assert tree[0] == (f"Points are in frame {frame.id}, a full screenshot (720×1600): tap one with "
+                       f'frame_id={frame.id} and space="frame".')
+    assert frame.parent_id is None and tree[1].endswith("clickable at (360, 180) [28,133][692,227]")
+    assert [line for line in phone.log() if line.startswith("rm ")] and list((tmp_path / "scratch").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_get_ui_tree_waits_its_turn_behind_input_so_none_lands_between_the_tree_and_its_frame(
+        emulator, phone, tmp_path):
+    (tmp_path / "ui.xml").write_text(UI_XML)
+    d = driver(queue_wait_s=0.2)
+    await d._computer.ensure_ready()
+    async with d._computer.queue.turn(1):
+        with pytest.raises(InputBusy):
+            await d.get_ui_tree(ToolContext())
+    # Each dump removes its file, so none was taken.
+    assert not [line for line in phone.log() if line.startswith("rm ")]
+
+
+@pytest.mark.asyncio
+async def test_a_dump_uiautomator_fails_once_is_tried_again_and_one_it_fails_twice_fails(
+        emulator, phone, tmp_path, monkeypatch):
+    monkeypatch.setattr(android, "UI_DUMP_DIR", str(tmp_path))
+    (tmp_path / "ui.xml").write_text(UI_XML)
+    (tmp_path / "ui.fails").write_text("1")
+    assert "Search settings" in await driver().get_ui_tree(ToolContext())
+
+    (tmp_path / "ui.fails").write_text("2")
+    with pytest.raises(DeliveryFailed, match="couldn't read the screen: ERROR: could not get idle state"):
+        await driver().get_ui_tree(ToolContext())
+
+
+@pytest.mark.parametrize("said, screen", [
+    ("Physical size: 1440x3120\n", (1440, 3120)),
+    ("Physical size: 1080x2400\nOverride size: 720x1600\n", (720, 1600)),
+    ("Physical size: 2400x1080\n", (1080, 2400)),
+    ("cmd: Can't find service: window\n", None)])
+def test_the_devices_screen_is_its_override_size_else_its_physical_one_in_portrait(adb, said, screen):
+    (adb / "adb.out").write_text(said)
+    assert android.device_screen() == screen
+
+
+@pytest.mark.asyncio
+async def test_a_driver_reading_the_device_turns_between_that_devices_own_two_sizes(emulator, monkeypatch):
+    monkeypatch.setattr(android, "device_platform", lambda: ANDROID)
+    monkeypatch.setattr(android, "device_screen", lambda: (1440, 3120))
+    assert AndroidDriver(AndroidSettings()).display_modes == ((1440, 3120), (3120, 1440))
+    assert driver().display_modes == ((1080, 2400), (2400, 1080))
+
+
+def test_the_ui_tree_is_a_tool_of_the_drivers_own():
+    assert "get_ui_tree" in {tool.name for tool in AndroidGrpcDriver.declaration(ANDROID).capabilities.tools}
+
+
+@pytest.mark.asyncio
+async def test_without_the_token_the_emulator_is_unavailable(emulator, phone, monkeypatch):
     monkeypatch.delenv(GRPC_TOKEN_ENV)
-    [check] = await driver().ready_checks()
-    assert (check.name, check.ok) == ("grpc", False) and "UNAUTHENTICATED" in check.detail
+    check = checked(await driver().ready_checks())["grpc"]
+    assert not check.ok and "UNAUTHENTICATED" in check.detail
 
 
 @pytest.mark.asyncio
@@ -670,9 +981,9 @@ async def test_a_backend_sends_raw_frames_stamped_when_drawn_and_says_when_none_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("send", ["touch", "key"])
+@pytest.mark.parametrize("send", ["touch", "key", "turn"])
 async def test_a_backend_reports_an_input_that_may_have_landed_as_not_delivered(emulator, backend, send):
     b = BACKENDS[backend]()
     emulator.failing = lambda rpc, request: True
     with pytest.raises(DeliveryFailed):
-        await {"touch": lambda: b.touch(1, 1, 1), "key": lambda: b.key("a", True)}[send]()
+        await {"touch": lambda: b.touch(1, 1, 1), "key": lambda: b.key("a", True), "turn": lambda: b.turn(1)}[send]()
