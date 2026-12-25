@@ -11,7 +11,7 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, ClassVar, Optional
 from urllib.parse import urlparse
@@ -116,9 +116,11 @@ class _PartsUpload:
 
     def complete(self, uploaded: Uploaded) -> str:
         """Assemble the object and return its url; ValueError when the store holds other than what was reported."""
+        if uploaded.size_bytes > self.grant.max_bytes:
+            raise ValueError(f"{uploaded.size_bytes} bytes were reported uploaded to {self.object_url}, over its limit")
         parts = self.store.uploaded_parts(self.object_url, self.upload_id)
         reported = [length for _, length in part_ranges(uploaded.size_bytes, self.grant.write.part_bytes)]
-        if uploaded.size_bytes > self.grant.max_bytes or [(p.number, p.size) for p in parts] != list(enumerate(reported, 1)):
+        if [(p.number, p.size) for p in parts] != list(enumerate(reported, 1)):
             raise ValueError(f"the parts uploaded to {self.object_url} are not the {uploaded.size_bytes} bytes reported")
         return self.store.complete_multipart_upload(self.object_url, self.upload_id, [p.etag for p in parts])
 
@@ -130,13 +132,10 @@ class _PartsUpload:
             logger.warning("snapshot_env: could not abort the upload to %s (%s)", self.object_url, type(e).__name__)
 
 
-def _parts_upload(card: dict, environment_name: str, timeout_seconds: float,
-                  sandbox_type: Optional[str]) -> Optional[_PartsUpload]:
+def _parts_upload(environment_name: str, timeout_seconds: float, sandbox_type: Optional[str]) -> Optional[_PartsUpload]:
     """An upload of ``environment_name``'s bundle in parts, which holds one past what a single upload to the store
-    can; None when its card takes no parts grant, or the store presigns no parts that reach the service's sandbox,
-    of ``sandbox_type`` (None: unknown), or can't finish such an upload."""
-    if "http-put-parts" not in write_kinds(card):
-        return None
+    can; None when the store presigns no parts that reach the service's sandbox, of ``sandbox_type`` (None: unknown),
+    or can't finish such an upload."""
     config = get_config()
     store = config.get_object_store()
     if not issues_grants_to(store, sandbox_type):
@@ -154,16 +153,15 @@ def _parts_upload(card: dict, environment_name: str, timeout_seconds: float,
         # complete() lists the parts, which can take a permission that starting an upload doesn't: find out now,
         # while the service can still export another way.
         store.uploaded_parts(object_url, upload_id)
+        urls = [store.signed_upload_part_url(object_url, upload_id, number, expires_in)
+                for number, _ in enumerate(part_ranges(max_bytes, _PART_BYTES), 1)]
+        # The part URLs end with the credentials that sign them, which a write grant's expiry accounts for.
+        expires_at = store.issue_write_grant(
+            object_url, media_type="application/zip", max_bytes=max_bytes, expires_in=expires_in).expires_at
         grant = WriteObject(
             media_type="application/zip",
             max_bytes=max_bytes,
-            write=HttpPartsPutGrant(
-                kind="http-put-parts",
-                part_bytes=_PART_BYTES,
-                urls=[store.signed_upload_part_url(object_url, upload_id, number, expires_in)
-                      for number, _ in enumerate(part_ranges(max_bytes, _PART_BYTES), 1)],
-                expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
-            ),
+            write=HttpPartsPutGrant(kind="http-put-parts", part_bytes=_PART_BYTES, urls=urls, expires_at=expires_at),
         )
     except Exception as e:  # a provider's own error type
         logger.warning("snapshot_env: the object store takes no upload in parts for %s (%s: %s)",
@@ -667,7 +665,9 @@ class SnapshotEnvTaskStep(TaskStep):
                 return await get_data(base_url, environment_name, timeout_seconds, upload, headers=headers,
                                       **(data_get_params or {}))
             sandbox_type = getattr(deployed, "sandbox_type", None)
-            parts_upload = await _finish_in_thread(_parts_upload, card or {}, environment_name, timeout_seconds, sandbox_type)
+            parts_upload = None
+            if "http-put-parts" in write_kinds(card or {}):
+                parts_upload = await _finish_in_thread(_parts_upload, environment_name, timeout_seconds, sandbox_type)
             completed = False
             try:
                 upload = parts_upload or await asyncio.to_thread(_snapshot_upload, card or {}, timeout_seconds, sandbox_type)
