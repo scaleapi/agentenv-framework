@@ -61,6 +61,7 @@ from agent_env.store.object_store.object_store import (
     HttpGetGrant,
     HttpPutGrant,
     ObjectMetadata,
+    UploadedPart,
     UploadPolicy,
 )
 
@@ -678,6 +679,9 @@ class LocalRunObjectStore(ObjectStore):
 
     def signed_upload_part_url(self, object_url: str, upload_id: str, part_number: int, expires_in: int = 3600) -> str:
         return self._writing(object_url).signed_upload_part_url(object_url, upload_id, part_number, expires_in)
+
+    def uploaded_parts(self, object_url: str, upload_id: str) -> list[UploadedPart]:
+        return self._writing(object_url).uploaded_parts(object_url, upload_id)
 
     def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
         return self._writing(object_url).complete_multipart_upload(object_url, upload_id, etags)

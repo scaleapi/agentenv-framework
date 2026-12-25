@@ -25,6 +25,7 @@ from agent_env.store.object_store.object_store import (
     DEFAULT_GRANT_LIFETIME_SECONDS,
     ObjectMetadata,
     ObjectStore,
+    UploadedPart,
     UploadPolicy,
     grant_lifetime,
 )
@@ -196,6 +197,15 @@ class S3ObjectStore(ObjectStore):
         return self._signed_url(
             "upload_part", object_url, expires_in, params={"UploadId": upload_id, "PartNumber": part_number}
         )
+
+    def uploaded_parts(self, object_url: str, upload_id: str) -> list[UploadedPart]:
+        bucket, key = self._split(object_url)
+        pages = self._s3.get_paginator("list_parts").paginate(Bucket=bucket, Key=key, UploadId=upload_id)
+        return [
+            UploadedPart(number=part["PartNumber"], size=part["Size"], etag=part["ETag"])
+            for page in pages
+            for part in page.get("Parts", [])
+        ]
 
     def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
         bucket, key = self._split(object_url)

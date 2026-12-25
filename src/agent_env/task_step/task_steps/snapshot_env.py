@@ -11,17 +11,17 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, ClassVar, Optional
 from urllib.parse import urlparse
 
 import httpx
 
-from agentenv_protocol import DATA_OBJECTS_EXTENSION_URI, METHOD_GET, FilePart, uploaded_object_path
+from agentenv_protocol import DATA_OBJECTS_EXTENSION_URI, METHOD_GET, FilePart, uploaded_object, uploaded_object_path
 from agentenv_protocol import client as protocol_v1
-from agentenv_protocol.client import GetDataResponse, find_extension, find_extension_method, intake_declaration
-from agentenv_protocol.transfers import WriteNamespaceGrant
+from agentenv_protocol.client import GetDataResponse, find_extension, find_extension_method, intake_declaration, write_kinds
+from agentenv_protocol.transfers import HttpPartsPutGrant, Uploaded, WriteNamespaceGrant, WriteObject, part_ranges
 from agentenv_protocol.types import FileWithBytes
 
 from agent_env.a2a_agent.object_transfer import ObjectLimits, namespace_grant
@@ -61,6 +61,8 @@ FILE_TREE_LIMITS = ObjectLimits(max_objects=100_000, max_object_bytes=50 * 1024*
 # How many of a file tree's files are written to the store at once.
 _WRITES_IN_FLIGHT = 8
 _SNAPSHOT_KEY_PREFIX = "agentenv-snapshots"
+# The part size of a bundle uploaded in parts: the largest bundle allowed takes 400 presigned URLs.
+_PART_BYTES = 128 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,89 @@ def _snapshot_upload(card: dict, timeout_seconds: float, sandbox_type: Optional[
         logger.info("snapshot_env: the object store issues no snapshot upload grant (%s)", exc)
         return None
     return _SnapshotUpload(store, grant)
+
+
+@dataclass(frozen=True)
+class _PartsUpload:
+    """A multipart upload one service may fill with its snapshot bundle, and the grant it fills it through. The
+    object exists once ``complete`` accepts what the service says it sent."""
+
+    store: ObjectStore
+    object_url: str
+    upload_id: str
+    grant: WriteObject
+
+    def complete(self, uploaded: Uploaded) -> str:
+        """Assemble the object and return its url; ValueError when the store holds other than what was reported."""
+        parts = self.store.uploaded_parts(self.object_url, self.upload_id)
+        reported = [length for _, length in part_ranges(uploaded.size_bytes, self.grant.write.part_bytes)]
+        if uploaded.size_bytes > self.grant.max_bytes or [(p.number, p.size) for p in parts] != list(enumerate(reported, 1)):
+            raise ValueError(f"the parts uploaded to {self.object_url} are not the {uploaded.size_bytes} bytes reported")
+        return self.store.complete_multipart_upload(self.object_url, self.upload_id, [p.etag for p in parts])
+
+    def abort(self) -> None:
+        """Discard the upload. A failure is logged, not raised: the export has its result by now, or its own error."""
+        try:
+            self.store.abort_multipart_upload(self.object_url, self.upload_id)
+        except Exception as e:
+            logger.warning("snapshot_env: could not abort the upload to %s (%s)", self.object_url, type(e).__name__)
+
+
+def _parts_upload(card: dict, environment_name: str, timeout_seconds: float,
+                  sandbox_type: Optional[str]) -> Optional[_PartsUpload]:
+    """An upload of ``environment_name``'s bundle in parts, which holds one past what a single upload to the store
+    can; None when its card takes no parts grant, or the store presigns no parts that reach the service's sandbox,
+    of ``sandbox_type`` (None: unknown), or can't finish such an upload."""
+    if "http-put-parts" not in write_kinds(card):
+        return None
+    config = get_config()
+    store = config.get_object_store()
+    if not issues_grants_to(store, sandbox_type):
+        return None
+    object_url = store.object_url(
+        f"{config.get_artifact_key_prefix()}{_SNAPSHOT_KEY_PREFIX}/{uuid.uuid4().hex}/{environment_name}.zip"
+    )
+    max_bytes = ENV_SNAPSHOT_LIMITS.max_object_bytes
+    expires_in = max(int(timeout_seconds), MIN_GRANT_LIFETIME_SECONDS)
+    upload_id = None
+    try:
+        upload_id = store.start_multipart_upload(object_url, "application/zip")
+        if upload_id is None:
+            return None
+        # complete() lists the parts, which can take a permission that starting an upload doesn't: find out now,
+        # while the service can still export another way.
+        store.uploaded_parts(object_url, upload_id)
+        grant = WriteObject(
+            media_type="application/zip",
+            max_bytes=max_bytes,
+            write=HttpPartsPutGrant(
+                kind="http-put-parts",
+                part_bytes=_PART_BYTES,
+                urls=[store.signed_upload_part_url(object_url, upload_id, number, expires_in)
+                      for number, _ in enumerate(part_ranges(max_bytes, _PART_BYTES), 1)],
+                expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in),
+            ),
+        )
+    except Exception as e:  # a provider's own error type
+        logger.warning("snapshot_env: the object store takes no upload in parts for %s (%s: %s)",
+                       environment_name, type(e).__name__, e)
+        if upload_id is not None:
+            _PartsUpload(store, object_url, upload_id, None).abort()
+        return None
+    return _PartsUpload(store, object_url, upload_id, grant)
+
+
+async def _finish_in_thread(fn, *args):
+    """``asyncio.to_thread(fn, *args)``, except that a caller cancelled meanwhile first waits for ``fn`` to return and
+    aborts an upload it started, so neither an upload nor its completion outlives the caller's cleanup."""
+    task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait([task])
+        if task.exception() is None and isinstance(task.result(), _PartsUpload):
+            await asyncio.to_thread(task.result().abort)
+        raise
 
 
 async def _push_s3_credentials(base_url: str, card: dict, timeout_seconds: float,
@@ -553,8 +638,8 @@ class SnapshotEnvTaskStep(TaskStep):
         card lists it (``legacy_protocol.backing_servers``), its card and route; without it, the service is looked up
         by name on ``deployed``'s stored card, or probed live at its gateway path.
 
-        v1 ``get_data``, handed a namespace grant when the service takes the data-objects
-        form: an upload through it → its object url; ``DataPart`` → json; ``FilePart`` →
+        v1 ``get_data``, handed a parts grant when the service takes one, else a namespace grant when
+        it takes the data-objects form: an upload through either → its object url; ``DataPart`` → json; ``FilePart`` →
         object url (no download) / base64 ``bytes`` / streamed relative-or-same-origin ``uri`` →
         ".zip"; else legacy ``GET /export-state`` streamed to disk with a first-byte JSON
         guard. Errors are caught by the caller (fails just this service)."""
@@ -581,15 +666,26 @@ class SnapshotEnvTaskStep(TaskStep):
                                                  getattr(deployed, "sandbox_type", None), FILE_TREE_LIMITS)
                 return await get_data(base_url, environment_name, timeout_seconds, upload, headers=headers,
                                       **(data_get_params or {}))
-            upload = await asyncio.to_thread(
-                _snapshot_upload, card or {}, timeout_seconds, getattr(deployed, "sandbox_type", None)
-            )
-            # Push S3 creds (no-op unless the service advertises the extension), with a grant too: a
-            # bundle the grant cannot hold can still be uploaded with them.
-            await _push_s3_credentials(card_base, card or {}, timeout_seconds, headers)
-            resp, upload = await get_data(base_url, environment_name, timeout_seconds, upload, headers=headers,
-                                          **(data_get_params or {}))
-            part = resp.parts[0] if resp.parts else None
+            sandbox_type = getattr(deployed, "sandbox_type", None)
+            parts_upload = await _finish_in_thread(_parts_upload, card or {}, environment_name, timeout_seconds, sandbox_type)
+            completed = False
+            try:
+                upload = parts_upload or await asyncio.to_thread(_snapshot_upload, card or {}, timeout_seconds, sandbox_type)
+                # Push S3 creds (no-op unless the service advertises the extension), with a grant too: a
+                # bundle the grant cannot hold can still be uploaded with them.
+                await _push_s3_credentials(card_base, card or {}, timeout_seconds, headers)
+                resp, upload = await get_data(base_url, environment_name, timeout_seconds, upload, headers=headers,
+                                              **(data_get_params or {}))
+                part = resp.parts[0] if resp.parts else None
+                if isinstance(upload, _PartsUpload):
+                    if (uploaded := uploaded_object(part)) is not None:
+                        object_url = await _finish_in_thread(upload.complete, uploaded)
+                        completed = True
+                        return object_url
+                    upload = None
+            finally:
+                if parts_upload is not None and not completed:
+                    await asyncio.to_thread(parts_upload.abort)
             if upload is not None and (path := uploaded_object_path(part)) is not None:
                 return upload.object_url(path)
             if isinstance(part, FilePart):
@@ -903,14 +999,16 @@ def returns_file_tree(card: dict) -> bool:
     return any(returned.get("format") == "file-tree" for returned in (intake_declaration(card) or {}).get("get") or [])
 
 
-async def get_data(base_url: str, environment_name: str, timeout_seconds: float, upload: Optional[_SnapshotUpload],
-                   **params) -> tuple[GetDataResponse, Optional[_SnapshotUpload]]:
+async def get_data(base_url: str, environment_name: str, timeout_seconds: float,
+                   upload: Optional[_SnapshotUpload | _PartsUpload],
+                   **params) -> tuple[GetDataResponse, Optional[_SnapshotUpload | _PartsUpload]]:
     """``data/get`` of the environment at ``base_url`` with ``params``, handed ``upload``'s grant when there is one,
     and what it answered with the upload it answered under: asked again without the grant when it fails under it, as
     an env that can't reach the store does, a computer whose network is closed say."""
     if upload is not None:
+        field = "write_object" if isinstance(upload, _PartsUpload) else "write_namespace"
         try:
-            return await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), write_namespace=upload.grant,
+            return await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), **{field: upload.grant},
                                               **params), upload
         except RuntimeError as e:
             logger.info("snapshot_env: %s's data/get failed under the upload grant (%s); asking again without one",
