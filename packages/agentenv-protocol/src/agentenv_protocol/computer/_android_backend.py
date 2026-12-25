@@ -1,4 +1,4 @@
-"""What an Android driver needs from the device, apart from how it gets it: frames, one finger, keys and text, and
+"""What an Android driver needs from the device, apart from how it gets it: frames, one finger and keys, and
 the device's status. ``AndroidDriver`` keeps the rules (what a tap, a drag or a chord is, what it refuses); a backend
 only carries each of these to the device, over the emulator's gRPC API or adb, and says what came back."""
 from __future__ import annotations
@@ -52,9 +52,6 @@ class AndroidBackend(Protocol):
         """A W3C key value pressed, or released."""
         ...
 
-    async def text(self, text: str) -> None:
-        """Text typed as the device's keyboard types it."""
-        ...
 
     async def status(self) -> Status:
         ...

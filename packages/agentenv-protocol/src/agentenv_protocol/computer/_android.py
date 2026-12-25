@@ -6,8 +6,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-import os
-import shutil
+import re
+import shlex
 import subprocess
 import time
 
@@ -15,11 +15,14 @@ from PIL import Image as PILImage
 from pydantic import Field
 
 from ._android_backend import AndroidBackend, NoNewFrame, Shot
+from ._android_helper import MAX_TEXT_BYTES, HelperKeyboard, adb_path
 from ._android_grpc import GRPC_ENV, GRPC_TOKEN_ENV, GrpcBackend
 from ._desktop import drag_steps
 from .driver import ComputerDriverEnvironment
-from .errors import ComputerError, DeviceUnavailable, Unsupported
-from .operations import Display, Effect, Image, ReadyCheck, capture, click, display, drag, press, scroll, type_text
+from .errors import (ComputerError, DeliveryFailed, DeviceUnavailable, LimitExceeded, TargetUnavailable,
+                     Unsupported)
+from .operations import (Display, Effect, Image, ReadyCheck, capture, click, display, drag, phone_button, phone_open,
+                         press, scroll, type_text)
 from .platform import Platform
 from .settings import ComputerSettings
 
@@ -34,12 +37,22 @@ SETTLE_S = 0.1
 #: touchscreen.
 SCROLL_STEP_PX = 200
 SCROLL_SWIPE_MS = 300
-#: The emulator warns that more than about 1 KB of text at once can overrun the keyboard's buffer.
-TEXT_CHUNK = 256
 #: A frame drawn before the last input can't show it: Android redraws about 66 ms after a tap (p95 68 ms, A0b), so a
 #: capture asks again for this long, this often, before it settles for the newest frame it has.
 FRESH_WAIT_S = 0.15
 FRESH_POLL_S = 0.02
+#: Each phone button as the emulator's key: system keys, which it delivers even to an AVD without a keyboard.
+BUTTON_KEYS = {"back": "GoBack", "home": "GoHome", "recents": "AppSwitch", "power": "Power",
+               "volume_up": "AudioVolumeUp", "volume_down": "AudioVolumeDown"}
+#: An Android package name (com.android.settings): dot-separated Java identifiers, nothing a shell reads.
+PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+")
+#: Lists each launcher activity as ``package/activity``, one a line.
+LAUNCHER_APPS = ("cmd package query-activities --brief -a android.intent.action.MAIN "
+                 "-c android.intent.category.LAUNCHER")
+#: A URL: a scheme, then no whitespace or control characters; it reaches the device's shell quoted.
+URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+")
+#: How long one adb shell command that opens an app may take.
+OPEN_TIMEOUT_S = 30.0
 _ABI_ARCH = {"x86_64": "amd64", "arm64-v8a": "arm64"}
 
 
@@ -51,7 +64,7 @@ class AndroidSettings(ComputerSettings):
 def device_platform() -> Platform:
     """The device's platform from ``getprop``, through adb (``AGENTENV_ADB``, else the one on PATH): a beside driver
     can't take it from the machine it runs on."""
-    adb = os.environ.get("AGENTENV_ADB") or shutil.which("adb") or "adb"
+    adb = adb_path()
     try:
         out = subprocess.run([adb, "shell", "getprop ro.build.version.release && getprop ro.product.cpu.abi"],
                              capture_output=True, text=True, timeout=GETPROP_TIMEOUT_S, check=True).stdout.split()
@@ -79,6 +92,7 @@ class AndroidDriver(ComputerDriverEnvironment):
     def __init__(self, settings: ComputerSettings | None = None, platform: Platform | None = None) -> None:
         super().__init__(settings, platform if platform is not None else device_platform())
         self.backend = self.make_backend()
+        self.keyboard = HelperKeyboard()
         self._screen: tuple[int, int] | None = None
         self._held: tuple[float, float] | None = None
         #: When this driver last sent the device an input, in Unix microseconds: frames drawn before it can't show it.
@@ -254,15 +268,15 @@ class AndroidDriver(ComputerDriverEnvironment):
 
     @type_text
     async def type_in(self, text) -> None:
-        # The emulator types printable ASCII, newlines and tabs, and silently drops the rest.
-        untypable = sorted({ch for ch in text if not (" " <= ch < "\x7f" or ch in "\n\t")})
-        if untypable:
-            raise Unsupported(f"this computer types printable ASCII, newlines and tabs only, not {untypable}")
-        for start in range(0, len(text), TEXT_CHUNK):
-            if start:
-                await asyncio.sleep(TEXT_CHUNK * self.settings.type_delay_ms / 1000)
-            self._sending()
-            await self.backend.text(text[start:start + TEXT_CHUNK])
+        # The helper keyboard types any text; the emulator's own key events carry printable ASCII only.
+        if len(text.encode()) > MAX_TEXT_BYTES:
+            raise LimitExceeded(f"the phone's keyboard takes at most {MAX_TEXT_BYTES} bytes of text at once")
+        self._sending()
+        if not await self.keyboard.type(text, self.settings.tap_hold_ms, self.settings.type_delay_ms):
+            # The helper says the same when no field had focus and when one lost it part way, so some of the text
+            # may have arrived.
+            raise DeliveryFailed("no text field has focus, or the field lost it while typing: look at the screen, "
+                                 "then tap a field before typing again")
 
     @press
     async def press_keys(self, keys) -> None:
@@ -278,9 +292,75 @@ class AndroidDriver(ComputerDriverEnvironment):
             raise
         await self._release(pressed)
 
+    @phone_button
+    async def press_button(self, button) -> None:
+        key = BUTTON_KEYS[button]
+        try:
+            await self._key(key, True)
+            await asyncio.sleep(self.settings.tap_hold_ms / 1000)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._key(key, False)
+            raise
+        await self._key(key, False)
+
+    @phone_open
+    async def open_target(self, target) -> None:
+        # Only a package name or a quoted URL reaches the device's shell, which adb runs each command through.
+        if PACKAGE.fullmatch(target):
+            command = f"monkey -p {target} -c android.intent.category.LAUNCHER 1"
+            refused = "No activities found"
+        elif URL.fullmatch(target):
+            command = f"am start -a android.intent.action.VIEW -d {shlex.quote(target)}"
+            refused = "Error:"
+        else:
+            # The device's shell can't tell what an app's launcher icon says, so a label can't be matched to its app.
+            apps = await self._launcher_apps()
+            raise Unsupported(f"{target!r} is neither a package name (com.android.settings) nor a URL; open an app by "
+                              "its package name" + (f". The phone's apps: {', '.join(apps)}" if apps else ""))
+        self._sending()
+        code, out = await self._adb_shell(command)
+        # monkey prints its arguments before its verdict, which is its last line, as am's is.
+        said = out.splitlines()[-1] if out else ""
+        if refused in out:
+            raise TargetUnavailable(f"nothing on the phone opens {target}: {said}")
+        if code:
+            raise DeliveryFailed(f"opening {target} failed: {said}")
+
+    async def _launcher_apps(self) -> list[str]:
+        """The package of every app with a launcher icon, or none when the device can't be asked."""
+        try:
+            code, out = await self._adb_shell(LAUNCHER_APPS)
+        except (DeviceUnavailable, DeliveryFailed):
+            return []
+        return [] if code else sorted({line.strip().split("/")[0] for line in out.splitlines()
+                                       if PACKAGE.fullmatch(line.strip().split("/")[0]) and "/" in line})
+
+    async def _adb_shell(self, command: str) -> tuple[int, str]:
+        """``command`` run in the device's shell: its exit code, and its output and errors. Once sent, it's never sent
+        again."""
+        try:
+            adb = await asyncio.create_subprocess_exec(adb_path(), "shell", command, stdout=asyncio.subprocess.PIPE,
+                                                       stderr=asyncio.subprocess.STDOUT)
+        except OSError as e:
+            raise DeviceUnavailable(f"can't run adb: {type(e).__name__}: {e}") from None
+        try:
+            out, _ = await asyncio.wait_for(adb.communicate(), OPEN_TIMEOUT_S)
+        except BaseException as e:
+            # Timed out or cancelled: stop adb, so nothing it was asked finishes after the caller has moved on.
+            with contextlib.suppress(ProcessLookupError):
+                adb.kill()
+            with contextlib.suppress(Exception):
+                await adb.wait()
+            if isinstance(e, asyncio.TimeoutError):
+                raise DeliveryFailed(f"adb shell {command.split()[0]} didn't finish within {OPEN_TIMEOUT_S:.0f} s") \
+                    from None
+            raise
+        return adb.returncode or 0, out.decode(errors="replace").strip()
+
 
 class AndroidGrpcDriver(AndroidDriver):
-    """The Android driver on the emulator's gRPC API: frames, touch, keys and text."""
+    """The Android driver on the emulator's gRPC API: frames, touch and keys; text goes to the helper keyboard."""
 
     def make_backend(self) -> AndroidBackend:
         return GrpcBackend()
