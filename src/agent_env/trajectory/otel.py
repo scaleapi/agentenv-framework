@@ -64,7 +64,8 @@ class _Trace:
         keeps them all at the top; ``expanding`` the sub-agents already being traced above, by the trajectory object
         itself, since an id is unique only among its siblings: a loop of references reaches one of them again."""
         first = documents[0]
-        agent = _map(first.get("agent"))
+        agents = [_map(document.get("agent")) for document in documents]
+        agent = agents[0]
         steps = [(index, step) for index, document in enumerate(documents) for step in _list(document.get("steps"))
                  if isinstance(step, Mapping) and not step.get("is_copied_context")]
         times = _times([step for _, step in steps], at)
@@ -103,7 +104,7 @@ class _Trace:
             spans = []
             for position in turn:
                 document, step = steps[position]
-                spans += self._step(f"{key}:{document}:{position}", within["spanId"], step, times[position], agent,
+                spans += self._step(f"{key}:{document}:{position}", within["spanId"], step, times[position], agents[document],
                                     [steps[earlier][1] for earlier in turn if earlier < position],
                                     results[document], subagents[document], expanding)
                 error = _error(step)
