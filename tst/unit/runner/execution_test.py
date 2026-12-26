@@ -183,6 +183,7 @@ async def test_suspending_releases_sandboxes_and_restores_only_finished_branches
     resumed = await execute_run(indexed, runner_type="worker", suspend_on_wait=True)
     assert resumed.status == RunStatus.COMPLETED
     assert run_store.get_run(record.run_id).wait_info is None
+    assert run_store.get_run(record.run_id).owner is None
     assert sorted(ran) == ["a", "b", "join"]
     assert len(received) == 1
     assert received[0]["values"] == details["values"]

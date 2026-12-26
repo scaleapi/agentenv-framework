@@ -263,8 +263,8 @@ WriteInstance ==
     /\ UNCHANGED <<target, seenRev, seenStatus, reapedLive>>
     /\ UNCHANGED <<LeaseVars, owner, outcome, run, attempt>>
 
-\* runner/local_runner.py:104 `mark_terminal(FAILED)`, a no-op on a run already terminal
-\* (runner/store.py:126)
+\* runner/local_runner.py:109 `fail_orphaned(ORPHANED_ERROR)`, a no-op on a waiting or terminal run
+\* (runner/store.py:155)
 MarkFailed ==
     /\ reaper = "mark"
     /\ run' = [run EXCEPT ![target] = IF @ \in InFlight THEN "FAILED" ELSE @]

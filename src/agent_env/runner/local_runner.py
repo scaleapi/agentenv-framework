@@ -34,7 +34,7 @@ ORPHANED_ERROR = "the process running it is gone, as after a restart"
 class LocalRunner(Runner):
     """In-process runner. The DocumentStore holds run records for status/listing only."""
 
-    type = "local"
+    type = run_store.LOCAL_RUNNER
     runs_outlive_submitter = False
     retries_infra = False
     # How long a run's teardown may take, from when it starts: each sandbox gets TERMINATE_TIMEOUT_SECONDS,
@@ -106,8 +106,8 @@ class LocalRunner(Runner):
                 held=functools.partial(_may_still_run, record, owned))
             if not ended:
                 continue  # its owner came back, or a live run resumed its instance; a later pass looks again
-            run_store.mark_terminal(record.run_id, RunStatus.FAILED, error=ORPHANED_ERROR)
-            orphaned += 1
+            if run_store.fail_orphaned(record.run_id, ORPHANED_ERROR):
+                orphaned += 1
         if orphaned:
             logger.info("Failed %d run(s) left non-terminal by a previous process", orphaned)
 
@@ -192,7 +192,7 @@ class LocalRunner(Runner):
         record = RunRecord(
             run_id=run_id, runner=self.type, task_id=task_id, task_version=task_version,
             instance_id=instance_id, status=RunStatus.QUEUED,
-            owner={"host": socket.gethostname(), "pid": os.getpid(), "seen": datetime.now(timezone.utc).isoformat()},
+            owner=run_store.current_owner(),
             overrides={
                 "agent_model": agent_model,
                 "agent_artifact_id": agent_artifact_id,
@@ -254,6 +254,7 @@ class LocalRunner(Runner):
                     on_teardown_end=lambda: self._tearing_down.discard(run_id),
                     skip_teardown=lambda: run_id in self._abandoned,
                     is_stopping=lambda: self._stopping,
+                    renew_owner=False,
                 )
         finally:
             self._abandoned.discard(run_id)
@@ -270,8 +271,8 @@ def _may_still_run(record: RunRecord, owned: tuple[str, ...]) -> bool:
         return True
     for run in in_flight:
         if not _reaped(run, owned):
-            logger.debug("Leaving run %s in flight: run %s of runner %r, which the reconciler leaves to its owner, is in "
-                         "flight on its instance", record.run_id, run.run_id, run.runner)
+            logger.debug("Leaving run %s in flight: run %s (%s, runner %r), which the reconciler does not reap, is in "
+                         "flight on its instance", record.run_id, run.run_id, run.status, run.runner)
             return True
         if _owner_alive(run.owner):
             return True
@@ -279,11 +280,13 @@ def _may_still_run(record: RunRecord, owned: tuple[str, ...]) -> bool:
 
 
 def _reaped(record: RunRecord, owned: tuple[str, ...]) -> bool:
-    """Whether the reconciler may fail ``record`` once its owner looks gone. An episode qualifies only when its owner
-    says it renews ``seen``: an episode recorded by an earlier version never renews it, so its lease lapses while it
-    still plays, and it is left to its owner."""
+    """Whether the reconciler may fail ``record`` once its owner looks gone. A waiting run has no owner process by
+    design, and an episode qualifies only when its owner says it renews ``seen``: an episode recorded by an earlier
+    version never renews it, so its lease lapses while it still plays, and it is left to its owner."""
+    if record.status is RunStatus.WAITING:
+        return False
     if record.runner == run_store.EPISODE_RUNNER:
-        return bool((record.owner or {}).get(run_store.OWNER_RENEWS))
+        return run_store.owner_renews(record.owner)
     return record.runner in owned
 
 

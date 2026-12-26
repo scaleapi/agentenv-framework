@@ -16,10 +16,22 @@ import pytest
 from agent_env.config import configure, reset_config, set_document_store
 from agent_env.config.runtime import Config
 from agent_env.runner import execution, store as run_store
-from agent_env.runner.local_runner import LocalRunner
+from agent_env.runner.local_runner import ORPHANED_ERROR, LocalRunner
 from agent_env.runner.runner import KEEP_KEY, RunRecord, RunStatus
+from agent_env.store import Filter, UpdateSpec
 from agent_env.store.document_store.sqlite_document_store import LocalSqliteDocumentStore
+from agent_env.task import Task
+from agent_env.task.store import (
+    TASK_INSTANCES_COLLECTION,
+    TaskInstanceStore,
+    find_task_instance,
+    new_instance_id,
+    register_task_instance,
+)
 from agent_env.task.teardown import TeardownReport
+from agent_env.task_step.review_store import get_review_store
+from agent_env.task_step.task_step import TaskStep
+from agent_env.task_step.task_steps.review import ReviewTaskStep
 from tst.runner import conformance
 
 
@@ -916,3 +928,261 @@ async def test_an_instance_an_episode_from_a_version_that_never_renews_is_in_fli
 
     assert run_store.get_run("dead").status is RunStatus.RUNNING
     assert find_task_instance("t-shared").status == "running"
+
+
+def _lapsed_time() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(seconds=LocalRunner.OWNER_LEASE_SECONDS + 10)
+
+
+def _age_owner(docs, run_id: str, *, pid: int, host: str | None = None) -> None:
+    docs.update(
+        run_store.RUNS_COLLECTION,
+        Filter.of(run_id=run_id),
+        UpdateSpec(set={"owner": {"host": host or socket.gethostname(), "pid": pid, "seen": _lapsed_time().isoformat()}}),
+    )
+
+
+async def _suspend_local_review_run(
+    local_stores, monkeypatch, *, task_id: str, run_id: str, after_step: TaskStep, owner: dict | None = None,
+) -> RunRecord:
+    steps = {**Config().task_step_registry(), after_step.type: type(after_step)}
+    monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
+    run_store.ensure_indexes()
+
+    task = Task.put(id=task_id, steps=[ReviewTaskStep("gate", None), after_step])
+    record = run_store.insert_run(RunRecord(
+        run_id=run_id, runner="local", task_id=task.id, task_version=task.version,
+        instance_id=new_instance_id(task.id), status=RunStatus.QUEUED,
+        owner=owner or run_store.current_owner(),
+    ))
+    first = await execution.execute_run(record, runner_type="local", suspend_on_wait=True)
+    assert first.status is RunStatus.WAITING
+    return run_store.get_run(record.run_id)
+
+
+@pytest.mark.asyncio
+async def test_a_suspended_waiting_review_run_survives_reconciliation_after_its_lease_expires(local_stores, monkeypatch):
+    monkeypatch.setattr(LocalRunner, "OWNER_SEEN_SECONDS", 0.01)
+    saved = await _suspend_local_review_run(
+        local_stores, monkeypatch, task_id="review-suspend-task", run_id="local-suspended-review",
+        after_step=conformance.Step(id="after", version=None),
+    )
+    saved_waiting = saved.waiting
+    assert saved_waiting and saved_waiting["step_id"] == "gate"
+
+    _age_owner(local_stores.get_document_store(), saved.run_id, pid=_exited_pid())
+
+    explorer = LocalRunner(workers=1)
+    try:
+        await explorer.start()
+        await asyncio.sleep(0.06)
+    finally:
+        await explorer.stop()
+
+    after = run_store.get_run(saved.run_id)
+    assert after.status is RunStatus.WAITING
+    assert after.waiting == saved_waiting
+    assert after.error is None
+    assert after.finished_at_utc is None
+    assert find_task_instance(saved.instance_id).status == "waiting"
+    assert get_review_store().get(saved.instance_id, "gate")["state"] == "awaiting"
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_moves_to_waiting_after_the_reconciler_lists_it_is_left_waiting(docs, monkeypatch):
+    register_task_instance("t", 1, 2, instance_id="t-suspending")
+    _insert_owned_run(docs, "suspending", "local", "t-suspending", _exited_pid())
+    listed = run_store.active_runs
+
+    def active_runs_then_run_suspends(runner, *args, **kwargs):
+        records = listed(runner, *args, **kwargs)
+        if any(record.run_id == "suspending" for record in records):
+            docs.update(TASK_INSTANCES_COLLECTION, Filter.of(instance_id="t-suspending"),
+                        UpdateSpec(set={"status": "waiting"}))
+            run_store.set_waiting("suspending", {"step_id": "gate", "kind": "review"})
+        return records
+
+    monkeypatch.setattr(run_store, "active_runs", active_runs_then_run_suspends)
+    await _reconcile_once()
+
+    rec = run_store.get_run("suspending")
+    assert rec.status is RunStatus.WAITING
+    assert rec.waiting == {"step_id": "gate", "kind": "review"}
+    assert rec.error is None
+    assert find_task_instance("t-suspending").status == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_moves_to_waiting_after_the_instance_check_is_left_waiting(docs, monkeypatch):
+    register_task_instance("t", 1, 2, instance_id="t-suspending-late")
+    docs.update(TASK_INSTANCES_COLLECTION, Filter.of(instance_id="t-suspending-late"),
+                UpdateSpec(set={"status": "waiting"}))
+    _insert_owned_run(docs, "suspending-late", "local", "t-suspending-late", _exited_pid())
+    original = TaskInstanceStore.fail_unless_held_sync
+
+    def fail_then_run_publishes_waiting(self, instance_id, error, completed_at_utc, *, held):
+        ended = original(self, instance_id, error, completed_at_utc, held=held)
+        if instance_id == "t-suspending-late":
+            assert run_store.set_waiting("suspending-late", {"step_id": "gate", "kind": "review"}) is True
+        return ended
+
+    monkeypatch.setattr(TaskInstanceStore, "fail_unless_held_sync", fail_then_run_publishes_waiting)
+    await _reconcile_once()
+
+    rec = run_store.get_run("suspending-late")
+    assert rec.status is RunStatus.WAITING
+    assert rec.waiting == {"step_id": "gate", "kind": "review"}
+    assert rec.error is None
+    assert rec.finished_at_utc is None
+    assert find_task_instance("t-suspending-late").status == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_a_dead_run_sharing_an_instance_with_a_waiting_run_leaves_the_waiting_instance_alone(docs):
+    register_task_instance("t", 1, 2, instance_id="t-shared-waiting")
+    docs.update(TASK_INSTANCES_COLLECTION, Filter.of(instance_id="t-shared-waiting"),
+                UpdateSpec(set={"status": "waiting"}))
+    lapsed = _lapsed_time()
+    _insert_owned_run(docs, "dead-earlier", "local", "t-shared-waiting", _exited_pid(), seen=lapsed)
+    _insert_owned_run(docs, "waiting-later", "local", "t-shared-waiting", _exited_pid(), seen=lapsed)
+    assert run_store.set_waiting("waiting-later", {"step_id": "gate", "kind": "review"}) is True
+
+    await _reconcile_once()
+
+    assert run_store.get_run("waiting-later").status is RunStatus.WAITING
+    assert run_store.get_run("dead-earlier").status is RunStatus.RUNNING
+    assert find_task_instance("t-shared-waiting").status == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_a_non_suspended_review_run_whose_process_died_still_ends_failed(local_stores):
+    run_store.ensure_indexes()
+    docs = local_stores.get_document_store()
+    register_task_instance("t", 1, 2, instance_id="t-in-process-review")
+    get_review_store().put_awaiting("t-in-process-review", "gate")
+    _insert_owned_run(docs, "dead-review", "local", "t-in-process-review", _exited_pid(), seen=_lapsed_time())
+
+    await _reconcile_once()
+
+    rec = run_store.get_run("dead-review")
+    inst = find_task_instance("t-in-process-review")
+    assert rec.status is RunStatus.FAILED and rec.error == ORPHANED_ERROR
+    assert inst.status == "failed" and inst.error == ORPHANED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_a_queued_local_run_whose_owner_died_still_ends_failed(docs):
+    run_store.insert_run(RunRecord(
+        run_id="dead-queued", runner="local", task_id="t", task_version=1, instance_id="t-queued",
+        status=RunStatus.QUEUED,
+        owner={"host": socket.gethostname(), "pid": _exited_pid(), "seen": _lapsed_time().isoformat()},
+    ))
+
+    await _reconcile_once()
+
+    rec = run_store.get_run("dead-queued")
+    assert rec.status is RunStatus.FAILED and rec.error == ORPHANED_ERROR
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_waiting_local_run_refreshes_owner_survives_reconciliation_and_completes(
+    local_stores, monkeypatch,
+):
+    saved = await _suspend_local_review_run(
+        local_stores, monkeypatch, task_id="review-resume-task", run_id="local-resume-lifecycle",
+        after_step=conformance.Step(id="after", version=None, nap=0.35),
+    )
+    exited_first_pid = _exited_pid()
+    _age_owner(local_stores.get_document_store(), saved.run_id, pid=exited_first_pid, host="first-pass-host")
+    get_review_store().record_decision(saved.instance_id, "gate", "approve")
+
+    # Simulate resuming on another host (distinct from the reconciler's hostname so PID visibility is unavailable)
+    # with a short lease, ensuring the live resumed pass survives past OWNER_LEASE_SECONDS solely via lease renewal.
+    real_current_owner = run_store.current_owner
+
+    def remote_worker_owner(*, renews: bool = False):
+        return {**real_current_owner(renews=renews), "host": "remote-worker-host"}
+
+    monkeypatch.setattr(run_store, "current_owner", remote_worker_owner)
+    monkeypatch.setattr(LocalRunner, "OWNER_SEEN_SECONDS", 0.02)
+    monkeypatch.setattr(LocalRunner, "OWNER_LEASE_SECONDS", 0.12)
+    monkeypatch.setattr(run_store, "OWNER_SEEN_SECONDS", 0.02)
+
+    seen_on_claim = []
+
+    def capture_owner(_context):
+        seen_on_claim.append(dict(run_store.get_run(saved.run_id).owner or {}))
+
+    explorer = LocalRunner(workers=1)
+    try:
+        await explorer.start()
+        resumed_record = run_store.get_run(saved.run_id)
+        assert resumed_record.status is RunStatus.WAITING
+        result = await execution.execute_run(
+            resumed_record, runner_type="local", suspend_on_wait=True, on_context=capture_owner,
+        )
+    finally:
+        await explorer.stop()
+
+    assert len(seen_on_claim) == 1
+    assert seen_on_claim[0]["host"] == "remote-worker-host"
+    assert seen_on_claim[0]["host"] != socket.gethostname()
+    assert seen_on_claim[0]["pid"] == os.getpid()
+    assert seen_on_claim[0]["pid"] != exited_first_pid
+    assert seen_on_claim[0]["seen"] > resumed_record.owner["seen"]
+
+    final = run_store.get_run(saved.run_id)
+    assert result.status is RunStatus.COMPLETED
+    assert final.status is RunStatus.COMPLETED
+    assert final.error is None
+    assert final.owner["seen"] > seen_on_claim[0]["seen"]
+    assert find_task_instance(saved.instance_id).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_run_whose_process_crashes_while_running_is_reaped(local_stores, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingAfterReview(TaskStep):
+        type = "local_runner_test_blocking_after_review"
+        entity_refs = ()
+
+        @classmethod
+        def from_dict(cls, data):
+            return cls(**cls._base_from_dict(data))
+
+        async def execute(self, context):
+            started.set()
+            await release.wait()
+            return context
+
+    saved = await _suspend_local_review_run(
+        local_stores, monkeypatch, task_id="review-resumed-crash-task", run_id="local-resumed-crash",
+        after_step=BlockingAfterReview(id="after", version=None),
+    )
+    _age_owner(local_stores.get_document_store(), saved.run_id, pid=_exited_pid())
+    get_review_store().record_decision(saved.instance_id, "gate", "approve")
+
+    resuming = asyncio.create_task(execution.execute_run(
+        run_store.get_run(saved.run_id), runner_type="local", suspend_on_wait=True,
+        is_stopping=lambda: True,
+    ))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        live = run_store.get_run(saved.run_id)
+        assert live.status is RunStatus.RUNNING
+        assert live.owner["pid"] == os.getpid()
+        assert find_task_instance(saved.instance_id).status == "running"
+
+        # Simulate the resuming process dying while RUNNING (dead PID + expired lease).
+        _age_owner(local_stores.get_document_store(), saved.run_id, pid=_exited_pid())
+        await _reconcile_once()
+
+        reaped = run_store.get_run(saved.run_id)
+        inst = find_task_instance(saved.instance_id)
+        assert reaped.status is RunStatus.FAILED and reaped.error == ORPHANED_ERROR
+        assert inst.status == "failed" and inst.error == ORPHANED_ERROR
+    finally:
+        resuming.cancel()
+        await asyncio.gather(resuming, return_exceptions=True)

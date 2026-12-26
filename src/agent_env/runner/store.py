@@ -7,8 +7,10 @@ It is an index, not a work queue: there is no lease or claim here.
 
 from __future__ import annotations
 
+import os
+import socket
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from agent_env.config import get_config
 from agent_env.runner.runner import RunRecord, RunStatus
@@ -17,6 +19,8 @@ from agent_env.store.document_store import IndexedStores
 from agent_env.task_step.context import strip_redacted_keys
 
 RUNS_COLLECTION = "runs"
+# The runner an in-process LocalRunner records its runs under.
+LOCAL_RUNNER = "local"
 # The runner an episode records its run under, naming the process that plays it as a LocalRunner names its own.
 EPISODE_RUNNER = "episode"
 # Set in an episode's owner by the versions that renew its ``seen``, the only episodes the reconciler fails.
@@ -28,10 +32,25 @@ OWNER_LEASE_SECONDS = 120
 # Terminal states are never overwritten: mark_terminal/set_running only act on a run that
 # is still QUEUED, RUNNING or WAITING, so a completion racing a cancel can't resurrect a CANCELED run.
 _NON_TERMINAL = [In([str(RunStatus.QUEUED), str(RunStatus.RUNNING), str(RunStatus.WAITING)])]
+# States owned by a live process; WAITING runs are intentionally suspended with no active owner process.
+_OWNED = [In([str(RunStatus.QUEUED), str(RunStatus.RUNNING)])]
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def current_owner(*, renews: bool = False) -> dict[str, Any]:
+    """Identify the process currently owning a run, with a fresh ``seen`` timestamp."""
+    owner: dict[str, Any] = {"host": socket.gethostname(), "pid": os.getpid(), "seen": _now()}
+    if renews:
+        owner[OWNER_RENEWS] = True
+    return owner
+
+
+def owner_renews(owner: Optional[dict[str, Any]]) -> bool:
+    """Whether ``owner`` declares that its process renews ``seen``."""
+    return bool((owner or {}).get(OWNER_RENEWS))
 
 
 _indexed = IndexedStores()
@@ -103,20 +122,24 @@ def in_flight_runs(instance_id: str) -> list[RunRecord]:
     return [RunRecord.from_dict(d) for d in docs]
 
 
-def set_running(run_id: str) -> bool:
-    """Start a queued run or claim a waiting one, preserving its original start time."""
+def set_running(run_id: str, *, owner: Optional[dict[str, Any]] = None) -> bool:
+    """Start a queued run or claim a waiting one, preserving its original start time. When ``owner`` is given, record
+    it atomically in the same status transition."""
+    fields: dict[str, Any] = {"status": str(RunStatus.RUNNING), "started_at_utc": _now()}
+    if owner is not None:
+        fields["owner"] = owner
     return bool(_docs().update(
         RUNS_COLLECTION, Filter.of(run_id=run_id, status=str(RunStatus.QUEUED)),
-        UpdateSpec(set={"status": str(RunStatus.RUNNING), "started_at_utc": _now()}),
-    )) or resume(run_id)
+        UpdateSpec(set=fields),
+    )) or resume(run_id, owner=owner)
 
 
 def see(run_id: str) -> bool:
-    """Mark a non-terminal run as still seen by its owner: what keeps an owner on another host counting as alive.
-    Whether the run was still in flight to mark."""
+    """Mark a QUEUED/RUNNING run as still seen by its owner: what keeps an owner on another host counting as alive.
+    Whether the run was still process-owned to mark."""
     return bool(_docs().update(
         RUNS_COLLECTION,
-        Filter(conditions={"run_id": [Eq(run_id)], "status": _NON_TERMINAL}),
+        Filter(conditions={"run_id": [Eq(run_id)], "status": _OWNED}),
         UpdateSpec(set={"owner.seen": _now()}),
     ))
 
@@ -127,6 +150,12 @@ def mark_terminal(run_id: str, status: RunStatus, error: Optional[str] = None, *
     concurrent cancel already terminated is left as-is (cancel wins, and it's idempotent). ``decisions``, the
     outside decisions the run recorded by step id, are kept with it when given."""
     _end(run_id, status, error, decisions, _NON_TERMINAL)
+
+
+def fail_orphaned(run_id: str, error: str) -> bool:
+    """QUEUED/RUNNING -> FAILED for a run whose owning process is gone: whether this call ended it. A run that moved
+    to WAITING or already ended is left as it is."""
+    return _end(run_id, RunStatus.FAILED, error, None, _OWNED)
 
 
 def end_waiting(run_id: str, status: RunStatus = RunStatus.CANCELED, error: Optional[str] = None) -> bool:
@@ -154,18 +183,22 @@ def set_waiting(run_id: str, waiting: Optional[dict] = None, decisions: Optional
         fields["decisions"] = decisions
     return bool(_docs().update(
         RUNS_COLLECTION,
-        Filter.of(run_id=run_id).where("status", In([str(RunStatus.QUEUED), str(RunStatus.RUNNING)])),
+        Filter(conditions={"run_id": [Eq(run_id)], "status": _OWNED}),
         UpdateSpec(set=fields),
     ))
 
 
-def resume(run_id: str) -> bool:
+def resume(run_id: str, *, owner: Optional[dict[str, Any]] = None) -> bool:
     """WAITING -> RUNNING, the claim a pass that continues a waiting run makes before it plays it: whether this call
-    took it. Exactly one of two calls racing on one run takes it, and none takes a run a cancel ended."""
+    took it. Exactly one of two calls racing on one run takes it, and none takes a run a cancel ended. When ``owner``
+    is given, refresh the run's owner atomically in the same update."""
+    fields: dict[str, Any] = {"status": str(RunStatus.RUNNING), "waiting": None, "resumed_at_utc": _now()}
+    if owner is not None:
+        fields["owner"] = owner
     return bool(_docs().update(
         RUNS_COLLECTION,
         Filter(conditions={"run_id": [Eq(run_id)], "status": [Eq(str(RunStatus.WAITING))]}),
-        UpdateSpec(set={"status": str(RunStatus.RUNNING), "waiting": None, "resumed_at_utc": _now()}),
+        UpdateSpec(set=fields),
     ))
 
 

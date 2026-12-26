@@ -88,3 +88,65 @@ def test_waiting_can_resume_or_be_canceled(docs, initial):
     assert not run_store.set_waiting("r")
     assert run_store.get_run("r").status == RunStatus.CANCELED
     assert run_store.get_run("r").wait_info is None
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (RunStatus.QUEUED, True),
+    (RunStatus.RUNNING, True),
+    (RunStatus.WAITING, False),
+    (RunStatus.COMPLETED, False),
+    (RunStatus.FAILED, False),
+    (RunStatus.CANCELED, False),
+])
+def test_fail_orphaned_ends_only_queued_or_running_runs(docs, status, expected):
+    rec = _record(f"r-{status}", status)
+    if status is RunStatus.WAITING:
+        rec.waiting = {"kind": "review", "step_id": "gate"}
+    run_store.insert_run(rec)
+
+    assert run_store.fail_orphaned(rec.run_id, "process gone") is expected
+
+    stored = run_store.get_run(rec.run_id)
+    if expected:
+        assert stored.status is RunStatus.FAILED
+        assert stored.error == "process gone"
+        assert stored.finished_at_utc is not None
+    else:
+        assert stored.status is status
+        assert stored.waiting == rec.waiting
+
+
+def test_resume_and_set_running_refresh_owner_atomically_when_given(docs):
+    old_owner = {"host": "old-host", "pid": 111, "seen": "2020-01-01T00:00:00+00:00"}
+    new_owner = {"host": "new-host", "pid": 222, "seen": "2026-12-26T00:00:00+00:00"}
+    later_owner = {"host": "other-host", "pid": 333, "seen": "2026-12-26T00:01:00+00:00"}
+
+    waiting = _record("r-wait", RunStatus.WAITING)
+    waiting.owner = old_owner
+    waiting.waiting = {"kind": "review", "step_id": "gate"}
+    run_store.insert_run(waiting)
+
+    assert run_store.resume("r-wait", owner=new_owner) is True
+    resumed = run_store.get_run("r-wait")
+    assert resumed.status is RunStatus.RUNNING
+    assert resumed.waiting is None
+    assert resumed.resumed_at_utc is not None
+    assert resumed.owner == new_owner
+
+    # A second competing resume fails and leaves the winning owner untouched.
+    assert run_store.resume("r-wait", owner=later_owner) is False
+    assert run_store.get_run("r-wait").owner == new_owner
+
+    # Omitting owner leaves owner=None untouched for runners without process owners.
+    ownerless = _record("r-ownerless", RunStatus.WAITING)
+    run_store.insert_run(ownerless)
+    assert run_store.resume("r-ownerless") is True
+    assert run_store.get_run("r-ownerless").owner is None
+
+    # set_running also stamps owner atomically on QUEUED -> RUNNING and WAITING -> RUNNING.
+    queued = _record("r-queued", RunStatus.QUEUED)
+    run_store.insert_run(queued)
+    assert run_store.set_running("r-queued", owner=new_owner) is True
+    started = run_store.get_run("r-queued")
+    assert started.status is RunStatus.RUNNING
+    assert started.owner == new_owner

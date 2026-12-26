@@ -81,7 +81,7 @@ file and line it stands for.
 | `runner/local_runner.py` `_owner_alive` | `OwnerGone` |
 | `runner/local_runner.py` `_may_still_run`, `runner/store.py` `in_flight_runs` | `Held`, `HeldByAnother` |
 | `task/store.py` `TaskInstanceStore.fail_unless_held_sync`, `_end_write`; `store/document_store/document_store.py` `compare_and_swap` | `ReadInstance`, `WriteInstance` |
-| `runner/store.py` `mark_terminal`, as the reconciler calls it | `MarkFailed` |
+| `runner/store.py` `fail_orphaned`, as the reconciler calls it | `MarkFailed` |
 | `runner/local_runner.py` `LocalRunner.submit`, `_run`, `_finish`, `_watch_runs` | `Submit`, `Start`, `FailBeforeRegister`, `EndRun`, `Stall`, `Renew` |
 | `task/episode/run.py` `Episode._drive`, `_keep_seen`, `_record_run` (its owner and marker), `_record_ended`, `_record_seen` | `Submit`, `EndRun`, `Stall`, `Renew`, `Reaped` |
 | `runner/store.py` `see`, `OWNER_SEEN_SECONDS`, `OWNER_LEASE_SECONDS` | `Renew`, `LeaseRunsOut` |
