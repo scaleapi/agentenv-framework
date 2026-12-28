@@ -288,6 +288,20 @@ def test_a_restart_that_reuses_a_call_id_keeps_each_calls_own_result():
     assert outputs == ["from the first document", "from the second document"]
 
 
+def test_each_restart_supplies_its_own_default_model_for_llm_spans():
+    first = _trajectory("a", [_agent_step(1, "c1", "read", "one")])
+    first["agent"]["model_name"] = "first"
+    second = _trajectory("b", [_agent_step(1, "c2", "read", "two"),
+                                _agent_step(2, "c3", "read", "three")])
+    second["agent"]["model_name"] = "second"
+    second["steps"][-1]["model_name"] = "override"
+    third = _trajectory("c", [_agent_step(1, "c4", "read", "four")])
+
+    spans = _spans(trace([first, second, third]))
+    assert [(span["name"], _attributes(span).get("llm.model_name")) for span in spans if _kind(span) == "LLM"] == [
+        ("first", "first"), ("second", "second"), ("override", "override"), ("llm", None)]
+
+
 def test_a_sub_agent_a_sub_agent_spawns_hangs_under_its_call_and_a_loop_of_references_ends():
     deeper = _trajectory("deeper", [_agent_step(1, "d1", "grep", "found", ref="sub")])
     sub = _trajectory("sub", [_agent_step(1, "s1", "Task", "delegated", ref="deeper")])
