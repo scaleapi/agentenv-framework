@@ -169,6 +169,48 @@ async def test_the_grant_expires_with_the_credentials_that_sign_it(store, pushes
 
 
 @pytest.mark.asyncio
+async def test_the_grant_ends_with_the_first_credentials_when_they_are_renewed_while_signing(store, pushes, monkeypatch):
+    first = datetime.now(UTC) + timedelta(minutes=5)
+    signing, sign = SimpleNamespace(temporary=True, expiry=first), store.signed_upload_part_url
+
+    def sign_then_renew(*args):
+        url = sign(*args)
+        signing.expiry = first + timedelta(hours=1)
+        return url
+
+    monkeypatch.setattr(store, "_signing_credentials", lambda: signing)
+    monkeypatch.setattr(store, "signed_upload_part_url", sign_then_renew)
+    sent = _serve(monkeypatch, _uploading())
+
+    await _snapshot(await _record(_PARTS))
+
+    assert datetime.fromisoformat(sent[0]["write_object"]["write"]["expires_at"]) == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", ["uploaded_parts", "complete_multipart_upload"])
+async def test_a_store_that_refuses_to_finish_fails_the_service_without_its_own_error(
+    store, pushes, monkeypatch, refused
+):
+    answer = _uploading()
+
+    def upload_then_refuse(params):
+        def deny(*args):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "User: arn:aws:sts::1:role"}}, refused)
+
+        monkeypatch.setattr(store, refused, deny)
+        return answer(params)
+
+    _serve(monkeypatch, upload_then_refuse)
+
+    with pytest.raises(RuntimeError, match=r"1/1 services were not exported.*could not be completed") as failed:
+        await _snapshot(await _record(_PARTS))
+
+    assert "arn:aws" not in str(failed.value)
+    assert _open_uploads() == []
+
+
+@pytest.mark.asyncio
 async def test_a_service_that_leaves_the_upload_unused_is_exported_as_before(store, pushes, monkeypatch, tmp_path):
     _serve(monkeypatch, _data)
 
@@ -192,6 +234,34 @@ async def test_a_service_that_fails_under_the_upload_is_asked_again_without_it(s
 
     assert suffix == ".json"
     assert [list(params) for params in sent] == [["write_object"], []]
+    assert _open_uploads() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "asked"), [(413, [["write_object"], []]), (500, [["write_object"]])])
+async def test_only_a_request_too_large_for_a_server_on_the_way_is_sent_again_without_the_upload(
+    store, pushes, monkeypatch, tmp_path, status, asked
+):
+    sent, real = [], httpx.AsyncClient
+
+    def handle(request):
+        params = json.loads(request.content)["params"]
+        sent.append(list(params))
+        if "write_object" in params:
+            return httpx.Response(status)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, **_data(params)})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: real(transport=httpx.MockTransport(handle)))
+    export = SnapshotEnvTaskStep._export_environment_to_file(
+        "https://gw-1", "gdrive", str(tmp_path / "out"), 30, await _record(_PARTS))
+
+    if status == 413:
+        assert await export == ".json"
+    else:
+        with pytest.raises(httpx.HTTPStatusError):
+            await export
+
+    assert sent == asked
     assert _open_uploads() == []
 
 

@@ -115,9 +115,19 @@ class _PartsUpload:
     grant: WriteObject
 
     def complete(self, uploaded: Uploaded) -> str:
-        """Assemble the object and return its url; ValueError when the store holds other than what was reported."""
+        """Assemble the object and return its url; ValueError when the store holds other than what was reported, or
+        refuses, whose own error is only logged."""
         if uploaded.size_bytes > self.grant.max_bytes:
             raise ValueError(f"{uploaded.size_bytes} bytes were reported uploaded to {self.object_url}, over its limit")
+        try:
+            return self._assemble(uploaded)
+        except ValueError:
+            raise
+        except Exception as e:  # a provider's own error type
+            logger.warning("snapshot_env: could not complete the upload to %s (%s)", self.object_url, e)
+            raise ValueError(f"the upload to {self.object_url} could not be completed ({type(e).__name__})") from e
+
+    def _assemble(self, uploaded: Uploaded) -> str:
         parts = self.store.uploaded_parts(self.object_url, self.upload_id)
         reported = [length for _, length in part_ranges(uploaded.size_bytes, self.grant.write.part_bytes)]
         if [(p.number, p.size) for p in parts] != list(enumerate(reported, 1)):
@@ -153,11 +163,12 @@ def _parts_upload(environment_name: str, timeout_seconds: float, sandbox_type: O
         # complete() lists the parts, which can take a permission that starting an upload doesn't: find out now,
         # while the service can still export another way.
         store.uploaded_parts(object_url, upload_id)
-        urls = [store.signed_upload_part_url(object_url, upload_id, number, expires_in)
-                for number, _ in enumerate(part_ranges(max_bytes, _PART_BYTES), 1)]
-        # The part URLs end with the credentials that sign them, which a write grant's expiry accounts for.
+        # The part URLs end with the credentials that sign them, which a write grant's expiry accounts for. It is
+        # issued before them: credentials renewed while they are signed last longer than it says, not shorter.
         expires_at = store.issue_write_grant(
             object_url, media_type="application/zip", max_bytes=max_bytes, expires_in=expires_in).expires_at
+        urls = [store.signed_upload_part_url(object_url, upload_id, number, expires_in)
+                for number, _ in enumerate(part_ranges(max_bytes, _PART_BYTES), 1)]
         grant = WriteObject(
             media_type="application/zip",
             max_bytes=max_bytes,
@@ -1004,13 +1015,16 @@ async def get_data(base_url: str, environment_name: str, timeout_seconds: float,
                    **params) -> tuple[GetDataResponse, Optional[_SnapshotUpload | _PartsUpload]]:
     """``data/get`` of the environment at ``base_url`` with ``params``, handed ``upload``'s grant when there is one,
     and what it answered with the upload it answered under: asked again without the grant when it fails under it, as
-    an env that can't reach the store does, a computer whose network is closed say."""
+    an env that can't reach the store does, a computer whose network is closed say, or when a server on the way
+    refuses a request of the grant's size, hundreds of KB for one in parts."""
     if upload is not None:
         field = "write_object" if isinstance(upload, _PartsUpload) else "write_namespace"
         try:
             return await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), **{field: upload.grant},
                                               **params), upload
-        except RuntimeError as e:
+        except (RuntimeError, httpx.HTTPStatusError) as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code != 413:
+                raise
             logger.info("snapshot_env: %s's data/get failed under the upload grant (%s); asking again without one",
                         environment_name, e)
     return await protocol_v1.get_data(base_url, timeout=int(timeout_seconds), **params), None
