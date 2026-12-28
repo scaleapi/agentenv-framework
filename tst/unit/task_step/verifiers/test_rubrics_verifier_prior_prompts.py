@@ -97,11 +97,13 @@ async def test_an_agent_judge_is_given_the_earlier_prompts_trajectories_and_told
         monkeypatch, filter_kw):
     judge = await _judged(monkeypatch, _run, filter_kw)
 
-    prior_files = [path for path in judge.files if path.startswith(PRIOR + "/")]
-    assert len(prior_files) == 1 and prior_files[0].endswith("/01_event-1/turn_01.json")
+    prior_files = sorted(path for path in judge.files if path.startswith(PRIOR + "/"))
+    assert [path.rsplit("/", 2)[1:] for path in prior_files] == [
+        ["01_event-1", RubricsVerifierTaskStep.PRIOR_PROMPT_MESSAGES_FILE], ["01_event-1", "turn_01.json"]]
+    assert "Point event-1." in judge.files[prior_files[0]]["text"]
     assert RubricsVerifierTaskStep.TRAJECTORY_CONTAINER_PATH in judge.files  # this prompt's own, as before
     prompt = judge.calls[0]["prompt"]
-    folder = prior_files[0].rsplit("/", 1)[0]
+    folder = prior_files[1].rsplit("/", 1)[0]
     assert "## Earlier prompts in this run" in prompt and f"`{folder}/`: prompt `event-1`" in prompt
     assert "Grade only the work of the prompt above" in prompt
 
@@ -127,10 +129,31 @@ async def test_an_earlier_atif_prompt_is_its_own_task_cut_from_the_shared_docume
 
     judge = await _judged(monkeypatch, run)
 
-    [staged] = [path for path in judge.files if path.startswith(PRIOR + "/")]
+    [staged] = [path for path in judge.files if path.startswith(PRIOR + "/") and path.endswith(".json")]
     own = AtifDocuments().text(TurnSource(url, "task-91c2", through["task-91c2"]))
     whole = AtifDocuments().text(TurnSource(url, "task-91c3", through["task-91c3"]))
     assert judge.files[staged]["text"] == own and own != whole
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_atif_prompt_compacted_by_the_default_filter_keeps_what_it_was_sent(monkeypatch):
+    """The DEFAULT compaction of an atif/1 turn drops its user messages: the folder keeps them in a file of their own."""
+    url = atif_runs.stored("two_turns")
+    through = atif_runs.through_steps("two_turns")
+
+    def run() -> TaskStepContext:
+        earlier = _atif_response("event-1", url, "task-91c2", through["task-91c2"])
+        earlier.prompt_text = "Point 1: the ECG was read today: NSR 72, no peaked T waves."
+        return TaskStepContext(instance_id="inst-1", prompt_responses=[
+            earlier, _atif_response("p1", url, "task-91c3", through["task-91c3"])])
+
+    judge = await _judged(monkeypatch, run, {"trajectory_filter": TrajectoryFilter()})
+
+    [turn] = [path for path in judge.files if path.startswith(PRIOR + "/") and path.endswith("/turn_01.json")]
+    sent = turn.rsplit("/", 1)[0] + "/" + RubricsVerifierTaskStep.PRIOR_PROMPT_MESSAGES_FILE
+    assert "NSR 72, no peaked T waves" in judge.files[sent]["text"]
+    assert "NSR 72" not in judge.files[turn]["text"]  # the compacted turn keeps the agent's steps, not what it was sent
+    assert RubricsVerifierTaskStep.PRIOR_PROMPT_MESSAGES_FILE in judge.calls[0]["prompt"]
 
 
 @pytest.mark.asyncio

@@ -422,6 +422,18 @@ def prior_prompt_responses(context: TaskStepContext, prompt_response: PromptResp
     return [pr for pr in responses[:index] if same_agent(pr) and pr.distinct_trajectory_object_urls()]
 
 
+def _messages_sent(response: PromptResponse) -> str:
+    """What ``response``'s prompt sent its agent, turn by turn: the prompt text, then each later turn's text parts (a
+    None entry is the prompt text again). A compacted turn file keeps the agent's steps but not these messages."""
+    sent = response.source_agent_per_turn_prompt_parts or [None]
+    blocks = []
+    for turn, parts in enumerate(sent, 1):
+        text = (response.prompt_text or "") if parts is None else "\n".join(
+            part.get("text") or "" for part in parts if isinstance(part, dict) and part.get("kind") == "text")
+        blocks.append(f"## Turn {turn}\n\n{text}")
+    return f"# Messages sent to the agent in prompt {response.prompt_id}\n\n" + "\n\n".join(blocks) + "\n"
+
+
 @dataclass
 class _JudgeAgent:
     """An agent judge the run grades with: where it's reached, its card and record, the container its files go in, the
@@ -709,6 +721,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     RUN_DIR_ID_CHARS: ClassVar[int] = 12
     # include_prior_prompts: base for a per-run subdir holding one NN_<prompt_id>/turn_NN.json folder per earlier prompt.
     PRIOR_TRAJECTORIES_DIR: ClassVar[str] = "/tmp/prior_prompt_trajectories"
+    # Each earlier prompt's folder also holds what it was sent, which a compacted turn file leaves out.
+    PRIOR_PROMPT_MESSAGES_FILE: ClassVar[str] = "messages_sent.md"
     _PRIOR_PROMPTS_NOTE: ClassVar[str] = (
         "\n\n## Earlier prompts in this run\n\nThe same agent answered earlier prompts in this run before this one, "
         "and it keeps what it learned there. Their trajectories are staged in your container, oldest first, each "
@@ -1786,8 +1800,11 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                 sources = [TurnSource(source.url) for source in response.distinct_trajectory_object_urls()]
             media = await self._stage_atif_turns(sandbox, sources, folder, usable_filter, container, documents,
                                                  result_file_prefix=f"prior_{n:02d}_")
+            await sandbox.write_file_from_text(_messages_sent(response), f"{folder}/{self.PRIOR_PROMPT_MESSAGES_FILE}",
+                                               **into_container(container))
             where = " Media paths in its files (media/<sha256>.<ext>) are relative to this folder." if media else ""
-            listing.append(f"- `{folder}/`: prompt `{response.prompt_id}` ({len(sources)} turn file(s)).{where}")
+            listing.append(f"- `{folder}/`: prompt `{response.prompt_id}` ({len(sources)} turn file(s), and "
+                           f"{self.PRIOR_PROMPT_MESSAGES_FILE}, what the agent was sent).{where}")
         return self._PRIOR_PROMPTS_NOTE.format(listing="\n".join(listing))
 
     def _merge_per_turn_text(
