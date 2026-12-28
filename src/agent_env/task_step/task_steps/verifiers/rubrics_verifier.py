@@ -85,6 +85,7 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.atif_turns import (
     atif_turns,
     compact_atif_trajectory,
     transcript_from_atif,
+    turns as prompt_turns,
 )
 from agent_env.task_step.task_steps.verifiers.judge_utils.frame_selection import (
     LabeledFrame,
@@ -704,6 +705,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     TRAJECTORY_CONTAINER_PATH: ClassVar[str] = "/tmp/prompt_trajectory.json"
     # Multi-turn agent judge: base for a per-run subdir holding turn_NN.json files.
     TRAJECTORY_CONTAINER_DIR: ClassVar[str] = "/tmp/prompt_trajectory_turns"
+    # How many hex characters of a fresh uuid name a run's subdir under a staging base.
+    RUN_DIR_ID_CHARS: ClassVar[int] = 12
     # include_prior_prompts: base for a per-run subdir holding one NN_<prompt_id>/turn_NN.json folder per earlier prompt.
     PRIOR_TRAJECTORIES_DIR: ClassVar[str] = "/tmp/prior_prompt_trajectories"
     _PRIOR_PROMPTS_NOTE: ClassVar[str] = (
@@ -1233,6 +1236,12 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         if run["use_agent_judge"] and self.agent_name:
             judge.loaded = loads_into(context, self.agent_name)
         grade_up_to_turn = _validated_turn(run["grade_up_to_turn"])
+        if self.include_prior_prompts and not run["use_agent_judge"]:
+            # The constructor checked the step; a run's user_overrides.use_agent_judge can still turn the agent judge off,
+            # and a direct judge never sees the earlier prompts' files the task asks for.
+            raise RuntimeError(f"Verifier '{self.verifier_id}': include_prior_prompts stages earlier prompts' "
+                               "trajectories as files for an agent judge, but this run's user_overrides set "
+                               "use_agent_judge=False.")
         as_of = _as_of_turn(prompt_response, grade_up_to_turn)
         if as_of is not prompt_response and not self.use_trajectory:
             # A cut copy's reply only points at turn k's trajectory, which use_trajectory=False never loads.
@@ -1295,7 +1304,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         # Per-run dir so per-turn files can't collide with a prior run's on a reused (agent_name)
         # judge sandbox — a shorter run would otherwise leave stale later-turn files behind. An atif/1 run's
         # media sit beside its turns, so it gets one even for a single turn.
-        multiturn_dir = (f"{self.TRAJECTORY_CONTAINER_DIR}/{uuid.uuid4().hex[:12]}"
+        multiturn_dir = (f"{self.TRAJECTORY_CONTAINER_DIR}/{uuid.uuid4().hex[:self.RUN_DIR_ID_CHARS]}"
                          if multiturn or atif is not None else None)
 
         # Single-file compaction is only needed off the multi-turn path. It reads the trajectory,
@@ -1377,7 +1386,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                         if compacted.tool_result_files:
                             await self._load_tool_result_files(sandbox, compacted.tool_result_files, one.container)
                     if prior:
-                        one.prior_note = await self._stage_prior_prompts(sandbox, prior, filter_to_apply, one.container)
+                        one.prior_note = await self._stage_prior_prompts(sandbox, prior, filter_to_apply, one.container,
+                                                                         documents)
             except BaseException:
                 await _terminate_auto_deployed_judge(one.deployed)
                 raise
@@ -1729,7 +1739,6 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     async def _load_per_turn_trajectories(
         self, sandbox, per_turn_uris: list[str], container_dir: str,
         trajectory_filter: Optional[TrajectoryFilter] = None, container: Optional[str] = None,
-        result_file_prefix: str = "",
     ) -> None:
         """Load each turn into the judge container as turn_NN.json under ``container_dir``.
 
@@ -1743,7 +1752,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             dest = f"{container_dir}/turn_{i:02d}.json"
             if trajectory_filter is not None:
                 content, turn_files = await asyncio.to_thread(
-                    self._filter_trajectory_content, uri, trajectory_filter, f"{result_file_prefix}turn_{i:02d}_"
+                    self._filter_trajectory_content, uri, trajectory_filter, f"turn_{i:02d}_"
                 )
                 await sandbox.write_file_from_text(content, dest, **into_container(container))
                 tool_result_files.extend(turn_files)
@@ -1758,22 +1767,27 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
     async def _stage_prior_prompts(
         self, sandbox, prior: list[PromptResponse], trajectory_filter: Optional[TrajectoryFilter],
-        container: Optional[str] = None,
+        container: Optional[str], documents: AtifDocuments,
     ) -> str:
-        """Stage each earlier prompt's trajectories as turn_NN.json files under its own NN_<prompt_id> folder of a
-        per-run dir, compacted by ``trajectory_filter`` as this prompt's turns are, and return the judge prompt's note
-        listing them. An atif/1 prompt's documents are staged as stored: the DEFAULT filter reads native trajectories."""
-        run_dir = f"{self.PRIOR_TRAJECTORIES_DIR}/{uuid.uuid4().hex[:12]}"
+        """Stage each earlier prompt's turns as turn_NN.json files under its own NN_<prompt_id> folder of a per-run dir,
+        by ``_stage_atif_turns`` as this prompt's are, and return the judge prompt's note listing them. An atif/1 turn
+        is its own task cut from the conversation's document (``AtifDocuments.view``), never the document whole, which
+        a later prompt goes on writing; the media it names are staged in the folder's ``media/``. A native turn's
+        trajectory is that prompt's own object, stored under its prompt_id when its turn ended. A SCREENSHOT filter
+        leaves an agent judge's files as they are, so only the DEFAULT one is applied."""
+        usable_filter = (trajectory_filter if trajectory_filter is not None
+                         and trajectory_filter.compaction_type == CompactionType.DEFAULT else None)
+        run_dir = f"{self.PRIOR_TRAJECTORIES_DIR}/{uuid.uuid4().hex[:self.RUN_DIR_ID_CHARS]}"
         listing = []
         for n, response in enumerate(prior, 1):
             folder = f"{run_dir}/{n:02d}_{re.sub(r'[^A-Za-z0-9_.-]+', '_', response.prompt_id)}"
-            urls = [source.url for source in response.distinct_trajectory_object_urls()]
-            usable_filter = None if atif_turns(response) is not None else trajectory_filter
-            if usable_filter is not None and usable_filter.compaction_type != CompactionType.DEFAULT:
-                usable_filter = None  # a SCREENSHOT filter leaves an agent judge's trajectory as it is
-            await self._load_per_turn_trajectories(sandbox, urls, folder, usable_filter, container,
-                                                   result_file_prefix=f"prior_{n:02d}_")
-            listing.append(f"- `{folder}/`: prompt `{response.prompt_id}` ({len(urls)} turn file(s))")
+            sources = [source for source in prompt_turns(response) if source is not None]
+            if not sources:  # only the response's own url (no per-turn list): its one turn
+                sources = [TurnSource(source.url) for source in response.distinct_trajectory_object_urls()]
+            media = await self._stage_atif_turns(sandbox, sources, folder, usable_filter, container, documents,
+                                                 result_file_prefix=f"prior_{n:02d}_")
+            where = " Media paths in its files (media/<sha256>.<ext>) are relative to this folder." if media else ""
+            listing.append(f"- `{folder}/`: prompt `{response.prompt_id}` ({len(sources)} turn file(s)).{where}")
         return self._PRIOR_PROMPTS_NOTE.format(listing="\n".join(listing))
 
     def _merge_per_turn_text(
@@ -1854,15 +1868,16 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
 
     async def _stage_atif_turns(self, sandbox, sources: list[TurnSource], container_dir: str,
                                 trajectory_filter: Optional[TrajectoryFilter], container: Optional[str],
-                                documents: AtifDocuments) -> bool:
+                                documents: AtifDocuments, result_file_prefix: str = "") -> bool:
         """Each turn into ``container_dir`` as turn_NN.json by its label: an atif/1 turn's view (or its DEFAULT
         compaction) with the media it names in the folder's ``media/``, a native one as the multi-turn path loads it.
-        Whether any media was staged."""
+        ``result_file_prefix`` namespaces the tool-result files, for turns staged beside another prompt's. Whether any
+        media was staged."""
         tool_result_files: list[tuple[str, str]] = []
         media: dict[str, str] = {}
         for i, source in enumerate(sources, start=1):
             dest = f"{container_dir}/turn_{i:02d}.json"
-            prefix = f"turn_{i:02d}_" if len(sources) > 1 else ""
+            prefix = result_file_prefix + (f"turn_{i:02d}_" if len(sources) > 1 else "")
             if source.atif:
                 text, files = await asyncio.to_thread(self._atif_turn_content, source, documents, trajectory_filter,
                                                       prefix)
