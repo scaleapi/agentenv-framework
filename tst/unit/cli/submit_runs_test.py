@@ -1,5 +1,6 @@
-"""``task run`` and ``eval run`` hand their runs to the configured ``[runner]`` and follow them from the run index:
-here ``LocalRunner``, which runs them in this process and tears them down itself."""
+"""``task run`` and ``eval run`` hand their runs to the configured ``[runner]``, ``eval run`` through the eval engine:
+here ``LocalRunner``, which runs them in this process and tears them down itself. The stand-in tasks record no result,
+so an eval's runs end ungraded, which its exit code says."""
 
 import asyncio
 import importlib
@@ -15,7 +16,8 @@ from click.testing import CliRunner
 
 from agent_env.cli import cli, submitted_runs
 from agent_env.eval import Eval
-from agent_env.eval import resolve as resolve_module
+from agent_env.eval.engine import EvalDriver
+from agent_env.eval.engine import plan as plan_module
 from agent_env.eval.lock import LockedRead, TaskLock
 from agent_env.eval.resolve import Resolution, intent_lock
 from agent_env.runner import local_runner
@@ -89,6 +91,7 @@ def torn_down(monkeypatch):
 
     monkeypatch.setattr(local_runner, "teardown_run", teardown_run)
     monkeypatch.setattr(submitted_runs, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(EvalDriver, "POLL_SECONDS", 0.02)
     return torn
 
 
@@ -142,8 +145,8 @@ def test_an_eval_submits_every_task_k_times(monkeypatch, tmp_path, torn_down):
 
     result = _invoke(monkeypatch, task, "eval", "run", "--id", "e", "--k", "2")
 
-    assert result.exit_code == 0, result.output
-    assert result.output.count("] completed") == 2 and "All 2 runs completed!" in result.output
+    assert result.exit_code == 2, result.output
+    assert result.output.count("submitted run") == 2 and "Runs: 2 slots" in result.output
     assert len(run_store.list_runs(task_id="t")) == 2
     assert {c.metadata["agent_env_hub"]["caller"] for c in task.contexts} == {"agent-env-cli/alex-dev"}
 
@@ -159,12 +162,13 @@ def test_an_eval_resolves_once_and_every_run_reads_its_tasks_pins(monkeypatch, t
         asked.append(([(t.id, floating) for t, floating in tasks], dict(user_overrides), kwargs))
         return Resolution(intent_lock({}), {("t", 1): lock})
 
-    monkeypatch.setattr(resolve_module, "resolve", resolved)
+    monkeypatch.setattr(plan_module, "resolve", resolved)
 
     result = _invoke(monkeypatch, task, "eval", "run", "--id", "e", "--k", "3", "--judge-model", "j")
 
-    assert result.exit_code == 0, result.output
-    assert asked == [([("t", True)], {"judge_model": "j"}, {"agent_model": None, "agent_artifact_id": None})]
+    assert result.exit_code == 2, result.output
+    assert asked == [([("t", True)], {"judge_model": "j"},
+                      {"agent_model": None, "agent_artifact_id": None, "scoring": {}})]
     assert [c.metadata["user_overrides"] for c in task.contexts] == [
         {"judge_model": "j", "pins": {"env": {"office": 3}}}] * 3
     assert "Pinned 1 env, agent and artifact version(s) read at their latest, for every run" in result.output
@@ -177,7 +181,7 @@ def test_an_eval_keeps_at_most_max_concurrency_runs_in_flight(monkeypatch, torn_
 
     result = _invoke(monkeypatch, task, "eval", "run", "--id", "e", "--k", "3", "--max-concurrency", "1")
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 2, result.output
     assert (len(task.contexts), task.most_active) == (3, 1)
 
 
@@ -255,19 +259,23 @@ class _Spends(_Task):
 SPENT = "at least $0.0004 (solver gpt-4.1-mini at least $0.0004, 1.0k in, 10 out, partial)"
 
 
-def test_an_eval_prints_each_runs_cost_and_their_total_from_the_ledgers(monkeypatch, tmp_path, torn_down):
-    """Two versions of one task, whose runs share a tag, each count."""
+def test_an_eval_prints_its_runs_total_cost_from_the_ledgers_in_its_summary(monkeypatch, tmp_path, torn_down):
+    """Two versions of one task each count."""
+    versions = {1: _Spends(), 2: _Spends()}
+    versions[2].version = 2
     monkeypatch.setattr(Eval, "get", classmethod(lambda cls, id, version=None: types.SimpleNamespace(
         id="e", version=1, tasks=[types.SimpleNamespace(task_id="t", task_version=1),
                                   types.SimpleNamespace(task_id="t", task_version=2)])))
+    monkeypatch.setattr(Task, "get", classmethod(lambda cls, id, version=None: versions[version]))
+    logging.disable(logging.CRITICAL)
+    try:
+        result = CliRunner().invoke(cli, ["eval", "run", "--id", "e"])
+    finally:
+        logging.disable(logging.NOTSET)
 
-    result = _invoke(monkeypatch, _Spends(), "eval", "run", "--id", "e")
-
-    assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
-    assert lines.count(f"    cost: {SPENT}") == 2
-    assert ("Cost over 2 runs: at least $0.0008 (solver gpt-4.1-mini at least $0.0008, 2.0k in, 20 out, partial)"
-            in lines)
+    assert result.exit_code == 2, result.output
+    lines = result.stdout.splitlines()
+    assert "cost: at least $0.0008 (solver gpt-4.1-mini at least $0.0008, 2.0k in, 20 out, partial)" in lines
     assert lines[-1] == "Costs priced from LiteLLM's price map, litellm@test."
 
 

@@ -263,14 +263,16 @@ class DriverLease:
         _write_instance(self.eval_instance_id, self.epoch,
                         {"driver": Driver(self.holder, now.isoformat(), self.take_id).to_dict()})
 
-    def release(self, *, status: EvalInstanceStatus, summary: Optional[dict[str, Any]]) -> None:
-        """Set the status, which must be one an eval instance ends in, and the final summary, and let the lease go, in
-        one write. The summary is always written, None clearing it, so a progress summary never outlives the lease to
-        read as final. Sent again after its answer was lost, it recognises its own release."""
+    def release(self, *, status: EvalInstanceStatus, summary: Optional[dict[str, Any]],
+                error: Optional[dict[str, Any]] = None) -> None:
+        """Set the status, which must be one an eval instance ends in, the final summary and, for a driver that failed,
+        what stopped it (``error``), and let the lease go, in one write. The summary and the error are always written,
+        None clearing them, so a progress summary never outlives the lease to read as final. Sent again after its
+        answer was lost, it recognises its own release."""
         status = EvalInstanceStatus(status)
         if status not in ENDED_STATUSES:
             raise ValueError(f"a lease is released with the status an eval instance ends in, not {status}")
-        changes = {"status": str(status), "summary": _as_stored(summary), "driver": None,
+        changes = {"status": str(status), "summary": _as_stored(summary), "error": _as_stored(error), "driver": None,
                    "driver_epoch": self.epoch + 1}
         with self._lock:
             if self._slot_writes:

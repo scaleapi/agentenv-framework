@@ -86,6 +86,17 @@ def sigint_handled():
 
 
 @pytest.fixture(autouse=True)
+def signal_handlers_restored():
+    """A command that ignores Ctrl-C and SIGTERM once its run has ended, as ``eval run`` does, ignores them for the rest
+    of its process; a test that runs one in-process gets the handlers back."""
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in previous.items():
+        if handler is not None:
+            signal.signal(signum, handler)
+
+
+@pytest.fixture(autouse=True)
 def entity_collections_restored(monkeypatch):
     """A VersionedEntityStore registers its collection for the whole process; one a test builds on a
     scratch collection must not make that collection an entity collection for the next test."""

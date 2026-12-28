@@ -96,6 +96,21 @@ def test_a_second_signal_stops_waiting_for_runs_that_ignore_the_cancel(local_sto
     assert get_eval_instance(ended["instance_id"]).status == EvalInstanceStatus.INTERRUPTED
 
 
+def test_a_signal_as_the_runner_stops_after_the_release_stopped_nothing(local_stores, monkeypatch, sigint_handled):
+    class SignalledAsItStops(FakeRunner):
+        async def stop(self):
+            signal.raise_signal(signal.SIGINT)
+            await asyncio.sleep(0.05)
+            await super().stop()
+
+    monkeypatch.setattr(EvalDriver, "POLL_SECONDS", 0.01)
+    runner = SignalledAsItStops()
+    run = drive(request(task("tasks/a")), runner)
+
+    assert (run.status, run.signum, runner.stopped) == (EvalInstanceStatus.FINISHED, None, True)
+    assert get_eval_instance(run.instance_id).status == EvalInstanceStatus.FINISHED
+
+
 def test_an_unconfigured_local_runner_runs_as_many_attempts_at_once_as_the_eval_asks(local_stores, monkeypatch):
     steps = {**Config().task_step_registry(), Overlap.type: Overlap, Check.type: Check}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)

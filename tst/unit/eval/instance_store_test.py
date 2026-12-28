@@ -396,7 +396,7 @@ def test_every_field_of_every_record_survives_a_round_trip():
              driver_epoch=3, rev=3, id="tasks/a@4#2 as stored", lock=lock),
         EvalInstance(id="evals/a-3", source=source, settings=settings, runner=runner, created_at=at,
                      status=EvalInstanceStatus.FINISHED, driver=driver, driver_epoch=3, summary={"graded": 5},
-                     intent_lock=intent),
+                     intent_lock=intent, error={"type": "ConnectionError", "message": "the store timed out"}),
     ]
     for sample in samples:
         for f in dataclasses.fields(sample):

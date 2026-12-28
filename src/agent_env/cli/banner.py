@@ -14,12 +14,12 @@ BANNER = r"""
 """.strip("\n")
 
 
-def print_banner():
+def print_banner(err: bool = False):
     lines = BANNER.splitlines()
     banner_width = max(len(line) for line in lines)
     term_width = shutil.get_terminal_size().columns
     pad = max((term_width - banner_width) // 2, 0)
     prefix = " " * pad
     for line in lines:
-        click.echo(f"{prefix}{line}")
-    click.echo()
+        click.echo(f"{prefix}{line}", err=err)
+    click.echo(err=err)

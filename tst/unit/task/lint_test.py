@@ -538,7 +538,7 @@ def test_eval_run_with_skip_lint_says_the_error_and_goes_on_to_run(local_stores,
     monkeypatch.setattr(Eval, "get", classmethod(lambda cls, id, version=None: listed))
     monkeypatch.setattr(Task, "get", classmethod(lambda cls, id, version=None: task))
     monkeypatch.setattr(importlib.import_module("agent_env.cli.eval.run"), "print_banner",
-                        lambda: (_ for _ in ()).throw(SystemExit(7)))
+                        lambda **_: (_ for _ in ()).throw(SystemExit(7)))
 
     result = CliRunner().invoke(cli, ["eval", "run", "--id", "e", "--skip-lint"])
 
@@ -553,7 +553,7 @@ def test_eval_run_with_skip_lint_runs_past_a_steps_config_problem_as_it_did_befo
     monkeypatch.setattr(Eval, "get", classmethod(lambda cls, id, version=None: listed))
     monkeypatch.setattr(Task, "get", classmethod(lambda cls, id, version=None: task))
     monkeypatch.setattr(importlib.import_module("agent_env.cli.eval.run"), "print_banner",
-                        lambda: (_ for _ in ()).throw(SystemExit(7)))
+                        lambda **_: (_ for _ in ()).throw(SystemExit(7)))
 
     refused = CliRunner().invoke(cli, ["eval", "run", "--id", "e"])
     skipped = CliRunner().invoke(cli, ["eval", "run", "--id", "e", "--skip-lint"])
@@ -687,7 +687,7 @@ def test_eval_run_says_its_tasks_unpinned_references_in_one_line_and_its_other_w
     monkeypatch.setattr(Eval, "get", classmethod(lambda cls, id, version=None: listed))
     monkeypatch.setattr(Task, "get", classmethod(lambda cls, id, version=None: tasks[id]))
     monkeypatch.setattr(importlib.import_module("agent_env.cli.eval.run"), "print_banner",
-                        lambda: (_ for _ in ()).throw(SystemExit(7)))
+                        lambda **_: (_ for _ in ()).throw(SystemExit(7)))
 
     result = CliRunner().invoke(cli, ["eval", "run", "--id", "e"])
 
