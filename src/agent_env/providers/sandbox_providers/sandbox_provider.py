@@ -27,6 +27,7 @@ from agent_env.providers.sandbox_providers.sandbox import (
 if TYPE_CHECKING:
     from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
     from agent_env.config.runtime import Config
+    from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize
 
 logger = logging.getLogger(__name__)
 
@@ -101,16 +102,19 @@ class SandboxProvider(ABC):
     async def create_shared_box(
         self,
         box_id: str,
+        size: "SharedBoxSize",
         *,
-        cpu: float = 1.0,
-        memory: int = 8192,
         timeout: int = SHARED_BOX_DEFAULT_TIMEOUT_S,
         exposed_ports: Optional[list[int]] = None,
         setup_for_gateway: bool = True,
         attribution: Optional[Attribution] = None,
         network_policy: Optional[NetworkPolicy] = None,
     ) -> VmSandbox:
-        """A VM for several tasks' slots, shared box ``box_id``, which no single task's terminate ends."""
+        """A VM for ``size``'s slots of several tasks, shared box ``box_id``, which no single task's terminate ends."""
+        raise NotImplementedError(f"{type(self).__name__} does not support shared boxes")
+
+    async def get_shared_box(self, sandbox_id: str, box_id: str) -> VmSandbox:
+        """The handle of shared box ``box_id``, the sandbox ``sandbox_id``, reattached."""
         raise NotImplementedError(f"{type(self).__name__} does not support shared boxes")
 
     async def create_container(

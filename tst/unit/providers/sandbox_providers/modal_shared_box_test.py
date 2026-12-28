@@ -35,9 +35,13 @@ from agent_env.providers.sandbox_providers.modal_vm_sandbox import (
     _mark_walls_verified,
 )
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
+from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
+from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, SlotLimits
 from tst.unit.store.fakes import FakeImageStore
 
 BOX = {SHARED_BOX_TAG: "box-1"}
+SIZE = SharedBoxSize(slots=2, slot_limits=SlotLimits(memory_mb=1024, cpus=0.5, pids=512), host_reserve_mb=512,
+                     memory_request_mb=512)
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +144,7 @@ async def test_with_shared_boxes_off_no_shared_box_is_created(modal_api, monkeyp
     modal_api.sb = modal_sb()
 
     with pytest.raises(RuntimeError, match=SHARED_BOXES_ENV):
-        await provider(ModalVmSandboxProvider).create_shared_box("box-1", setup_for_gateway=False)
+        await provider(ModalVmSandboxProvider).create_shared_box("box-1", SIZE, setup_for_gateway=False)
 
     modal_api.create.assert_not_called()
 
@@ -208,7 +212,7 @@ async def test_a_failed_poll_after_a_failed_tag_read_still_fails_closed(modal_ap
 @pytest.mark.asyncio
 async def test_a_created_shared_box_handle_refuses_to_terminate(modal_api):
     modal_api.sb = modal_sb(BOX)
-    handle = await provider(ModalVmSandboxProvider).create_shared_box("box-1", setup_for_gateway=False)
+    handle = await provider(ModalVmSandboxProvider).create_shared_box("box-1", SIZE, setup_for_gateway=False)
 
     with pytest.raises(SharedBoxTerminateRefused) as refused:
         await handle.terminate()
@@ -284,23 +288,100 @@ async def test_create_shared_box_tags_the_vm_with_its_box_beside_its_attribution
     modal_api.sb = modal_sb()
 
     handle = await provider(ModalVmSandboxProvider).create_shared_box(
-        "box-1", setup_for_gateway=False, attribution={PIPELINE_STEP_KEY: "t_s"})
+        "box-1", SIZE, setup_for_gateway=False, attribution={PIPELINE_STEP_KEY: "t_s"})
 
     assert modal_api.create.call_args.kwargs["tags"] == {PIPELINE_STEP_KEY: "t_s", SHARED_BOX_TAG: "box-1"}
     assert handle.shared_box_id == "box-1"
 
 
+@pytest.mark.asyncio
+async def test_a_shared_box_asks_modal_for_its_requests_and_may_grow_to_its_slots_limits(modal_api):
+    modal_api.sb = modal_sb()
+
+    await provider(ModalVmSandboxProvider).create_shared_box("box-1", SIZE, setup_for_gateway=False)
+
+    kwargs = modal_api.create.call_args.kwargs
+    assert (kwargs["cpu"], kwargs["memory"]) == ((0.125, 1.0), (512, 2 * 1024 + 512))
+
+
+@pytest.mark.asyncio
+async def test_a_vm_of_its_own_asks_modal_for_one_fixed_size(modal_api):
+    modal_api.sb = modal_sb()
+
+    await provider(ModalVmSandboxProvider).create_vm(cpu=2, memory=4096, setup_for_gateway=False)
+
+    kwargs = modal_api.create.call_args.kwargs
+    assert (kwargs["cpu"], kwargs["memory"]) == (2, 4096)
+
+
+def _box_set_up(monkeypatch, p, *, caps_fail: bool, short_of_cpus: bool = False) -> list[str]:
+    """Stand in for the box ``p`` creates, the check of its caps and the walls self-test, recording in order what runs
+    on the box."""
+    steps: list[str] = []
+    box = MagicMock(sandbox_id="sb-1")
+
+    async def exec_script(script, **_):
+        steps.append("caps")
+        if caps_fail:
+            raise RuntimeError("the box does not run cgroup v2")
+
+    box.exec_script = exec_script
+    p._created = AsyncMock(return_value=box)
+    p.terminate_shared_box = AsyncMock(side_effect=lambda *a: steps.append("ended"))
+
+    async def check_box_caps(b, size):
+        steps.append("checked")
+        if short_of_cpus:
+            raise RuntimeError("shared box sb-1 has 1 CPUs online, fewer than its slots' 2")
+
+    monkeypatch.setattr(modal_vm_sandbox, "check_box_caps", check_box_caps)
+    monkeypatch.setattr(modal_vm_sandbox, "verify_walls", AsyncMock(side_effect=lambda b: steps.append("walls")))
+    return steps
+
+
+@pytest.mark.asyncio
+async def test_a_shared_box_caps_its_slots_before_its_walls_are_verified(monkeypatch):
+    p = provider(ModalVmSandboxProvider)
+    steps = _box_set_up(monkeypatch, p, caps_fail=False)
+
+    await p.create_shared_box("box-1", SIZE)
+
+    assert steps == ["caps", "checked", "walls"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_box_whose_caps_dont_check_out_is_ended_unverified(monkeypatch):
+    p = provider(ModalVmSandboxProvider)
+    steps = _box_set_up(monkeypatch, p, caps_fail=False, short_of_cpus=True)
+
+    with pytest.raises(RuntimeError, match="CPUs online"):
+        await p.create_shared_box("box-1", SIZE)
+
+    assert steps == ["caps", "checked", "ended"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_box_whose_slots_cant_be_capped_is_ended_unverified(monkeypatch):
+    p = provider(ModalVmSandboxProvider)
+    steps = _box_set_up(monkeypatch, p, caps_fail=True)
+
+    with pytest.raises(RuntimeError, match="cgroup v2"):
+        await p.create_shared_box("box-1", SIZE)
+
+    assert steps == ["caps", "ended"]
+
+
 @pytest.mark.parametrize("create, match", [
-    pytest.param(lambda p: p.create_shared_box("box-1", attribution={SHARED_BOX_TAG: "forged"}), None,
+    pytest.param(lambda p: p.create_shared_box("box-1", SIZE, attribution={SHARED_BOX_TAG: "forged"}), None,
                  id="box attribution names the box tag"),
     pytest.param(lambda p: p.create_vm(attribution={SHARED_BOX_TAG: "forged"}), None, id="vm attribution names the box tag"),
-    pytest.param(lambda p: p.create_shared_box("box-1", attribution={WALLS_TAG: WALLS_VERSION}), "walls",
+    pytest.param(lambda p: p.create_shared_box("box-1", SIZE, attribution={WALLS_TAG: WALLS_VERSION}), "walls",
                  id="box attribution names the walls tag"),
     pytest.param(lambda p: p.create_vm(attribution={WALLS_TAG: WALLS_VERSION}), "walls", id="vm attribution names the walls tag"),
-    pytest.param(lambda p: p.create_shared_box(""), None, id="empty id"),
-    pytest.param(lambda p: p.create_shared_box("box 1"), None, id="id outside a tag's characters"),
-    pytest.param(lambda p: p.create_shared_box("b" * 64), None, id="id longer than a tag"),
-    pytest.param(lambda p: p.create_shared_box("box-1", network_policy=NetworkPolicy(
+    pytest.param(lambda p: p.create_shared_box("", SIZE), None, id="empty id"),
+    pytest.param(lambda p: p.create_shared_box("box 1", SIZE), None, id="id outside a tag's characters"),
+    pytest.param(lambda p: p.create_shared_box("b" * 64, SIZE), None, id="id longer than a tag"),
+    pytest.param(lambda p: p.create_shared_box("box-1", SIZE, network_policy=NetworkPolicy(
         mode=NetworkMode.ALLOWLIST, allow_hosts=("pypi.org",))), "restrict egress", id="egress allowlisted"),
 ])
 @pytest.mark.asyncio
@@ -314,7 +395,7 @@ async def test_a_sandbox_is_refused_before_it_is_created(modal_api, create, matc
 @pytest.mark.asyncio
 async def test_providers_other_than_modal_vm_make_no_shared_box():
     with pytest.raises(NotImplementedError):
-        await ModalSandboxProvider().create_shared_box("box-1")
+        await ModalSandboxProvider().create_shared_box("box-1", SIZE)
 
 
 _ALLOWED = {"_terminate", "_terminate_created"}
@@ -350,7 +431,7 @@ def test_every_modal_terminate_goes_through_the_check_point_but_a_failed_creates
 async def test_a_shared_box_is_never_rebooted_under_its_slots(modal_api):
     modal_api.sb = modal_sb()
     vm_provider = provider(ModalVmSandboxProvider)
-    box = await vm_provider.create_shared_box("box-1", setup_for_gateway=False)
+    box = await vm_provider.create_shared_box("box-1", SIZE, setup_for_gateway=False)
     box._exec_with_stdin = AsyncMock()
 
     with pytest.raises(SharedBoxTerminateRefused):
@@ -388,7 +469,7 @@ async def test_only_a_shared_box_gets_the_box_image(modal_api):
     modal_api.sb = modal_sb()
     p = provider(ModalVmSandboxProvider)
 
-    await p.create_shared_box("box-1", setup_for_gateway=False)
+    await p.create_shared_box("box-1", SIZE, setup_for_gateway=False)
     await p.create_vm(setup_for_gateway=False)
 
     box, vm = (c.kwargs["image"] for c in modal_api.create.call_args_list)
@@ -441,6 +522,22 @@ async def test_get_shared_box_refuses_a_sandbox_that_isnt_that_box(modal_api, ta
         await provider(ModalVmSandboxProvider).get_shared_box("sb-1", "box-1")
 
     assert (mismatch.value.box_id, mismatch.value.expected) == (found, "box-1")
+
+
+@pytest.mark.parametrize("gone_at", ["from_id", "get_tags", "exited"])
+@pytest.mark.asyncio
+async def test_get_shared_box_of_a_box_that_exited_or_modal_no_longer_has_raises_not_found(modal_api, gone_at):
+    modal_api.sb = modal_sb(WALLED)
+    gone = modal.exception.NotFoundError("no such sandbox")
+    if gone_at == "from_id":
+        modal_api.from_id.side_effect = gone
+    elif gone_at == "get_tags":
+        modal_api.sb.get_tags.aio.side_effect = gone
+    else:
+        modal_api.sb.poll.aio.return_value = 137
+
+    with pytest.raises(SandboxNotFoundError, match="shared box box-1"):
+        await provider(ModalVmSandboxProvider).get_shared_box("sb-1", "box-1")
 
 
 @pytest.mark.asyncio

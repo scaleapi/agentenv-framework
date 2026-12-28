@@ -66,6 +66,10 @@ def test_every_service_runs_under_gvisor_with_the_slots_resolvers(slot):
         assert f"{SLOT.app_dir}/resolv.conf:/etc/resolv.conf:ro" in service["volumes"]
 
 
+def test_every_service_runs_in_the_slots_capped_cgroup(slot):
+    assert {service["cgroup_parent"] for service in slot["services"].values()} == {"/agentenv-slots/s3"}
+
+
 def test_the_slots_networks_have_its_subnets_and_bridges_and_no_ipv6(slot):
     subnets, bridges = slot_networks(3), slot_bridges(3)
     assert slot["networks"] == {
@@ -159,6 +163,9 @@ def test_the_slots_compose_passes_its_own_wall_check(slot):
     (lambda s: s["gateway"].update(configs=["c"]), "gateway sets configs"),
     (lambda s: s["gateway"].update(secrets=["s"]), "gateway sets secrets"),
     (lambda s: s["gateway"].pop("runtime"), "gateway runs under None"),
+    (lambda s: s["gateway"].update(cgroup_parent="/agentenv-slots/s4"), "gateway runs in cgroup '/agentenv-slots/s4'"),
+    (lambda s: s["gateway"].update(cgroup_parent="/"), "gateway runs in cgroup '/'"),
+    (lambda s: s["gateway"].pop("cgroup_parent"), "gateway runs in cgroup None"),
 ])
 def test_the_wall_check_refuses_whatever_would_reach_past_the_slot(slot, change, problem):
     broken = copy.deepcopy(slot)

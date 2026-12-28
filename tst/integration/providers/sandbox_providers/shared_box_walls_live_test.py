@@ -29,6 +29,7 @@ from agent_env.providers.sandbox_providers.shared_box_walls import (
     RP_FILTER_KNOBS,
     SLOT_BRIDGE_PREFIX,
 )
+from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, SlotLimits
 
 from tst.util.capabilities import REMOTE_SANDBOX, missing_capability_reason
 
@@ -40,7 +41,9 @@ pytestmark = [
 ]
 
 TUNNEL_PORT = 8000
-BOX_CPU, BOX_MEMORY_MB, BOX_LIFETIME_S = 2, 4096, 1800
+BOX_LIFETIME_S = 1800
+BOX_SIZE = SharedBoxSize(slots=2, slot_limits=SlotLimits(memory_mb=1536, cpus=1, pids=1024), host_reserve_mb=1024,
+                         memory_request_mb=1024)
 TUNNEL_WITHIN_S = 60
 CONNECTIVITY_URL = "https://www.google.com/generate_204"
 
@@ -119,7 +122,7 @@ async def test_a_new_shared_box_verifies_its_walls_and_the_live_only_checks_hold
     caplog.set_level(logging.INFO, logger="agent_env.providers.sandbox_providers.shared_box_selftest")
     try:
         try:
-            box = await provider.create_shared_box(box_id, cpu=BOX_CPU, memory=BOX_MEMORY_MB, timeout=BOX_LIFETIME_S,
+            box = await provider.create_shared_box(box_id, BOX_SIZE, timeout=BOX_LIFETIME_S,
                                                    exposed_ports=[TUNNEL_PORT])
         finally:
             for record in caplog.records:

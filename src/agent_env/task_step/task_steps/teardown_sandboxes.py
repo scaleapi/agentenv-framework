@@ -23,7 +23,7 @@ from agent_env.task.teardown import (
     TORN_DOWN_KEY,
     RecordedSandbox,
     before_teardown,
-    env_sandbox_ids,
+    env_records,
     tear_down,
 )
 from agent_env.task_step.context import TaskStepContext
@@ -95,7 +95,7 @@ class TeardownSandboxesTaskStep(TaskStep):
             logger.warning(f"teardown_sandboxes: {sandbox.sandbox_id}: {why}"[:300])
         logger.info(
             f"teardown_sandboxes: terminated={len(report.terminated)} failed={len(report.failed)} "
-            f"already_torn_down={sum(sandbox.sandbox_id in already for sandbox in sandboxes)} missing={len(missing)}"
+            f"already_torn_down={sum(sandbox.key in already for sandbox in sandboxes)} missing={len(missing)}"
         )
         return context
 
@@ -123,5 +123,5 @@ class TeardownSandboxesTaskStep(TaskStep):
                 missing.append(f"env {env_id!r}")
             envs.extend(named)
             for env in named:
-                sandboxes.update({sid: RecordedSandbox(sid, stype, "env") for sid, stype in env_sandbox_ids(env)})
+                sandboxes.update({sandbox.key: sandbox for sandbox in env_records(env)})
         return list(sandboxes.values()), envs, missing
