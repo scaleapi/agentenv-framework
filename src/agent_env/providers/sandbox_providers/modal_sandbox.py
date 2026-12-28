@@ -108,6 +108,10 @@ def _tunnel_url(t) -> str:
 #: The Modal sandbox tag that marks a VM as a shared box, several tasks' slots on one VM; its value is the box's id.
 SHARED_BOX_TAG = "agent_env_shared_box"
 SHARED_BOX_TAG_READ_FAILED_EVENT = "agent_env.modal_shared_box_tag_read_failed"
+#: The Modal sandbox tag every shared box carries with the value SHARED_BOX_MARK, so ``list_shared_boxes`` can ask Modal
+#: for shared boxes alone: Modal filters sandboxes by a tag's exact value, and SHARED_BOX_TAG's differs per box.
+SHARED_BOX_MARK_TAG = "agent_env_is_shared_box"
+SHARED_BOX_MARK = "true"
 #: The Modal sandbox tag that says a shared box's walls between its slots passed their self-test; its value is the
 #: WALLS_VERSION they passed. Only ``modal_vm_sandbox._mark_walls_verified`` writes it.
 WALLS_TAG = "agent_env_walls"
@@ -798,8 +802,8 @@ def _attribution_tags(attribution: Attribution) -> dict[str, str]:
             continue
         if not _MODAL_TAG_KEY.fullmatch(key):
             raise ValueError(f"attribution key {key!r} can't be a Modal tag: use 1-63 of a-z A-Z 0-9 . _ -")
-        if key == SHARED_BOX_TAG:
-            raise ValueError(f"attribution key {key!r} is the tag that marks a shared box; only create_shared_box sets it")
+        if key in (SHARED_BOX_TAG, SHARED_BOX_MARK_TAG):
+            raise ValueError(f"attribution key {key!r} is a tag that marks a shared box; only create_shared_box sets it")
         if key == WALLS_TAG:
             raise ValueError(f"attribution key {key!r} is the tag that says a shared box's walls passed their "
                              "self-test; only that self-test sets it")

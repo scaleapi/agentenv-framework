@@ -19,6 +19,8 @@ from agent_env.config import get_config, reset_config
 from agent_env.providers.sandbox_providers import modal_sandbox
 from agent_env.providers.sandbox_providers import modal_vm_sandbox
 from agent_env.providers.sandbox_providers.modal_sandbox import (
+    SHARED_BOX_MARK,
+    SHARED_BOX_MARK_TAG,
     SHARED_BOX_TAG,
     SHARED_BOXES_ENV,
     SHARED_BOX_TAG_READ_FAILED_EVENT,
@@ -35,7 +37,7 @@ from agent_env.providers.sandbox_providers.modal_vm_sandbox import (
     _mark_walls_verified,
 )
 from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy
-from agent_env.providers.sandbox_providers.sandbox_provider import SandboxNotFoundError
+from agent_env.providers.sandbox_providers.sandbox_provider import ListedSharedBox, SandboxNotFoundError
 from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, SlotLimits
 from tst.unit.store.fakes import FakeImageStore
 
@@ -290,8 +292,51 @@ async def test_create_shared_box_tags_the_vm_with_its_box_beside_its_attribution
     handle = await provider(ModalVmSandboxProvider).create_shared_box(
         "box-1", SIZE, setup_for_gateway=False, attribution={PIPELINE_STEP_KEY: "t_s"})
 
-    assert modal_api.create.call_args.kwargs["tags"] == {PIPELINE_STEP_KEY: "t_s", SHARED_BOX_TAG: "box-1"}
+    assert modal_api.create.call_args.kwargs["tags"] == {
+        PIPELINE_STEP_KEY: "t_s", SHARED_BOX_TAG: "box-1", SHARED_BOX_MARK_TAG: SHARED_BOX_MARK}
     assert handle.shared_box_id == "box-1"
+
+
+def listing(monkeypatch, *sandboxes):
+    """Patch Modal's sandbox list to yield ``sandboxes``, recording what it was asked."""
+    calls = []
+
+    async def listed(**kwargs):
+        calls.append(kwargs)
+        for sb in sandboxes:
+            yield sb
+
+    monkeypatch.setattr(modal.Sandbox, "list", MagicMock(aio=listed))
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_list_shared_boxes_asks_modal_for_marked_boxes_in_its_app_carrying_the_callers_tags(monkeypatch):
+    calls = listing(monkeypatch, modal_sb(BOX, sandbox_id="sb-1"), modal_sb({SHARED_BOX_TAG: "box-2"}, sandbox_id="sb-2"))
+    p = provider(ModalVmSandboxProvider)
+    p._get_app = AsyncMock(return_value=MagicMock(app_id="ap-1"))
+
+    boxes = await p.list_shared_boxes({"owner": "prod/agent env"})
+
+    assert boxes == [ListedSharedBox("sb-1", "box-1"), ListedSharedBox("sb-2", "box-2")]
+    [call] = calls
+    assert call["app_id"] == "ap-1"
+    assert call["tags"] == {"owner": "prod-agent-env", SHARED_BOX_MARK_TAG: SHARED_BOX_MARK}
+
+
+@pytest.mark.asyncio
+async def test_list_shared_boxes_leaves_out_a_box_whose_tags_cant_be_read_and_says_so(monkeypatch, caplog):
+    listing(monkeypatch, modal_sb(tag_reads=modal.exception.ConnectionError("reset"), sandbox_id="sb-1"),
+            modal_sb(tag_reads=modal.exception.NotFoundError("gone"), sandbox_id="sb-2"),
+            modal_sb({SHARED_BOX_MARK_TAG: SHARED_BOX_MARK}, sandbox_id="sb-3"),
+            modal_sb(BOX, sandbox_id="sb-4"))
+
+    with caplog.at_level(logging.WARNING, logger="agent_env"):
+        boxes = await provider(ModalVmSandboxProvider).list_shared_boxes()
+
+    assert boxes == [ListedSharedBox("sb-4", "box-1")]
+    [warning] = [r for r in caplog.records if getattr(r, "event", None) == SHARED_BOX_TAG_READ_FAILED_EVENT]
+    assert warning.modal_sandbox_id == "sb-1"
 
 
 @pytest.mark.asyncio
@@ -375,6 +420,8 @@ async def test_a_shared_box_whose_slots_cant_be_capped_is_ended_unverified(monke
     pytest.param(lambda p: p.create_shared_box("box-1", SIZE, attribution={SHARED_BOX_TAG: "forged"}), None,
                  id="box attribution names the box tag"),
     pytest.param(lambda p: p.create_vm(attribution={SHARED_BOX_TAG: "forged"}), None, id="vm attribution names the box tag"),
+    pytest.param(lambda p: p.create_vm(attribution={SHARED_BOX_MARK_TAG: SHARED_BOX_MARK}), None,
+                 id="vm attribution names the shared-box mark"),
     pytest.param(lambda p: p.create_shared_box("box-1", SIZE, attribution={WALLS_TAG: WALLS_VERSION}), "walls",
                  id="box attribution names the walls tag"),
     pytest.param(lambda p: p.create_vm(attribution={WALLS_TAG: WALLS_VERSION}), "walls", id="vm attribution names the walls tag"),
