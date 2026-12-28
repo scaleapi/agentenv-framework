@@ -198,6 +198,7 @@ SETTINGS = ("run_step_id", "rubric_items", "rubric_persona_sha256", "judge_model
 # rubrics_verifier settings the judge fixes, with the value it fixes them at: a task may give only that value.
 PINNED: dict[str, Any] = {
     "use_trajectory": False, "use_agent_judge": False, "output_format": "user_sim_checks", "score_aggregator": "all_pass",
+    "include_prior_prompts": False,
     **dict.fromkeys(("criteria", "prompt_id", "default_model", "default_model_api_base", "agent_name",
                      "trajectory_filter", "max_thinking_tokens", "effort", "judge_a2a_agent_id", "judge_sandbox_type",
                      "grading_policy_prompt", "context_facts_for_judge", "grade_up_to_turn", "run_context_for_judge",

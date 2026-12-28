@@ -107,6 +107,7 @@ LOG_ID = "log"  # the one criterion the judge answers: the whole run's log
 PINNED: dict[str, Any] = {
     "use_trajectory": False, "use_agent_judge": False, "output_format": JudgeOutputFormat.USER_INTERACTION_LOG.value,
     "score_aggregator": ScoreAggregator.ALL_PASS.value, "fail_task_when_not_passing": False,
+    "include_prior_prompts": False,
     **dict.fromkeys(("criteria", "prompt_id", "default_model", "default_model_api_base", "agent_name",
                      "trajectory_filter", "judge_a2a_agent_id", "judge_sandbox_type", "context_facts_for_judge",
                      "grade_up_to_turn", "run_context_for_judge", "judge_batch_size", "judge_batch_concurrency",
