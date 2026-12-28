@@ -100,7 +100,7 @@ def terminated(monkeypatch):
         async def get_sandbox(self, sandbox_id):
             return _FakeSandbox(log, sandbox_id)
 
-    def build(name):
+    def build(name, **_):
         if name != "fake":
             raise ValueError(f"unknown backend {name}")
         return _Provider()

@@ -121,6 +121,119 @@ def test_absent_config_resolves_builtin_and_rejects_unknown(monkeypatch, tmp_pat
         build_sandbox_provider("custom_test")
 
 
+def test_a_host_that_lists_its_backends_builds_no_other(monkeypatch, tmp_path):
+    cfg = _write_config(tmp_path, f"""
+        [sandbox]
+        default = "custom_test"
+        backends = ["custom_test"]
+
+        [sandbox.providers.custom_test]
+        impl = "{_HERE}:_RecordingProvider"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    assert isinstance(build_sandbox_provider("custom_test"), _RecordingProvider)
+    assert isinstance(sandbox_provider.get_sandbox_provider(), _RecordingProvider)
+    for spec in ("local", "custom_test,local"):
+        with pytest.raises(ValueError, match=r"'local' is not in \[sandbox\] backends"):
+            build_sandbox_provider(spec)
+    for spec in ("nosuch", "local,nosuch"):
+        with pytest.raises(ValueError, match="Unknown sandbox backend: 'nosuch'"):
+            build_sandbox_provider(spec)
+
+
+@pytest.mark.parametrize("default", [
+    sandbox_provider.get_sandbox_provider,
+    sandbox_provider.get_env_sandbox_provider,
+    sandbox_provider.get_agent_sandbox_provider,
+])
+def test_a_default_outside_the_hosts_own_list_is_refused(monkeypatch, tmp_path, default):
+    cfg = _write_config(tmp_path, """
+        [sandbox]
+        default = "local"
+        agent_default = "local"
+        backends = []
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    with pytest.raises(ValueError, match=r"not in \[sandbox\] backends"):
+        default()
+
+
+def test_teardown_still_reaches_a_sandbox_that_a_backend_outside_the_list_made(monkeypatch, tmp_path):
+    from agent_env.task import teardown
+    from agent_env.task.teardown import RecordedSandbox
+
+    cfg = _write_config(tmp_path, f"""
+        [sandbox]
+        backends = ["local"]
+
+        [sandbox.providers.custom_test]
+        impl = "{_HERE}:_RecordingProvider"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    gone = []
+
+    async def terminate_sandbox(self, sandbox_id):
+        gone.append(sandbox_id)
+
+    monkeypatch.setattr(_RecordingProvider, "terminate_sandbox", terminate_sandbox)
+
+    built = []
+    monkeypatch.setattr(_RecordingProvider, "__init__", lambda self, **config: built.append(config))
+
+    assert teardown._sandbox_ids_of("a", "local", {"custom_test": "b"}) == [("a", "local"), ("b", "custom_test")]
+    assert built == []
+    asyncio.run(teardown.terminate(RecordedSandbox("b", "custom_test", "env")))
+    assert gone == ["b"]
+
+
+def test_without_a_list_a_backend_this_host_cannot_build_is_not_a_records_backend(monkeypatch, tmp_path):
+    from agent_env.task import teardown
+
+    cfg = _write_config(tmp_path, f"""
+        [sandbox.providers.custom_test]
+        impl = "{_HERE}:_RecordingProvider"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    def unbuildable(self, **config):
+        raise ConfigError("no credentials")
+
+    monkeypatch.setattr(_RecordingProvider, "__init__", unbuildable)
+
+    assert teardown._sandbox_ids_of("a", "local", {"custom_test": "b"}) == [("a", "local"), ("b", "local")]
+
+
+@pytest.mark.parametrize("value", ['"local"', "3", '["local", 3]'])
+def test_a_backend_list_that_is_not_a_list_of_names_is_a_config_error(monkeypatch, tmp_path, value):
+    cfg = _write_config(tmp_path, f"""
+        [sandbox]
+        backends = {value}
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+    with pytest.raises(ConfigError, match="list of backend names"):
+        build_sandbox_provider("local")
+
+
+def test_a_mistyped_backend_list_stops_teardown_before_it_reaches_any_sandbox(monkeypatch, tmp_path):
+    from agent_env.task import teardown
+    from agent_env.task.teardown import RecordedSandbox
+
+    cfg = _write_config(tmp_path, """
+        [sandbox]
+        backends = "local"
+    """)
+    monkeypatch.setenv("AGENT_ENV_CONFIG", str(cfg))
+
+    with pytest.raises(ConfigError, match="list of backend names"):
+        teardown._sandbox_ids_of("a", "local", {"modal": "b"})
+    with pytest.raises(ConfigError, match="list of backend names"):
+        asyncio.run(teardown.terminate(RecordedSandbox("b", "modal", "env")))
+    with pytest.raises(ConfigError, match="list of backend names"):
+        build_sandbox_provider("no_such_backend", to_terminate=True)
+    assert teardown._sandbox_ids_of("a", "local", None) == [("a", "local")]
+
+
 def test_custom_provider_registered(monkeypatch, tmp_path):
     cfg = _write_config(tmp_path, f"""
         [sandbox.providers.custom_test]

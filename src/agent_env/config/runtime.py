@@ -133,6 +133,15 @@ def validated_agents_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
         )
     return section
 
+
+def validated_sandbox_section(section: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The ``[sandbox]`` table with ``backends`` checked as the builder checks it; ``config show`` runs this too."""
+    backends = section.get("backends")
+    if backends is not None and not (isinstance(backends, list) and all(isinstance(n, str) for n in backends)):
+        raise ConfigError("[sandbox] backends must be a list of backend names")
+    return section
+
+
 @dataclass(frozen=True)
 class ResolvedKey:
     """A single key resolved as ``env > configure() field > config.toml > built-in default``.
