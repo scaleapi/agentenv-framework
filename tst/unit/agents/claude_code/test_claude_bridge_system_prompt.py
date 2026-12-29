@@ -131,9 +131,9 @@ def test_each_attempt_gets_its_own_file_and_both_are_removed(seen, temp_dir, mon
     monkeypatch.delenv("CLAUDE_API_ERROR_RETRIES", raising=False)
     stalled = {"type": "result", "subtype": "success", "is_error": True, "session_id": "sess-1",
                "result": "API Error: The operation timed out."}
-    procs = iter([FakeCLI((_INIT + json.dumps(stalled) + "\n").encode(), 1),
-                  FakeCLI((json.dumps(_RESULT) + "\n").encode())])
-    seen["proc"] = lambda: next(procs)
+    procs = iter([lambda: FakeCLI((_INIT + json.dumps(stalled) + "\n").encode(), 1),
+                  lambda: FakeCLI((json.dumps(_RESULT) + "\n").encode())])
+    seen["proc"] = lambda: next(procs)()
 
     result = _run()
 
