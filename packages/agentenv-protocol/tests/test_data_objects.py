@@ -489,11 +489,13 @@ def test_an_explicit_declaration_wins_over_the_data_objects_default(declared):
     ({"write": "http-put-parts"}, frozenset()),
     ({"write": [{"kind": "http-put-parts"}, "http-put"]}, frozenset({"http-put"})),
     ({"write": None}, frozenset()),
+    ({}, frozenset()),
     (["http-put-parts"], frozenset()),
     ("http-put-parts", frozenset()),
-], ids=["a-string", "non-string-entries", "none", "params-a-list", "params-a-string"])
+], ids=["a-string", "non-string-entries", "none", "missing", "params-a-list", "params-a-string"])
 def test_a_malformed_declaration_reads_as_the_kinds_it_names_by_name(params, expected):
     card = {"name": "slack", "capabilities": {"extensions": [
+        {"uri": DATA_OBJECTS_EXTENSION_URI, "description": "declared"},
         {"uri": TRANSFERS_EXTENSION_URI, "description": "declared", "params": params},
     ]}}
     assert protocol_v1.write_kinds(card) == expected
