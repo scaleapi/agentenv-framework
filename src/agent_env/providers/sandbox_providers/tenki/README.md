@@ -1,6 +1,6 @@
 # `tenki` sandbox provider
 
-Runs agent-env sandboxes on [Tenki Sandbox](https://tenki.cloud/docs/sandbox) VMs. Each environment and each agent
+Runs agent-env sandboxes on [Tenki Sandbox](https://luxor.ai/docs/sandbox) VMs. Each environment and each agent
 gets its own Linux VM, with Docker inside and public HTTPS URLs for its ports. It is a VM provider: agent-env's
 docker-in-VM flows run on it unchanged. That covers the gateway's docker-compose, an agent's `docker run`, image loading
 and artifact collection.
@@ -19,10 +19,10 @@ Without it, selecting `tenki` fails with a `ConfigError` that names this extra. 
 
 ### 2. Get a Tenki API key
 
-Create a key as described in [API keys](https://tenki.cloud/docs/account/api-keys). For local work, export it:
+Create a key as described in [API keys](https://luxor.ai/docs/account/api-keys). For local work, export it:
 
 ```bash
-export TENKI_API_KEY=tk_...
+export TENKI_API_KEY=lx_...
 ```
 
 For a shared deployment, put it in your secret store instead, for example as `tenki_api_key`, and reference it with
@@ -68,7 +68,7 @@ All keys go under `[sandbox.providers.tenki.config]`. Unknown keys are refused.
 | Key           | Default                   | Meaning                                                                                                     |
 | ------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `api_key`     | required                  | The Tenki API key, as an `env:` or `secret:` reference.                                                     |
-| `base_url`    | `https://api.tenki.cloud` | The Tenki API endpoint.                                                                                     |
+| `base_url`    | `https://api.luxor.ai`    | The Tenki API endpoint.                                                                                     |
 | `snapshot_id` | none                      | Boot every VM from this snapshot, for example one with Docker already installed (see below).                |
 | `image`       | the Tenki base image      | Boot every VM from this Tenki registry image instead. At most one of `image` and `snapshot_id`.             |
 | `min_disk_gb` | `20`                      | The smallest VM disk. Docker keeps compressed and extracted layers, so agent-env's 10 GB default is raised. |
