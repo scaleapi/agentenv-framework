@@ -137,7 +137,7 @@ async def test_create_vm_applies_an_allowlist_with_the_tenki_hosts(client_cls):
         setup_for_gateway=False, network_policy=NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org",)),
     )
     domains = client_cls.instances[0].create_calls[0]["allow_domains"]
-    assert {"pypi.org", "*.sb.tenki.sh", "*.us.sb.tenki.sh"} <= set(domains)
+    assert {"pypi.org", "*.us.sb.luxor.sh", "*.us.sb.tenki.sh"} <= set(domains)
     assert sandbox.network_policy.restricts_egress
 
 
@@ -160,7 +160,10 @@ async def test_workspace_preview_domains_join_later_allowlists(client_cls):
 
 
 @pytest.mark.parametrize(("url", "learned"), [
+    ("https://tok.acme.us.sb.luxor.sh", {"*.acme.us.sb.luxor.sh"}),
     ("https://tok.acme.us.sb.tenki.sh", {"*.acme.us.sb.tenki.sh"}),
+    ("https://tok.us.sb.luxor.sh", set()),
+    ("https://tok.evil-sb.luxor.sh", set()),
     ("https://tok.sb.tenki.sh", set()),
     ("https://tok.us.sb.tenki.sh", set()),
     ("https://tok.evil-sb.tenki.sh", set()),
