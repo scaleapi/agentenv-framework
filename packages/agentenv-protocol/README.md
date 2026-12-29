@@ -469,6 +469,32 @@ class SlackEnv(AgentEnvEnvironment):
         return [DataPart(data=self.state())]
 ```
 
+A handler that takes a `write_object` parameter (a `transfers.WriteObject`) is handed one object to
+upload its export to, named by the caller; it uploads with `transfers.upload(write_object, path)`,
+which sends a parts grant's ranges in parallel, and answers with `uploaded_object_part(uploaded,
+name=..., mime_type=...)`, read back with `uploaded_object(part)`. Such a handler is declared under
+`urn:agentenv:transfers/v1` (`TRANSFERS_EXTENSION_URI`) with the write grant kinds it uploads
+through, `{"write": [...]}`: `http-put` and `http-put-parts`, after `http-post-policy` when it also
+takes `write_namespace`. `client.write_kinds(card)` reads them, taking a card without the declaration
+to accept `http-post-policy` alone when it advertises `DATA_OBJECTS_EXTENSION_URI`, and nothing
+otherwise; a caller sends only a grant whose kind the card lists.
+
+```python
+from agentenv_protocol import AgentEnvEnvironment, DataPart, environment_card, get_data, uploaded_object_part
+from agentenv_protocol.transfers import WriteObject, upload
+
+
+@environment_card(name="github")
+class GithubEnv(AgentEnvEnvironment):
+    @get_data
+    async def _state(self, write_object: WriteObject | None = None):
+        bundle = self.write_bundle()
+        if write_object is not None and bundle.stat().st_size <= write_object.max_bytes:
+            uploaded = await upload(write_object, bundle)
+            return [uploaded_object_part(uploaded, name="github.zip", mime_type="application/zip")]
+        return [DataPart(data=self.state())]
+```
+
 Dependencies are intentionally light (`pydantic`, `starlette`, `httpx`) so the package can be added to environment server images without pulling a heavier framework — `mcp` is imported lazily inside `create_fastmcp_app()` and is deliberately not a dependency.
 
 ## Calling an env's tools
@@ -2305,14 +2331,22 @@ and `httpx`; `agentenv_protocol.a2a_agent` re-exports them.
 | Type | Wire shape |
 | --- | --- |
 | `HttpGetGrant`, `HttpPutGrant` | `{kind: "http-get" \| "http-put", url, expires_at, headers?}`, one exact object |
+| `HttpPartsPutGrant` | `{kind: "http-put-parts", part_bytes, urls, expires_at, headers?}`, one exact object in consecutive parts |
 | `HttpPostPolicyGrant` | `{kind: "http-post-policy", url, fields, path_field, file_field, headers?}`, multipart POST |
 | `WriteNamespaceGrant` | `{root_path, expires_at, max_objects, max_object_bytes, max_total_bytes, write: HttpPostPolicyGrant}` |
 | `ReadObject` | `{media_type, max_bytes, size_bytes?, sha256?, read: HttpGetGrant}` |
-| `WriteObject` | `{media_type, max_bytes, write: HttpPutGrant}` |
+| `WriteObject` | `{media_type, max_bytes, write: HttpPutGrant \| HttpPartsPutGrant}` |
 | `Uploaded` | `{size_bytes, sha256?}` |
 
 URLs are absolute HTTPS and timestamps are UTC. `size_bytes` and `sha256`
-describe the stored bytes. The extensions use them as follows (`?` marks an
+describe the stored bytes. Through a parts grant, part `k` (from 1) is bytes
+`[(k-1)*part_bytes, min(k*part_bytes, size))`, PUT to `urls[k-1]` with exact
+`Content-Length` and the grant's `headers` as given; every part but the last is
+exactly `part_bytes`, and `max_bytes` is at most `part_bytes` times the number of
+URLs. `agentenv_protocol.transfers.part_ranges(size_bytes, part_bytes)` gives each
+part's offset and length, for issuers and receivers alike. `upload()` sends `PARTS_IN_FLIGHT` parts at once and retries each on its own;
+the object exists once the issuer completes it, and only a one-part upload reports
+`sha256`. The extensions use them as follows (`?` marks an
 optional field, `|` an alternative request):
 
 | Operation | Request | Response |
