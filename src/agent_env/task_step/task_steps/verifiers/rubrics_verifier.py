@@ -404,22 +404,43 @@ def _image_url_block(frame: ImageFrame) -> dict:
     }
 
 
-def prior_prompt_responses(context: TaskStepContext, prompt_response: PromptResponse) -> list[PromptResponse]:
-    """The prompts before ``prompt_response`` in the run that the same agent answered, in run order, each with a stored
-    trajectory: the same ``agent_name``, and the same A2A context when both name one. ``prompt_response`` is found by
-    identity, else by its prompt_id; a prompt after it, another agent's, or one that stored no trajectory is left out."""
+def validated_context_prompt_ids(value: Any, prompt_id: str) -> Optional[list[str]]:
+    """``context_prompt_ids`` as a step holds it: None, or a non-empty list of distinct non-empty prompt ids that leaves
+    out the graded ``prompt_id``."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value or not all(isinstance(i, str) and i for i in value):
+        raise ValueError(f"context_prompt_ids must be a non-empty list of non-empty prompt ids, got {value!r}")
+    if duplicates := sorted({i for i in value if value.count(i) > 1}):
+        raise ValueError(f"context_prompt_ids lists {duplicates} more than once")
+    if prompt_id in value:
+        raise ValueError(f"context_prompt_ids lists the graded prompt {prompt_id!r}: it is staged already")
+    return list(value)
+
+
+def context_prompt_responses(context: TaskStepContext, prompt_response: PromptResponse,
+                             prompt_ids: list[str]) -> list[PromptResponse]:
+    """The responses of ``prompt_ids``, in the order listed, each of a prompt that ran before ``prompt_response`` (found
+    by identity, else by its prompt_id) and stored a trajectory; any agent's. Raises naming every id that is missing
+    from the run, ran at or after the graded prompt, or stored no trajectory: one is never skipped, and later work
+    never reaches the judge."""
     responses = context.prompt_responses
-    index = next((i for i, pr in enumerate(responses) if pr is prompt_response), None)
-    if index is None:
-        index = next((i for i, pr in enumerate(responses) if pr.prompt_id == prompt_response.prompt_id), len(responses))
-
-    def same_agent(pr: PromptResponse) -> bool:
-        if pr.agent_name != prompt_response.agent_name:
-            return False
-        return not (pr.a2a_context_id and prompt_response.a2a_context_id
-                    and pr.a2a_context_id != prompt_response.a2a_context_id)
-
-    return [pr for pr in responses[:index] if same_agent(pr) and pr.distinct_trajectory_object_urls()]
+    graded = next((i for i, pr in enumerate(responses) if pr is prompt_response), None)
+    if graded is None:
+        graded = next((i for i, pr in enumerate(responses) if pr.prompt_id == prompt_response.prompt_id), len(responses))
+    index = {}
+    for i, pr in enumerate(responses):
+        index.setdefault(pr.prompt_id, i)
+    missing = [i for i in prompt_ids if i not in index]
+    later = [i for i in prompt_ids if i in index and index[i] >= graded]
+    untraced = [i for i in prompt_ids if i in index and index[i] < graded
+                and not responses[index[i]].distinct_trajectory_object_urls()]
+    problems = [f"{label}: {ids}" for label, ids in (("not in this run", missing),
+                                                      (f"not run before {prompt_response.prompt_id!r}", later),
+                                                      ("stored no trajectory", untraced)) if ids]
+    if problems:
+        raise RuntimeError("context_prompt_ids can't be staged for the judge, " + "; ".join(problems))
+    return [responses[index[i]] for i in prompt_ids]
 
 
 def _messages_sent(response: PromptResponse) -> str:
@@ -448,7 +469,7 @@ class _JudgeAgent:
     deployed: Any = None
     staged: Optional[StagedTrajectory] = None
     atif_note: str = ""
-    prior_note: str = ""
+    context_note: str = ""
 
 
 @dataclass
@@ -719,17 +740,16 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
     TRAJECTORY_CONTAINER_DIR: ClassVar[str] = "/tmp/prompt_trajectory_turns"
     # How many hex characters of a fresh uuid name a run's subdir under a staging base.
     RUN_DIR_ID_CHARS: ClassVar[int] = 12
-    # include_prior_prompts: base for a per-run subdir holding one NN_<prompt_id>/turn_NN.json folder per earlier prompt.
-    PRIOR_TRAJECTORIES_DIR: ClassVar[str] = "/tmp/prior_prompt_trajectories"
-    # Each earlier prompt's folder also holds what it was sent, which a compacted turn file leaves out.
-    PRIOR_PROMPT_MESSAGES_FILE: ClassVar[str] = "messages_sent.md"
-    _PRIOR_PROMPTS_NOTE: ClassVar[str] = (
-        "\n\n## Earlier prompts in this run\n\nThe same agent answered earlier prompts in this run before this one, "
-        "and it keeps what it learned there. Their trajectories are staged in your container, oldest first, each "
+    # context_prompt_ids: base for a per-run subdir holding one NN_<prompt_id>/turn_NN.json folder per listed prompt.
+    CONTEXT_PROMPTS_DIR: ClassVar[str] = "/tmp/context_prompt_trajectories"
+    # Each context prompt's folder also holds what it was sent, which a compacted turn file leaves out.
+    CONTEXT_PROMPT_MESSAGES_FILE: ClassVar[str] = "messages_sent.md"
+    _CONTEXT_PROMPTS_NOTE: ClassVar[str] = (
+        "\n\n## Context prompts\n\nThese prompts ran in this run before the one you are grading, and the agent "
+        "keeps what it learned there. Their trajectories are staged in your container, in the order listed, each "
         "folder holding one file per turn (turn_01.json, ...):\n{listing}\n\nUse them only to check what the agent "
         "already knew: a fact it states now that one of these trajectories shows it read or was told earlier is not "
-        "invented. Grade only the work of the prompt above; what the agent did in an earlier prompt earns nothing "
-        "here."
+        "invented. Grade only the work of the prompt above; what was done in a context prompt earns nothing here."
     )
     _MULTITURN_DIR_NOTE: ClassVar[str] = (
         "\n\nNOTE: This is a multi-turn conversation. The trajectory path above is a "
@@ -773,7 +793,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         min_judge_agreement: Optional[float] = None,
         judge_timeout_retries: Optional[int] = None,
         judge_max_turns: Optional[int] = None,
-        include_prior_prompts: bool = False,
+        context_prompt_ids: Optional[list[str]] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
         fail_task_when_not_passing: bool = False,
@@ -810,15 +830,13 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         self.judge_timeout_retries = judge_timeout_retries
         # The agent judge's turn cap (its agent config's max_turns); None leaves the judge's own.
         self.judge_max_turns = _validated_batch_option("judge_max_turns", judge_max_turns)
-        # Stage the trajectories of the earlier prompts the same agent answered in this run (``prior_prompt_responses``)
-        # in the agent judge's container beside this prompt's, so it can tell a fact the agent learned earlier from one
-        # it invented. Only an agent judge reads files, and only with the trajectory.
-        if not isinstance(include_prior_prompts, bool):
-            raise ValueError(f"include_prior_prompts must be true or false, got {include_prior_prompts!r}")
-        if include_prior_prompts and not (use_agent_judge and use_trajectory):
-            raise ValueError("include_prior_prompts stages earlier prompts' trajectories as files for an agent judge, "
+        # Earlier prompts of the run, by id, whose trajectories are staged in the agent judge's container beside this
+        # prompt's (``context_prompt_responses``), so it can tell a fact the agent learned earlier from one it invented.
+        # Only an agent judge reads files, and only with the trajectory.
+        self.context_prompt_ids = validated_context_prompt_ids(context_prompt_ids, prompt_id)
+        if self.context_prompt_ids and not (use_agent_judge and use_trajectory):
+            raise ValueError("context_prompt_ids stages earlier prompts' trajectories as files for an agent judge, "
                              "so it needs use_agent_judge=True and use_trajectory=True.")
-        self.include_prior_prompts = include_prior_prompts
         # Grade a multi-turn run as it stood after this (1-based) turn: the judge sees turns 1..k only,
         # so a per-turn env snapshot can be scored on what the agent had done by then. None grades all.
         self.grade_up_to_turn = _validated_turn(grade_up_to_turn)
@@ -986,8 +1004,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             base["judge_timeout_retries"] = self.judge_timeout_retries
         if self.judge_max_turns is not None:
             base["judge_max_turns"] = self.judge_max_turns
-        if self.include_prior_prompts:
-            base["include_prior_prompts"] = True
+        if self.context_prompt_ids is not None:
+            base["context_prompt_ids"] = self.context_prompt_ids
         if self.fail_task_when_not_passing:
             base["fail_task_when_not_passing"] = True
         return base
@@ -1021,7 +1039,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             judge_batch_concurrency=data.get("judge_batch_concurrency"),
             judge_timeout_retries=data.get("judge_timeout_retries"),
             judge_max_turns=data.get("judge_max_turns"),
-            include_prior_prompts=data.get("include_prior_prompts", False),
+            context_prompt_ids=data.get("context_prompt_ids"),
             fail_task_when_not_passing=data.get("fail_task_when_not_passing", False),
         )
 
@@ -1250,10 +1268,10 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         if run["use_agent_judge"] and self.agent_name:
             judge.loaded = loads_into(context, self.agent_name)
         grade_up_to_turn = _validated_turn(run["grade_up_to_turn"])
-        if self.include_prior_prompts and not run["use_agent_judge"]:
+        if self.context_prompt_ids and not run["use_agent_judge"]:
             # The constructor checked the step; a run's user_overrides.use_agent_judge can still turn the agent judge off,
-            # and a direct judge never sees the earlier prompts' files the task asks for.
-            raise RuntimeError(f"Verifier '{self.verifier_id}': include_prior_prompts stages earlier prompts' "
+            # and a direct judge never sees the context prompts' files the task asks for.
+            raise RuntimeError(f"Verifier '{self.verifier_id}': context_prompt_ids stages earlier prompts' "
                                "trajectories as files for an agent judge, but this run's user_overrides set "
                                "use_agent_judge=False.")
         as_of = _as_of_turn(prompt_response, grade_up_to_turn)
@@ -1370,7 +1388,11 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             samples = 1
         bar = judge_samples_rule.DEFAULT_MIN_AGREEMENT if bar is None else bar
 
-        prior = prior_prompt_responses(context, stored_response) if self.include_prior_prompts else []
+        try:
+            context_prompts = (context_prompt_responses(context, stored_response, self.context_prompt_ids)
+                     if self.context_prompt_ids else [])
+        except RuntimeError as e:
+            raise RuntimeError(f"Verifier '{self.verifier_id}': {e}") from e
 
         async def judge_agent() -> _JudgeAgent:
             """An agent judge for the run with the trajectory staged in its sandbox; one this step deployed is
@@ -1399,8 +1421,8 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                                                              **into_container(one.container))
                         if compacted.tool_result_files:
                             await self._load_tool_result_files(sandbox, compacted.tool_result_files, one.container)
-                    if prior:
-                        one.prior_note = await self._stage_prior_prompts(sandbox, prior, filter_to_apply, one.container,
+                    if context_prompts:
+                        one.context_note = await self._stage_context_prompts(sandbox, context_prompts, filter_to_apply, one.container,
                                                                          documents)
             except BaseException:
                 await _terminate_auto_deployed_judge(one.deployed)
@@ -1483,7 +1505,7 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
                         prompt += one.atif_note
                     elif self.use_trajectory and multiturn:
                         prompt += self._MULTITURN_DIR_NOTE.format(n=len(per_turn_uris))
-                    prompt += one.prior_note
+                    prompt += one.context_note
                 else:
                     prompt = self._build_eval_prompt(
                         agent_prompt=agent_prompt_text,
@@ -1779,11 +1801,11 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
             f"{' (filtered)' if trajectory_filter else ''}, {len(tool_result_files)} tool-result files"
         )
 
-    async def _stage_prior_prompts(
-        self, sandbox, prior: list[PromptResponse], trajectory_filter: Optional[TrajectoryFilter],
+    async def _stage_context_prompts(
+        self, sandbox, context_prompts: list[PromptResponse], trajectory_filter: Optional[TrajectoryFilter],
         container: Optional[str], documents: AtifDocuments,
     ) -> str:
-        """Stage each earlier prompt's turns as turn_NN.json files under its own NN_<prompt_id> folder of a per-run dir,
+        """Stage each context prompt's turns as turn_NN.json files under its own NN_<prompt_id> folder of a per-run dir,
         by ``_stage_atif_turns`` as this prompt's are, and return the judge prompt's note listing them. An atif/1 turn
         is its own task cut from the conversation's document (``AtifDocuments.view``), never the document whole, which
         a later prompt goes on writing; the media it names are staged in the folder's ``media/``. A native turn's
@@ -1791,21 +1813,21 @@ class RubricsVerifierTaskStep(VerifierTaskStep):
         leaves an agent judge's files as they are, so only the DEFAULT one is applied."""
         usable_filter = (trajectory_filter if trajectory_filter is not None
                          and trajectory_filter.compaction_type == CompactionType.DEFAULT else None)
-        run_dir = f"{self.PRIOR_TRAJECTORIES_DIR}/{uuid.uuid4().hex[:self.RUN_DIR_ID_CHARS]}"
+        run_dir = f"{self.CONTEXT_PROMPTS_DIR}/{uuid.uuid4().hex[:self.RUN_DIR_ID_CHARS]}"
         listing = []
-        for n, response in enumerate(prior, 1):
+        for n, response in enumerate(context_prompts, 1):
             folder = f"{run_dir}/{n:02d}_{re.sub(r'[^A-Za-z0-9_.-]+', '_', response.prompt_id)}"
             sources = [source for source in prompt_turns(response) if source is not None]
             if not sources:  # only the response's own url (no per-turn list): its one turn
                 sources = [TurnSource(source.url) for source in response.distinct_trajectory_object_urls()]
             media = await self._stage_atif_turns(sandbox, sources, folder, usable_filter, container, documents,
                                                  result_file_prefix=f"prior_{n:02d}_")
-            await sandbox.write_file_from_text(_messages_sent(response), f"{folder}/{self.PRIOR_PROMPT_MESSAGES_FILE}",
+            await sandbox.write_file_from_text(_messages_sent(response), f"{folder}/{self.CONTEXT_PROMPT_MESSAGES_FILE}",
                                                **into_container(container))
             where = " Media paths in its files (media/<sha256>.<ext>) are relative to this folder." if media else ""
             listing.append(f"- `{folder}/`: prompt `{response.prompt_id}` ({len(sources)} turn file(s), and "
-                           f"{self.PRIOR_PROMPT_MESSAGES_FILE}, what the agent was sent).{where}")
-        return self._PRIOR_PROMPTS_NOTE.format(listing="\n".join(listing))
+                           f"{self.CONTEXT_PROMPT_MESSAGES_FILE}, what the agent was sent).{where}")
+        return self._CONTEXT_PROMPTS_NOTE.format(listing="\n".join(listing))
 
     def _merge_per_turn_text(
         self, per_turn_uris: list[str], trajectory_filter: Optional[TrajectoryFilter] = None,
