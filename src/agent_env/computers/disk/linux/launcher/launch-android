@@ -51,7 +51,8 @@ adb_socket=$run/adb.sock
 serial="emulator-5554"
 snapshot=clean  # android_emulator.SNAPSHOT
 # How long Android may take to boot from the snapshot, which loads in seconds, before a cold boot is tried instead: short,
-# so a cold boot still starts well inside the 300 s a deploy waits for it (boot.READY_FLOORS_S); and cold.
+# so a cold boot still starts well inside the 300 s a deploy waits for it (boot.READY_FLOORS_S); and cold. An emulator
+# that rejects the snapshot cold-boots by itself, and that boot is given the cold time rather than killed and redone.
 snapshot_wait_s=60
 cold_wait_s=360
 mcp_port=""
@@ -143,16 +144,24 @@ start_device() {
         sleep 0.2
     done
     "${as[@]}" "$adb" start-server >/dev/null
-    local status
-    for _ in $(seq $(($2 * 5))); do
+    local status wait_s=$2 started=$SECONDS
+    while [ $((SECONDS - started)) -lt "$wait_s" ]; do
         status=0
         booted "$emulator" || status=$?
         case "$status" in 0) return 0 ;; 2) return 1 ;; esac
+        if [ "$1" = snapshot ] && [ "$wait_s" -lt "$cold_wait_s" ] && cold_booting; then
+            wait_s=$cold_wait_s
+        fi
         sleep 0.2
     done
     kill "$emulator" 2>/dev/null || true
     wait "$emulator" 2>/dev/null || true
     return 2
+}
+
+# cold_booting: whether the emulator start_device last started rejected the snapshot and is cold-booting instead.
+cold_booting() {
+    grep -qi "performing a cold boot" "$run/emulator.log" 2>/dev/null
 }
 
 # loaded_snapshot: whether the emulator start_device last started loaded the snapshot, rather than cold-booting as it

@@ -50,6 +50,25 @@ booted() {
     echo "prepare-android: Android didn't finish booting within $boot_wait_s s" >&2
     exit 1
 }
+
+# restarted: the framework back within boot_wait_s after zygote restarted, which resets neither sys.boot_completed nor
+# the boot animation, so booted can't tell: system_server running again under a pid other than $1, and the package and
+# activity services, which installs and the snapshot need, answering.
+restarted() {
+    local pid
+    for _ in $(seq $((boot_wait_s * 5))); do
+        kill -0 "$emulator" 2>/dev/null || { echo "prepare-android: the emulator exited" >&2; exit 1; }
+        # pidof fails while no system_server runs, as during the restart: that's an empty pid, not a stop.
+        pid=$("$adb" -s "$serial" shell pidof system_server 2>/dev/null | tr -d '\r') || pid=""
+        [ -n "$pid" ] && [ "$pid" != "$1" ] &&
+            "$adb" -s "$serial" shell service check package 2>/dev/null | grep -q ': found' &&
+            "$adb" -s "$serial" shell service check activity 2>/dev/null | grep -q ': found' && return 0
+        sleep 0.2
+    done
+    echo "prepare-android: Android's framework didn't come back within $boot_wait_s s of its restart" >&2
+    exit 1
+}
+
 booted
 echo "prepare-android: booted" >&2
 
@@ -70,9 +89,9 @@ if [ -n "${LOCALE:-}" ] && [ "$LOCALE" != "$current" ]; then
     "$adb" -s "$serial" root >/dev/null
     "$adb" -s "$serial" wait-for-device
     "$adb" -s "$serial" shell setprop persist.sys.locale "$LOCALE"
+    server=$("$adb" -s "$serial" shell pidof system_server | tr -d '\r')
     "$adb" -s "$serial" shell setprop ctl.restart zygote
-    sleep 2
-    booted
+    restarted "$server"
     "$adb" -s "$serial" unroot >/dev/null 2>&1 || true
     "$adb" -s "$serial" wait-for-device
     booted
