@@ -105,18 +105,19 @@ from a registry can be pulled into the same VM before the snapshot; a VM booted 
 
 ## Networking
 
-- **Ports:** each exposed port gets a public HTTPS URL under `sb.tenki.sh`, which fills `tunnel_urls`. It serves HTTP
-  and WebSocket with no platform authentication.
+- **Ports:** each exposed port gets a public HTTPS URL under `sb.luxor.sh` (`sb.tenki.sh` for older ones), which fills
+  `tunnel_urls`. It serves HTTP and WebSocket with no platform authentication.
 - **Egress:** allow-all, or an allowlist of up to 256 hostnames and 64 IPv4 CIDRs. An IP address listed as a host
   becomes a /32. A policy with IPv6 or malformed entries is refused with `NetworkPolicyUnsupportedError` before
   anything is created, and a fallback chain skips to its next provider. Tenki applies the policy outside the VM, so
   one policy covers `dockerd` and every container.
 - **Wildcards:** `*.example.com` covers exactly one label: `files.example.com`, not `a.b.example.com`. List deeper names
   explicitly.
-- **Tenki's own hosts:** `*.sb.tenki.sh` and `*.us.sb.tenki.sh` are added to every allowlist, so a restricted agent can
-  reach the environments it talks to. A workspace with wildcard preview domains gets URLs one label deeper
-  (`<token>.<workspace>.us.sb.tenki.sh`); the provider adds `*.<workspace>.us.sb.tenki.sh` once it has exposed a port
-  there. A restricted VM created before any environment in the run needs that entry in its own `allow_hosts`.
+- **Tenki's own hosts:** `*.sb.luxor.sh`, `*.us.sb.luxor.sh`, `*.sb.tenki.sh` and `*.us.sb.tenki.sh` are added to every
+  allowlist, so a restricted agent can reach the environments it talks to. A workspace with wildcard preview domains
+  gets URLs one label deeper (`<token>.<workspace>.us.sb.luxor.sh`); the provider adds `*.<workspace>.us.sb.luxor.sh`
+  once it has exposed a port there. A restricted VM created before any environment in the run needs that entry in its
+  own `allow_hosts`.
 - **Image and object downloads:** Tenki sets a VM's egress when it is created. Objects and image tarballs whose host the
   allowlist doesn't cover go over the exec's stdin instead, which needs no egress. Image pulls and builds inside the
   VM still need their registries allowed, and so does installing Docker on the base image, so boot allowlisted VMs

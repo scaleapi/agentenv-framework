@@ -55,7 +55,7 @@ _REAP_ATTEMPTS = 3
 _reapers: set[asyncio.Task] = set()
 
 # A workspace can serve its ports under its own domain, two labels under the regional suffix
-# (<token>.<workspace>.us.sb.tenki.sh). The parents seen on exposed ports are added to later allowlists, so a
+# (<token>.<workspace>.us.sb.luxor.sh). The parents seen on exposed ports are added to later allowlists, so a
 # restricted agent reaches environments served there.
 _preview_parents: set[str] = set()
 # A process sees a handful of workspaces; the cap keeps the learned entries well inside MAX_ALLOW_DOMAINS.
@@ -111,7 +111,7 @@ def _tunnel_url(url: str) -> str:
     url = url if url.startswith(("http://", "https://")) else f"https://{url}"
     parent = (urlparse(url).hostname or "").partition(".")[2]
     entry = f"*.{parent}"
-    if (parent.endswith(".sb.tenki.sh") and entry not in TenkiSandboxProvider.EGRESS_HOSTS
+    if (parent.endswith((".sb.luxor.sh", ".sb.tenki.sh")) and entry not in TenkiSandboxProvider.EGRESS_HOSTS
             and len(_preview_parents) < _MAX_PREVIEW_PARENTS):
         _preview_parents.add(entry)
     return url
@@ -189,8 +189,11 @@ class TenkiSandboxProvider(SandboxProvider):
     ``env:`` or ``secret:`` reference in ``[sandbox.providers.tenki.config]``. Workloads never see it.
     """
 
-    # Exposed ports get public URLs under these domains. Tenki wildcards cover one label, hence the regional entry.
-    EGRESS_HOSTS: ClassVar[tuple[str, ...]] = ("*.sb.tenki.sh", "*.us.sb.tenki.sh")
+    # Exposed ports get public URLs under sb.luxor.sh; older ones are under sb.tenki.sh. Tenki wildcards cover one
+    # label, hence the regional entries.
+    EGRESS_HOSTS: ClassVar[tuple[str, ...]] = (
+        "*.sb.luxor.sh", "*.us.sb.luxor.sh", "*.sb.tenki.sh", "*.us.sb.tenki.sh",
+    )
     WEBSOCKETS = True
 
     def __init__(
