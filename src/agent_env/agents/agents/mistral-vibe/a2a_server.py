@@ -266,20 +266,51 @@ class Recorder:
         self.append(event)
 
 
-def with_usage_requested(body: bytes) -> bytes:
-    """A streamed call's body asking the endpoint for the answer's usage, which Mistral's client doesn't ask a
-    proxy for; any other body as it was."""
+def prepared(body: bytes) -> bytes:
+    """A model call's body as the relay sends it on: a streamed call asks the endpoint for the answer's usage, which
+    Mistral's client doesn't ask a proxy for, and an assistant message's ``prefix: false``, Mistral's default, which
+    an endpoint with a strict schema refuses, is left out. Any other body goes as it was."""
     try:
         request = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return body
-    if not isinstance(request, dict) or not request.get("stream"):
+    if not isinstance(request, dict):
         return body
+    changed = False
+    for message in request.get("messages") or ():
+        if isinstance(message, dict) and message.get("prefix") is False:
+            del message["prefix"]
+            changed = True
     options = request.get("stream_options") if isinstance(request.get("stream_options"), dict) else {}
-    if options.get("include_usage"):
-        return body
-    request["stream_options"] = {**options, "include_usage": True}
-    return json.dumps(request).encode()
+    if request.get("stream") and not options.get("include_usage"):
+        request["stream_options"] = {**options, "include_usage": True}
+        changed = True
+    return json.dumps(request).encode() if changed else body
+
+
+def without_refused_fields(status: int, body: bytes, refusal: bytes) -> tuple[bytes, list[str]] | None:
+    """The body without each message field a 422 says is not allowed (pydantic's ``extra_forbidden`` at
+    ``body.messages.<i>....<field>``), and the fields it left out; None when the refusal names none."""
+    if status != 422:
+        return None
+    try:
+        detail = json.loads(refusal).get("detail")
+        request = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        return None
+    if not isinstance(detail, list) or not isinstance(request, dict) or not isinstance(request.get("messages"), list):
+        return None
+    dropped = []
+    for error in detail:
+        loc = error.get("loc") if isinstance(error, dict) else None
+        if (error.get("type") != "extra_forbidden" or not isinstance(loc, list) or len(loc) < 4
+                or loc[:2] != ["body", "messages"] or not isinstance(loc[2], int)):
+            continue
+        index, name = loc[2], loc[-1]
+        if 0 <= index < len(request["messages"]) and isinstance(request["messages"][index], dict) \
+                and request["messages"][index].pop(name, None) is not None:
+            dropped.append(f"messages[{index}].{name}")
+    return (json.dumps(request).encode(), dropped) if dropped else None
 
 
 def session_uuid(context_id: str) -> str:
@@ -446,7 +477,15 @@ class VibeAgent(AgentEnvAgent):
                 recorder.call(json.loads(body))
             except Exception:  # the record is best effort; the call goes on as Vibe sent it
                 logger.warning("could not record a model call", exc_info=True)
-            return with_usage_requested(body)
+            return prepared(body)
+
+        def resend(status: int, body: bytes, refusal: bytes) -> bytes | None:
+            again = without_refused_fields(status, body, refusal)
+            if again is None:
+                return None
+            logger.warning(f"the endpoint refused {again[1]}; sending the call again without them")
+            request.trajectory.append({"type": "relay_resend", "status": status, "dropped": again[1]})
+            return again[0]
 
         headers = relay_headers(os.environ.get("LITELLM_API_KEY"), config.project_id, config.task_id,
                                 model_headers(os.environ.get(MODEL_HEADERS_ENV)))
@@ -457,7 +496,7 @@ class VibeAgent(AgentEnvAgent):
         calls = Calls()
         session_id = request.session_ref or session_uuid(request.context_id)
         resumed = request.session_ref is not None or (home / "session-started").exists()
-        async with model_relay(upstream, calls, headers=headers, rewrite=observe) as relay:
+        async with model_relay(upstream, calls, headers=headers, rewrite=observe, resend=resend) as relay:
             (home / "config.toml").write_text(
                 vibe_config(config, relay=relay, mcp_servers=request.mcp_servers, skills_dir=SKILLS_DIR))
             os.chmod(home / "config.toml", 0o600)
