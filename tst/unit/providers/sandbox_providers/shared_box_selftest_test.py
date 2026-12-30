@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import json
 import socket
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -226,6 +227,17 @@ async def test_the_door_probe_answers_as_expected_against_a_real_door():
             await upstream.wait()
 
     assert answer in next(probe.expected for probe in PROBES if probe.name == "door")
+
+
+def test_the_gateway_sources_the_door_probe_ships_import_the_door_on_their_own(tmp_path):
+    (tmp_path / "gateway").mkdir()
+    for name, data in shared_box_selftest.door_sources().items():
+        (tmp_path / "gateway" / name).write_bytes(data)
+
+    imported = subprocess.run([sys.executable, "-E", "-s", "-c", "import gateway.door"], cwd=tmp_path,
+                              capture_output=True, text=True, check=False)
+
+    assert imported.returncode == 0, imported.stderr
 
 
 @pytest.mark.asyncio
