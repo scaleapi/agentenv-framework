@@ -1258,12 +1258,13 @@ The runtime dependencies of `agentenv-framework` and its `aws`, `gcp`, `sail`, `
 - Source: <https://pypi.org/project/synchronicity/0.12.6/>
 - [License text 1](#license-text-1)
 
-### tenki 1.4.1
+### tenki 1.4.4
 
 - License: MIT
+- Copyright: Copyright (c) 2026 Luxor Technology Corporation
 - Author: Tenki Cloud
-- Source: <https://pypi.org/project/tenki/1.4.1/>
-- License text: not shipped with the package; see its source
+- Source: <https://github.com/LuxorLabs/tenki-sdk-python>
+- [License text 5](#license-text-5)
 
 ### tensorlake 0.5.149
 
