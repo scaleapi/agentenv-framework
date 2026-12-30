@@ -4,13 +4,14 @@
 episode is a ``Task.run`` of its own that the task's verifiers score as ``agent-env run`` would.
 
 The model reads the turn's system prompt, its tools (the envs' tools, and ``bash`` when its agent works in a sandbox)
-as the cookbook's renderer writes them, and the turn's prompt. Each sampled message is recorded on the turn before its
+as the renderer writes them, and the turn's prompt: a tml-renderers ``Renderer``, as tinker-cookbook 0.9 takes, the
+model's default unless the dataset builder is given one. Each sampled message is recorded on the turn before its
 tool calls run; a message without tool calls ends the turn, and the run's next turn, if it has one, comes as the next
 user message. Once the run ends, the rollout's reward is the task's reward of its scores by the rules ``build_app``
 applies (``agent_env.openenv.reward``: the score at the step id ``reward`` names, or the task's one score), and each
 score is a metric ``score/<step id>``.
 
-The system prompt and the tools are written once, at the start of the conversation, as the cookbook's renderers write
+The system prompt and the tools are written once, at the start of the conversation, as the cookbook's tool envs declare
 them. A later turn that changes the system prompt has the new one written before its prompt, as every trainer's model
 reads it (``agent_env.training._episodes.next_prompt``); a turn that offers other tools than the first fails its
 rollout; and a task that gives the agent skills, which no trainer shows its model yet, is left out (``playable``).
@@ -19,7 +20,8 @@ An episode lives on the event loop that started it, so every rollout runs on ``r
 A rollout the cookbook ends itself (a structural parse failure, the context or token limit) is scored the moment it is
 cut (``_ScoredWhenCut``): its turn ends with no reply, the verifiers score where the episode got to, that score is added
 to the cookbook's own reward for the cut, ``failed_reward``, and the episode's slot under ``max_concurrent_episodes`` is
-freed. The metric ``cut`` is 1 for such a rollout and 0 for the rest."""
+freed. The metric ``cut`` is 1 for such a rollout and 0 for the rest. A rollout whose first prompt the renderer can't
+write is abandoned, which frees its slot too."""
 
 from __future__ import annotations
 
@@ -35,17 +37,18 @@ from typing import Any, ClassVar
 
 try:
     import chz
-    from tinker_cookbook import tokenizer_utils
-    from tinker_cookbook.renderers import get_renderer
-    from tinker_cookbook.renderers.base import Message, Renderer, ToolCall, ToolSpec, get_text_content
+    from tinker_cookbook.messages import Message, ToolCall, ToolSpec, get_text_content
+    from tinker_cookbook.model_info import get_default_renderer
     from tinker_cookbook.rl.message_env import EnvFromMessageEnv, MessageEnv, MessageStepResult
     from tinker_cookbook.rl.types import (Action, ActionExtra, Env, EnvGroupBuilder, InitialObservationOverflow,
                                           RLDataset, RLDatasetBuilder, StepResult)
+    from tinker_cookbook.third_party.tml_renderers_compat import conversation_prefix_with_tools
+    from tml_renderers.renderer import Renderer
 except ModuleNotFoundError as exc:
-    if (exc.name or "").split(".")[0] not in ("chz", "tinker", "tinker_cookbook"):
+    if (exc.name or "").split(".")[0] not in ("chz", "tinker", "tinker_cookbook", "tml_renderers"):
         raise
-    raise ImportError("agent_env.training.tinker runs in tinker-cookbook's environment: install tinker-cookbook and "
-                      "'agentenv-framework[tinker]' there") from exc
+    raise ImportError("agent_env.training.tinker runs in tinker-cookbook's environment: install tinker-cookbook 0.9 or "
+                      "later and 'agentenv-framework[tinker]' there") from exc
 
 from agent_env.bundle import BundleKind, parse_bundle
 from agent_env.bundle.run import prepare_bundle
@@ -81,13 +84,11 @@ class EpisodeEnv(MessageEnv):
     #: The most of an assistant message, a call's arguments or a tool's answer a step logs, in characters.
     LOGGED_CHARS: ClassVar[int] = 2000
 
-    def __init__(self, name: str, spec: EpisodeSpec, *, renderer: Renderer, reward: Reward, model_name: str,
-                 sandbox: str | None, max_turns: int, tool_timeout: float, max_concurrent_episodes: int,
-                 run_group_id: str):
+    def __init__(self, name: str, spec: EpisodeSpec, *, reward: Reward, model_name: str, sandbox: str | None,
+                 max_turns: int, tool_timeout: float, max_concurrent_episodes: int, run_group_id: str):
         self._name = name
         self._run_group_id = run_group_id
         self._spec = spec
-        self._renderer = renderer
         self._reward = reward
         self._model_name = model_name
         self._sandbox = sandbox
@@ -121,8 +122,7 @@ class EpisodeEnv(MessageEnv):
                 raise EpisodeError(f"episode {self._episode.id} ended before its first turn")
             await self._open(turn)
             self._system = turn.system_prompt
-            prefix = self._renderer.create_conversation_prefix_with_tools(tools=self._specs or [],
-                                                                          system_prompt=self._system or "")
+            prefix = conversation_prefix_with_tools(tools=self._specs or [], system_prompt=self._system or "")
             self.history = [*prefix, {"role": "user", "content": turn.prompt}]
         except BaseException:
             await self.close()  # a failed episode gives its slot back now, not when its group is cleaned up
@@ -177,7 +177,7 @@ class EpisodeEnv(MessageEnv):
 
     async def _open(self, turn: Turn) -> None:
         """Make ``turn`` the one being played, refusing what the conversation can't show the model: skills, and tools
-        other than the first turn's, which the renderer wrote at its start."""
+        other than the first turn's, which the conversation declares at its start."""
         if turn.skills:
             raise EpisodeError(f"turn {turn.step_id!r} gives the agent skills {[s.name for s in turn.skills]}, which "
                                "no trainer shows its model yet")
@@ -188,7 +188,7 @@ class EpisodeEnv(MessageEnv):
                                  for tool in self._tools.list()]
         if self._specs is not None and specs != self._specs:
             raise EpisodeError(f"turn {turn.step_id!r} offers other tools than the episode's first turn, and the "
-                               "renderer writes the tools once, at the start of the conversation")
+                               "conversation declares the tools once, at its start")
         self._specs = specs
 
     def _schema(self, call: ToolCall) -> dict:
@@ -294,10 +294,15 @@ class _ScoredWhenCut(EnvFromMessageEnv):
     the token limit, the response can't be parsed, or the conversation outgrows ``max_trajectory_tokens``. The episode
     is then left with its turn open, still holding its containers and its slot under ``max_concurrent_episodes``. Left
     until its group is done, such episodes can hold every slot while their groups' other rollouts wait for one, and
-    training stops. So the cut is scored here, where it happens, which frees the slot at once."""
+    training stops. So the cut is scored here, where it happens, which frees the slot at once. The renderer writes the
+    first prompt here too, outside the ``EpisodeEnv``, so a first prompt it can't write abandons the episode here."""
 
     async def initial_observation(self):
-        observation = await super().initial_observation()
+        try:
+            observation = await super().initial_observation()
+        except BaseException:
+            await self.message_env.close()
+            raise
         if isinstance(observation, InitialObservationOverflow):  # the prompt alone is over the token budget
             reward, metrics = await self.message_env.score_cut()
             observation = dataclasses.replace(observation, reward=observation.reward + reward,
@@ -327,17 +332,17 @@ class EpisodeGroupBuilder(EnvGroupBuilder):
         self._made: list[EpisodeEnv] = []
 
     async def make_envs(self) -> Sequence[Env]:
-        renderer = self.settings.renderer()
         run_group_id = self.run_group.id()
         envs = []
         for _ in range(self.group_size):
-            episode_env = EpisodeEnv(self.name, self.spec, renderer=renderer, reward=self.reward,
+            episode_env = EpisodeEnv(self.name, self.spec, reward=self.reward,
                                      model_name=self.settings.model_name, sandbox=self.settings.sandbox,
                                      max_turns=self.settings.max_turns, tool_timeout=self.settings.tool_timeout,
                                      max_concurrent_episodes=self.settings.max_concurrent_episodes,
                                      run_group_id=run_group_id)
             self._made.append(episode_env)
-            envs.append(_ScoredWhenCut(renderer, episode_env, failed_parse_reward=self.settings.failed_reward,
+            envs.append(_ScoredWhenCut(self.settings.renderer, episode_env,
+                                       failed_parse_reward=self.settings.failed_reward,
                                        context_overflow_reward=self.settings.failed_reward,
                                        max_trajectory_tokens=self.settings.max_trajectory_tokens))
         return envs
@@ -355,11 +360,11 @@ class EpisodeGroupBuilder(EnvGroupBuilder):
 class _Settings:
     """What every group of a dataset shares."""
 
-    def __init__(self, *, model_name: str, renderer_name: str, sandbox: str | None, max_turns: int,
+    def __init__(self, *, model_name: str, renderer: Renderer, sandbox: str | None, max_turns: int,
                  tool_timeout: float, max_concurrent_episodes: int, max_trajectory_tokens: int | None,
                  failed_reward: float, tag: str):
         self.model_name = model_name
-        self.renderer_name = renderer_name
+        self.renderer = renderer
         self.sandbox = sandbox
         self.max_turns = max_turns
         self.tool_timeout = tool_timeout
@@ -367,10 +372,6 @@ class _Settings:
         self.max_trajectory_tokens = max_trajectory_tokens
         self.failed_reward = failed_reward
         self.tag = tag
-
-    def renderer(self) -> Renderer:
-        return get_renderer(self.renderer_name, tokenizer_utils.get_tokenizer(self.model_name),
-                            model_name=self.model_name)
 
 
 class EpisodeDataset(RLDataset):
@@ -415,14 +416,15 @@ class AgentEnvDatasetBuilder(RLDatasetBuilder):
     ``all`` or an eval of the bundle. ``reward`` is the step id whose score is the reward, needed
     when a task records more than one. ``sandbox`` is where episodes deploy, as ``agent-env run --sandbox`` sets it,
     and ``max_concurrent_episodes`` bounds the runs under way at once. A rollout the cookbook ends itself is scored
-    as it is cut, and given ``failed_reward`` on top."""
+    as it is cut, and given ``failed_reward`` on top. ``renderer`` writes the model's conversations, the model's
+    default (``tinker_cookbook.model_info.get_default_renderer``) unless given."""
 
     bundle: str
     run_name: str
     model_name: str
-    renderer_name: str
     group_size: int
     groups_per_batch: int
+    renderer: Renderer | None = None
     train_split: str = "all"
     test_split: str | None = None
     test_group_size: int = 1
@@ -437,10 +439,13 @@ class AgentEnvDatasetBuilder(RLDatasetBuilder):
     epochs: int = 1
     seed: int = 0
 
+    def get_renderer(self) -> Renderer:
+        return self.renderer or get_default_renderer(self.model_name)
+
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         wanted = [split for split in (self.train_split, self.test_split) if split is not None]
         splits = await asyncio.to_thread(_splits, Path(self.bundle).expanduser(), wanted, self.sandbox)
-        settings = _Settings(model_name=self.model_name, renderer_name=self.renderer_name, sandbox=self.sandbox,
+        settings = _Settings(model_name=self.model_name, renderer=self.get_renderer(), sandbox=self.sandbox,
                              max_turns=self.max_turns, tool_timeout=self.tool_timeout,
                              max_concurrent_episodes=self.max_concurrent_episodes,
                              max_trajectory_tokens=self.max_trajectory_tokens, failed_reward=self.failed_reward,

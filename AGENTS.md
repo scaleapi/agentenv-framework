@@ -268,9 +268,10 @@ Per trainer:
 - `trl.py` (`trl` extra): `AgentEnv(url)` over a server `openenv/` makes, with `dataset` (a row per task) and `factory`
   (TRL's `environment_factory`: a generated class per toolset whose methods are the tools, a background `reset` and an
   owned `get_reward`); `AgentEnv.local(bundle)` serves the bundle in process.
-- `tinker.py` (`tinker` extra, installed into tinker-cookbook's environment): `AgentEnvDatasetBuilder` is `rl.train`'s
-  dataset builder, each rollout an episode played in process on the Episode API rather than through a server, since
-  Tinker samples itself. The turn's tools are rendered by the cookbook's renderer, each sampled message is recorded before
+- `tinker.py` (`tinker` extra, installed into the environment of tinker-cookbook 0.9 or later): `AgentEnvDatasetBuilder`
+  is `rl.train`'s dataset builder, each rollout an episode played in process on the Episode API rather than through a
+  server, since Tinker samples itself. The turn's tools are declared to the builder's tml-renderers `renderer`, the
+  model's default unless given, each sampled message is recorded before
   its calls run, a reply without a call ends the turn, and the reward follows `openenv/reward.py`. A later turn's new
   system prompt comes before its prompt (`next_prompt`), a turn that offers other tools than the first fails its
   rollout, and a task that gives the agent skills is left out. A rollout the cookbook cuts
