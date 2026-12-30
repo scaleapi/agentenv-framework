@@ -38,7 +38,10 @@ import modal
 
 from agent_env.providers.sandbox_providers.modal_sandbox import (
     _MODAL_TAG_KEY,
+    SHARED_BOX_MARK,
+    SHARED_BOX_MARK_TAG,
     SHARED_BOX_TAG,
+    SHARED_BOX_TAG_READ_FAILED_EVENT,
     SHARED_BOXES_ENV,
     UNREAD,
     WALLS_TAG,
@@ -58,8 +61,10 @@ from agent_env.providers.sandbox_providers.modal_sandbox import (
     _terminate_handle,
     _tunnel_url,
     _modal_network_kwargs,
+    _modal_tag_value,
     shared_boxes_enabled,
 )
+from agent_env.providers.sandbox_providers.modal_image_build import fmt_exc
 from agent_env.artifact.artifacts.computer import DISK_BASE_FILE, DISK_FILE, DISK_GUEST_FILE
 from agent_env.attribution import Attribution
 from agent_env.config import get_config
@@ -70,6 +75,7 @@ from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_VM,
     SHARED_BOX_DEFAULT_TIMEOUT_S,
+    ListedSharedBox,
     SandboxNotFoundError,
     SandboxProvider,
 )
@@ -584,6 +590,7 @@ class ModalVmSandboxProvider(SandboxProvider):
         sandbox_tags = _attribution_tags(attribution)
         if shared_box_id is not None:
             sandbox_tags[SHARED_BOX_TAG] = shared_box_id
+            sandbox_tags[SHARED_BOX_MARK_TAG] = SHARED_BOX_MARK
         app_name = self._app_name
         app = await self._get_app(app_name, app_tags)
         client = await self._get_client()
@@ -680,8 +687,34 @@ class ModalVmSandboxProvider(SandboxProvider):
             raise SharedBoxMismatch(sandbox_id, tags.get(SHARED_BOX_TAG), box_id)
         return ModalVmSandbox(sb, await _tunnel_urls(sb), shared_box_id=box_id, walls=tags.get(WALLS_TAG))
 
+    async def list_shared_boxes(self, tags: Optional[dict[str, str]] = None) -> list[ListedSharedBox]:
+        """Every running shared box in this provider's Modal app that carries at least ``tags``, their values written
+        as attribution tag values are: its sandbox id and box id. A box whose tags can't be read is left out and logged, so a caller
+        that ends the boxes its records don't hold never guesses at one; one gone meanwhile is left out. A box made by
+        a framework older than SHARED_BOX_MARK_TAG isn't listed."""
+        client = await self._get_client()
+        app = await self._get_app(self._app_name, _attribution_tags({}))
+        wanted = {key: _modal_tag_value(value) for key, value in (tags or {}).items()}
+        wanted[SHARED_BOX_MARK_TAG] = SHARED_BOX_MARK
+        found = [sb async for sb in modal.Sandbox.list.aio(app_id=app.app_id, tags=wanted, client=client)]
+        boxes = await asyncio.gather(*map(_listed_box, found))
+        return [box for box in boxes if box is not None]
+
     async def terminate_sandbox(self, sandbox_id: str) -> None:
         await _terminate_by_id(await self._get_client(), sandbox_id)
+
+
+async def _listed_box(sb: modal.Sandbox) -> Optional[ListedSharedBox]:
+    try:
+        box_id = (await _read_tags(sb)).get(SHARED_BOX_TAG)
+    except modal.exception.NotFoundError:
+        return None
+    except Exception as e:
+        logger.warning(f"Shared box Modal sandbox {sb.object_id} was left out of the list: its tags couldn't be read: "
+                       f"{fmt_exc(e)}",
+                       extra={"event": SHARED_BOX_TAG_READ_FAILED_EVENT, "modal_sandbox_id": sb.object_id})
+        return None
+    return ListedSharedBox(sb.object_id, box_id) if box_id is not None else None
 
 
 async def _tunnel_urls(sb: modal.Sandbox) -> dict[int, str]:

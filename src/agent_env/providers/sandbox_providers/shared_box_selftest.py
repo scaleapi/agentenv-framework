@@ -63,7 +63,6 @@ SLOTS_UP_S = 180
 PROBE_IMAGE = ("public.ecr.aws/docker/library/python:3.11-slim"
                "@sha256:c20888b6acdd1e63e1c433a185bf3ad162c0288fe484616ce062e0d28add2900")
 _DOOR_DEPENDENCIES = ("httpx==0.28.1", "uvicorn==0.49.0", "websockets==17.2")
-_DOOR_SOURCES = ("__init__.py", "constants.py", "door.py")
 DOOR_IMAGE = "agentenv-walls-probe-door:local"
 _PROBE_SLOTS = (0, 1)
 _PROBER, _PEER = "probe", "web"
@@ -257,8 +256,7 @@ async def _firewall_holds_the_walls(box: VmSandbox, plan: ProbePlan) -> str:
 
 async def _probe_slots_come_up(box: VmSandbox, plan: ProbePlan) -> str:
     files = {f"{_DOOR_CONTEXT}/Dockerfile": _door_dockerfile().encode()}
-    files |= {f"{_DOOR_CONTEXT}/gateway/{name}": (Path(gateway_package.__file__).parent / name).read_bytes()
-              for name in _DOOR_SOURCES}
+    files |= {f"{_DOOR_CONTEXT}/gateway/{name}": data for name, data in door_sources().items()}
     for slot in plan.slots:
         files[slot.layout.compose_file] = slot.compose.encode()
         files[resolv_conf_path(slot.layout)] = slot_resolv_conf(plan.facts.resolv_conf).encode()
@@ -267,6 +265,12 @@ async def _probe_slots_come_up(box: VmSandbox, plan: ProbePlan) -> str:
     up = [f"{slot.layout.compose_command} up -d --quiet-pull" for slot in plan.slots]
     return await _answer(box, "probe_slots_up", "\n".join(
         ["set -eu", f"docker build -q -t {DOOR_IMAGE} {_DOOR_CONTEXT} >/dev/null", *up, "echo up"]))
+
+
+def door_sources() -> dict[str, bytes]:
+    """Every module at the top of this checkout's gateway package, by file name: ``python -m gateway.door`` imports
+    the package's ``__init__`` first, and whatever that imports must be there too."""
+    return {path.name: path.read_bytes() for path in sorted(Path(gateway_package.__file__).parent.glob("*.py"))}
 
 
 def _door_dockerfile() -> str:

@@ -6,6 +6,7 @@ import logging
 import os
 import shlex
 from abc import ABC
+from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 from urllib.parse import urlparse
@@ -34,6 +35,13 @@ logger = logging.getLogger(__name__)
 SANDBOX_MODE_VM = "vm"
 SANDBOX_MODE_CONTAINER = "container"
 SHARED_BOX_DEFAULT_TIMEOUT_S = 2 * 3600
+
+
+@dataclass(frozen=True)
+class ListedSharedBox:
+    """A running shared box as ``list_shared_boxes`` found it: its sandbox and the box id it is tagged as."""
+    sandbox_id: str
+    box_id: str
 
 
 class SandboxProviderTypeError(ConfigError):
@@ -115,6 +123,11 @@ class SandboxProvider(ABC):
 
     async def get_shared_box(self, sandbox_id: str, box_id: str) -> VmSandbox:
         """The handle of shared box ``box_id``, the sandbox ``sandbox_id``, reattached."""
+        raise NotImplementedError(f"{type(self).__name__} does not support shared boxes")
+
+    async def list_shared_boxes(self, tags: Optional[dict[str, str]] = None) -> list[ListedSharedBox]:
+        """Every running shared box this provider made that carries at least ``tags``, for a caller to find boxes its
+        own records don't hold."""
         raise NotImplementedError(f"{type(self).__name__} does not support shared boxes")
 
     async def create_container(
