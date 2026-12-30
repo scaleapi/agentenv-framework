@@ -824,3 +824,19 @@ def test_without_flatten_a_refusal_naming_the_thinking_reaches_the_cli():
     status, _, endpoint = _through_relay([(422, refusal, "application/json")], exercise)
 
     assert status == 422 and len(endpoint.requests) == 1
+
+
+def test_a_refusal_that_wants_the_thinking_on_a_message_reaches_the_cli_and_keeps_it_on_later_calls():
+    refusal = json.dumps({"detail": [{"type": "missing", "loc": ["body", "messages", 1, "assistant", "reasoning_content"],
+                                      "msg": "Field required"}]})
+
+    async def exercise(client, root, endpoint):
+        first = await client.post(f"{root}/v1/chat/completions", json=_HISTORY)
+        later = await client.post(f"{root}/v1/chat/completions", json=_HISTORY)
+        return first.status_code, later.status_code
+
+    (status, later), _, endpoint = _through_relay(
+        [(422, refusal, "application/json"), (200, CLAUDE_STREAM, "text/event-stream")], exercise, flatten=True)
+
+    assert (status, later) == (422, 200) and len(endpoint.requests) == 2
+    assert all(_assistant(request)["reasoning_content"] == "Plan." for request in endpoint.requests)

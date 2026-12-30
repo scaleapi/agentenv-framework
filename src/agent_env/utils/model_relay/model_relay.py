@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -344,9 +345,14 @@ def without_reasoning(body: bytes) -> bytes:
     return json.dumps(call, ensure_ascii=False).encode() if changed else body
 
 
+# How an endpoint says a field is one it doesn't take: Pydantic's (as LiteLLM and the proxy word it) and OpenAI's.
+_UNTAKEN_FIELD = re.compile(rb"extra_forbidden|Extra inputs are not permitted|Unrecognized request argument")
+
+
 def _refuses_reasoning(status: int, refusal: bytes) -> bool:
-    """Whether a refusal is the endpoint's to a ``reasoning_content`` it doesn't take."""
-    return status in (400, 422) and b"reasoning_content" in refusal
+    """Whether a refusal is the endpoint's to a ``reasoning_content`` it doesn't take: one that names the field and says
+    it is not taken, not one that wants it on a message that lacks it."""
+    return status in (400, 422) and b"reasoning_content" in refusal and bool(_UNTAKEN_FIELD.search(refusal))
 
 
 def answer_usage(answer: bytes) -> Usage | None:
