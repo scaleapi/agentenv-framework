@@ -295,22 +295,58 @@ def flattened_body(body: bytes) -> bytes:
     return json.dumps(answer, ensure_ascii=False).encode() if flatten_content(answer) else body
 
 
-async def _flattened_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+async def _flattened_stream(chunks: AsyncIterator[bytes], changed: Callable[[], None]) -> AsyncIterator[bytes]:
     """A stream's bytes with each ``data:`` line flattened (``_flattened_line``), passed on a whole line at a time,
-    as each line ends; what follows the last line ending, at the stream's end."""
+    as each line ends; what follows the last line ending, at the stream's end. ``changed`` is called for each line
+    that was."""
+    def line_of(line: bytes) -> bytes:
+        out = _flattened_line(line)
+        if out is not line:
+            changed()
+        return out
+
     pending = b""
     async for chunk in chunks:
         *lines, pending = (pending + chunk).split(b"\n")
         if lines:
-            yield b"\n".join(_flattened_line(line) for line in lines) + b"\n"
+            yield b"\n".join(line_of(line) for line in lines) + b"\n"
     if pending:
-        yield _flattened_line(pending)
+        yield line_of(pending)
 
 
-async def _flattened_whole(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-    """A JSON answer's bytes, read whole, with its choices flattened (``flattened_body``)."""
+async def _flattened_whole(chunks: AsyncIterator[bytes], changed: Callable[[], None]) -> AsyncIterator[bytes]:
+    """A JSON answer's bytes, read whole, with its choices flattened (``flattened_body``); ``changed`` is called when
+    they were."""
     body = b"".join([chunk async for chunk in chunks])
-    yield flattened_body(body)
+    out = flattened_body(body)
+    if out is not body:
+        changed()
+    yield out
+
+
+def without_reasoning(body: bytes) -> bytes:
+    """A Chat Completions request with ``reasoning_content`` dropped from each assistant message of its history, where
+    a client that read a flattened answer's thinking (``flatten_content``) sends it back and an endpoint that gave the
+    thinking as content parts refuses it as a field it doesn't take; a request with none, or that is not JSON, as it
+    came."""
+    try:
+        call = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body
+    messages = call.get("messages") if isinstance(call, dict) else None
+    if not isinstance(messages, list):
+        return body
+    changed = False
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "assistant" and "reasoning_content" in message:
+            del message["reasoning_content"]
+            changed = True
+    return json.dumps(call, ensure_ascii=False).encode() if changed else body
+
+
+def _refuses_reasoning(status: int, refusal: bytes) -> bool:
+    """Whether a refusal is the endpoint's to a ``reasoning_content`` it doesn't take."""
+    return status in (400, 422) and b"reasoning_content" in refusal
 
 
 def answer_usage(answer: bytes) -> Usage | None:
@@ -353,8 +389,25 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     call's record, as ``describe`` does. ``flatten`` makes each successful Chat Completions answer that gives a
     message's ``content`` as a list of parts, as Mistral's reasoning models do, give it as a string, the text, with
     the thinking in ``reasoning_content`` (``flatten_content``), streamed or whole, for a CLI whose OpenAI-compatible
-    client takes only a string; an answer whose content is a string reaches the CLI as the endpoint sent it."""
+    client takes only a string; an answer whose content is a string reaches the CLI as the endpoint sent it. Such a
+    CLI sends that thinking back as each assistant message's ``reasoning_content``, which those endpoints refuse: once
+    the relay has flattened an answer, it drops the field from each later call (``without_reasoning``), and a call
+    refused for naming it, as the first of a new relay's can be, is sent again without it."""
     token = secrets.token_hex(16)
+    flattened = False
+
+    def saw_flattened() -> None:
+        nonlocal flattened
+        flattened = True
+
+    send_again = resend
+    if flatten:
+        def send_again(status: int, body: bytes, refusal: bytes) -> bytes | None:
+            if _refuses_reasoning(status, refusal) and (stripped := without_reasoning(body)) is not body:
+                saw_flattened()
+                return stripped
+            return resend(status, body, refusal) if resend is not None else None
+
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
             whole = f"{request.match_info['token']}/{request.match_info['path']}"
@@ -394,6 +447,9 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                         logger.warning("model relay refused a call: %s", reason)
                         return web.json_response({"error": {"message": reason, "type": "invalid_request_error"}},
                                                  status=status)
+                chat = call and path.rstrip("/").endswith("/chat/completions")
+                if flatten and chat and flattened:
+                    body = without_reasoning(body)
                 # A GET the endpoint gave no answer to, as when it closed a pooled connection, is asked again: no CLI
                 # retries a catalog read the way it retries a model call, which the relay never sends twice.
                 attempts = _GET_ATTEMPTS if request.method == "GET" else 1
@@ -404,11 +460,11 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                                 request.method, f"{upstream}/{path}", params=request.query, data=body,
                                 headers=outgoing))
                             refusal = None
-                            for _ in range(_RESENDS if call and resend is not None else 0):
+                            for _ in range(_RESENDS if call and send_again is not None else 0):
                                 if answer.status < 400:
                                     break
                                 refusal = await answer.read()
-                                if (again := resend(answer.status, body, refusal)) is None:
+                                if (again := send_again(answer.status, body, refusal)) is None:
                                     break
                                 logger.warning("model relay: the endpoint refused a call (%s); sending it again "
                                                "as its refusal asks", answer.status)
@@ -427,10 +483,10 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                             except (ConnectionResetError, ClientError):
                                 listening = False
                             passing = _chunks(answer, refusal)
-                            if flatten and call and answer.status < 400 and path.rstrip("/").endswith(
-                                    "/chat/completions"):
-                                passing = (_flattened_stream(passing) if answer.content_type == "text/event-stream"
-                                           else _flattened_whole(passing))
+                            if flatten and chat and answer.status < 400:
+                                passing = (_flattened_stream(passing, saw_flattened)
+                                           if answer.content_type == "text/event-stream"
+                                           else _flattened_whole(passing, saw_flattened))
                             async for chunk in passing:
                                 if call:
                                     reader.feed(chunk)

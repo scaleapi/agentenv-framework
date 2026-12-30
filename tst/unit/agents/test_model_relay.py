@@ -754,3 +754,73 @@ def test_flatten_content_appends_thinking_to_reasoning_already_given_and_skips_u
     assert model_relay.flatten_content(chunk) is True
     assert chunk["choices"][0]["delta"] == {"reasoning_content": "abc", "content": "xy"}
     assert model_relay.flatten_content({"choices": [{"delta": {"content": "s"}}]}) is False
+
+
+_HISTORY = {"model": "m", "stream": True, "messages": [
+    {"role": "user", "content": "go"},
+    {"role": "assistant", "content": "Running it.", "reasoning_content": "Plan.", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "a.txt"}]}
+
+
+def _assistant(request):
+    return json.loads(request["body"])["messages"][1]
+
+
+def test_once_an_answer_was_flattened_later_calls_go_without_the_thinking_sent_back():
+    async def exercise(client, root, endpoint):
+        await _chat(client, root)
+        return (await client.post(f"{root}/v1/chat/completions", json=_HISTORY)).status_code
+
+    status, calls, endpoint = _through_relay([(200, MISTRAL_STREAM, "text/event-stream"),
+                                              (200, CLAUDE_STREAM, "text/event-stream")], exercise, flatten=True)
+
+    assert status == 200
+    assert "reasoning_content" not in _assistant(endpoint.requests[1])
+    assert _assistant(endpoint.requests[1])["tool_calls"][0]["id"] == "c1"
+
+
+def test_thinking_sent_back_reaches_an_endpoint_that_never_gave_content_parts():
+    # Models that stream reasoning_content themselves (Kimi, GLM) keep getting it back.
+    async def exercise(client, root, endpoint):
+        await _chat(client, root)
+        return (await client.post(f"{root}/v1/chat/completions", json=_HISTORY)).status_code
+
+    _, _, endpoint = _through_relay([(200, CLAUDE_STREAM, "text/event-stream"),
+                                     (200, CLAUDE_STREAM, "text/event-stream")], exercise, flatten=True)
+
+    assert _assistant(endpoint.requests[1])["reasoning_content"] == "Plan."
+
+
+def test_a_call_refused_for_the_thinking_sent_back_is_sent_again_without_it():
+    refusal = json.dumps({"detail": [{"type": "extra_forbidden",
+                                      "loc": ["body", "messages", 1, "assistant", "reasoning_content"],
+                                      "msg": "Extra inputs are not permitted"}]})
+
+    async def exercise(client, root, endpoint):
+        first = await client.post(f"{root}/v1/chat/completions", json=_HISTORY)
+        later = await client.post(f"{root}/v1/chat/completions", json=_HISTORY)
+        return first.status_code, first.text, later.status_code
+
+    (status, text, later), calls, endpoint = _through_relay(
+        [(422, refusal, "application/json"), (200, MISTRAL_STREAM, "text/event-stream"),
+         (200, CLAUDE_STREAM, "text/event-stream")], exercise, flatten=True)
+
+    assert (status, later) == (200, 200)
+    assert "reasoning_content" in _assistant(endpoint.requests[0])
+    assert "reasoning_content" not in _assistant(endpoint.requests[1])
+    # Learned: the next call goes without it the first time.
+    assert len(endpoint.requests) == 3 and "reasoning_content" not in _assistant(endpoint.requests[2])
+    assert '"reasoning_content": "Plan: "' in text
+    assert len(calls.answered) == 2  # the refused send is not a call of its own
+
+
+def test_without_flatten_a_refusal_naming_the_thinking_reaches_the_cli():
+    refusal = '{"detail": "reasoning_content: Extra inputs are not permitted"}'
+
+    async def exercise(client, root, endpoint):
+        return (await client.post(f"{root}/v1/chat/completions", json=_HISTORY)).status_code
+
+    status, _, endpoint = _through_relay([(422, refusal, "application/json")], exercise)
+
+    assert status == 422 and len(endpoint.requests) == 1
