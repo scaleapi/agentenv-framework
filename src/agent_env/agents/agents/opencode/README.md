@@ -37,7 +37,9 @@ disk:
   other, an open-weights `gpt-oss` included, on chat completions (`@ai-sdk/openai-compatible`), where each call asks
   LiteLLM to drop `tool_choice`, which some providers refuse. LiteLLM's chat completions refuse GPT-6.2's `max`
   effort and drop Claude's signed thinking from the history; on their own APIs both are kept. The provider reaches it through a model relay of the task's own on loopback (`model_relay.py`, shared with other
-  agents), which forwards each call as the endpoint answered it and counts it from the answer's usage: every step, a
+  agents), which forwards each call as the endpoint answered it (on chat completions, an answer whose message content is a
+  list of parts, as Mistral's reasoning models send, is given as a string, its thinking as `reasoning_content`, since
+  `@ai-sdk/openai-compatible` takes only a string) and counts it from the answer's usage: every step, a
   subagent's session's, compaction's, the session title's and an answered retry's. The task's `Usage` is their sum,
   `input_tokens` counting the cache; a call answered without usage is counted in `unreported_calls`, and a refused one
   counts nothing.
