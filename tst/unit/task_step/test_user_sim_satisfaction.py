@@ -15,6 +15,7 @@ import pytest
 from agent_env.a2a_agent import conversation_store
 from agent_env.store import get_config
 from agent_env.task.task import Task
+from agent_env.task_step.context import AgentTurnInfraError
 from agent_env.task_step.registry import _builtin_registry
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.agent import rate_user_satisfaction as rus
@@ -26,7 +27,9 @@ from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
 from tst.unit.task_step.always_on_harness import Fail, Rig
 from tst.unit.task_step.test_deploy_user_sim_agent import DESCRIPTION, HANNAH, _always_on, _Deploy, _rig_context
 from tst.unit.task_step.test_deploy_user_sim_agent import _step as _deploy_step
-from tst.unit.task_step.test_prompt_agent_built_in_user_sim import AGENT, USER, Peers, _context, _step, said, text
+from tst.unit.task_step.test_prompt_agent_built_in_user_sim import (
+    _NATIVE_ONLY, _OFFERS_ATIF, _SIM_DOCUMENT, AGENT, HANG, USER, Peers, _context, _offering, _step, _trajectory_reads,
+    said, text)
 
 pytestmark = pytest.mark.usefixtures("local_stores")
 
@@ -414,13 +417,35 @@ async def test_the_rating_s_user_sim_turns_are_the_step_s_usage(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
-async def test_an_always_on_run_that_ended_on_an_error_is_not_rated(monkeypatch, tmp_path):
-    rig, ctx = await _always_on_run(monkeypatch, tmp_path, agent=lambda n, texts, rig: Fail())
+async def test_an_always_on_run_that_ended_on_an_infrastructure_error_is_not_rated(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=lambda n, texts, rig: Fail(error_type="infra_error"), plugin=us)
+    await rig.arm()
+    ctx = await _rig_context(monkeypatch, rig, persona={"display_name": "Linda Murphy", "description": DESCRIPTION})
+    with pytest.raises(AgentTurnInfraError):
+        await rig.run(_always_on(end_time="P3D"), ctx)
     await _rater().execute(ctx)
     assert rig.user_calls == []
     assert ctx.metadata[SATISFACTION_KEY]["week"] == {"user_sim": "user-sim", "score": None, "reason": None,
                                                       "rated_by": "rate",
-                                                      "skipped": "the run ended on agent_turn_failed"}
+                                                      "skipped": "the run ended on agent_turn_infra_error"}
+
+
+@pytest.mark.asyncio
+async def test_an_always_on_run_its_failed_turns_ended_is_rated_as_any_run(monkeypatch, tmp_path):
+    monkeypatch.setattr(ao, "FAILED_TURNS_IN_A_ROW_MAX", 2)  # the opening wake and the final check-in
+
+    def fails(n, texts, rig):
+        rig.message(f"tried {n}")
+        return Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model")
+
+    rig, ctx = await _always_on_run(monkeypatch, tmp_path, _reply("ok?"), json.dumps(rated(1, "nothing booked", "S2")),
+                                    agent=fails)
+    assert rig.record(ctx)["end_reason"] == "agent_turn_failed"
+
+    await _rater().execute(ctx)
+
+    rating = ctx.metadata[SATISFACTION_KEY]["week"]
+    assert (rating["score"], rating["reason"], rating.get("skipped")) == (1, "nothing booked", None)
 
 
 @pytest.mark.asyncio
@@ -579,3 +604,69 @@ def test_an_always_on_run_the_gate_failed_as_an_error_is_not_rated(record, skipp
     from agent_env.task_step.task_steps.agent import rate_user_satisfaction as rus
 
     assert rus._always_on_session({"user_sim": {"name": "linda"}, **record}).skipped == skipped
+
+
+@pytest.mark.asyncio
+async def test_a_rating_in_a_run_that_prescribes_atif_keeps_its_call_s_copy_as_its_trajectory(monkeypatch):
+    Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("no_reply"), text(json.dumps(rated(4)))]})
+    seen = _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    await _step().execute(ctx)
+
+    await _hannah_rater().execute(ctx)
+
+    rating = ctx.metadata[SATISFACTION_KEY]["talk"]
+    [record] = rating["user_sim_trajectories"]
+    assert rating["user_sim_trajectory_urls"] == [_SIM_DOCUMENT] and seen["native"] == []
+    assert (record["format"], record["atif"]["status"], record["atif"]["task_id"]) == (
+        "atif/1", "valid", seen["copies"][-1])
+    stored = json.loads(get_config().get_object_store().get(rating["object_url"]))
+    assert (stored["user_sim_trajectory_urls"], stored["user_sim_trajectories"]) == (
+        rating["user_sim_trajectory_urls"], rating["user_sim_trajectories"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("extension", "prescribed", "atif"), [
+    (_NATIVE_ONLY, True, ("unavailable", "format_not_offered")), (_OFFERS_ATIF, False, None)],
+    ids=["not_offered", "not_prescribed"])
+async def test_a_rating_whose_copy_isn_t_had_keeps_its_native_trajectory(monkeypatch, extension, prescribed, atif):
+    Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("no_reply"), text(json.dumps(rated(4)))]})
+    seen = _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, extension, prescribed=prescribed)
+    step = _step()
+    await step.execute(ctx)
+
+    await _hannah_rater().execute(ctx)
+
+    rating = ctx.metadata[SATISFACTION_KEY]["talk"]
+    [url], [record] = rating["user_sim_trajectory_urls"], rating["user_sim_trajectories"]
+    assert seen["copies"] == [] and len(seen["native"]) == 2 and url.endswith(".json")
+    # the rating's read goes in the run step's user_sim/ folder, as the run's own user sim turns' did
+    folder = f"/prompt_agent_trajectories/prompt_id={step.prompt_id}/user_sim/"
+    assert len(set(seen["prefixes"])) == 1 and seen["prefixes"][0].endswith(folder) and folder in url
+    assert record["format"] == "shots/1"
+    assert (record["atif"] and (record["atif"]["status"], record["atif"]["reason"])) == atif
+
+
+@pytest.mark.asyncio
+async def test_a_rating_s_copy_still_going_when_the_step_is_cancelled_is_cancelled_with_it(monkeypatch):
+    peers = Peers(monkeypatch, {AGENT: [text("draft one")], USER: [said("no_reply"), text("a solid 4"), HANG]})
+    _trajectory_reads(monkeypatch)
+    ctx = await _offering(monkeypatch, _OFFERS_ATIF, prescribed=True)
+    await _step().execute(ctx)
+    seen = _trajectory_reads(monkeypatch, asyncio.Event())  # the rating's copies never arrive
+    rating = asyncio.ensure_future(_hannah_rater().execute(ctx))
+
+    async def asked_again():  # the malformed answer's copy is going and the retry hangs
+        while len(_user_asks(peers)) < 3:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(asked_again(), 10)
+
+    rating.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await rating
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert len(seen["cancelled"]) == 1 and seen["copies"] == []

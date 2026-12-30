@@ -399,7 +399,7 @@ def test_a_turn_the_sdk_stops_fails_with_its_answer_so_far(stop, code, error):
     assert (result.response, result.error_code, result.error) == ("partial", code, error)
 
 
-@pytest.mark.parametrize("effort, sent", [("low", "low"), ("high", "high"), ("xhigh", "high"), ("max", "high"),
+@pytest.mark.parametrize("effort, sent", [("low", "low"), ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"),
                                           (None, None)])
 def test_the_effort_goes_as_reasoning_effort(effort, sent):
     body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()

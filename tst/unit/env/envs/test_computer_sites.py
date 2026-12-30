@@ -261,6 +261,20 @@ async def test_the_config_holding_the_keys_is_written_over_stdin_into_a_private_
 
 
 @pytest.mark.asyncio
+async def test_a_computers_requests_carry_its_token_to_each_site_that_asks_for_it():
+    sandbox = FakeVm({**_REPORT, "names": ["notes.test", "mail.test"]})
+    asking = _site("mail", "mail.test").model_copy(update={"presents_token": True})
+
+    await sites.route(sandbox, [_site("notes", "notes.test"), asking], user="user", network=None, label="desktop",
+                      os_type="linux", display="x11", token="desktop-token")
+
+    headers = {site["name"]: site["upstream_headers"]
+               for site in json.loads(sandbox.written["/etc/agentenv/sites/config.json"])["sites"]}
+    assert headers == {"notes": {"AgentEnv-Computer": "desktop"},
+                       "mail": {"AgentEnv-Computer": "desktop", "AgentEnv-Role-Token": "desktop-token"}}
+
+
+@pytest.mark.asyncio
 async def test_the_headers_the_gateways_provider_asks_for_go_in_the_private_config_alone(monkeypatch):
     from agent_env.providers.sandbox_providers import sandbox_provider
 

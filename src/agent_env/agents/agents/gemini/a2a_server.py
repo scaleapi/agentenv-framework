@@ -112,7 +112,7 @@ from gemini_kit import (
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -133,6 +133,8 @@ SKILLS_DIR = gemini_home() / "skills"
 INPUTS_DIR = Path(GEMINI_CWD) / "inputs"
 
 _DEFAULT_TIMEOUT_S = 600
+_KEEPALIVE_S = 60
+_STALL_S = 240
 # What agent-env keeps of a failed task's error_message.
 _ERROR_MESSAGE_LIMIT = 1000
 # A snapshot save waits this long for the context's turn to finish before refusing.
@@ -141,9 +143,9 @@ _SNAPSHOT_LOCK_TIMEOUT_S = 0.05
 # gemini-cli / @google/genai has no custom-header hook, so each run's
 # GOOGLE_GEMINI_BASE_URL names this route and the run. It injects
 # x-litellm-customer-id/-tags from the run's own config and forwards to LiteLLM's
-# /gemini passthrough. Responses are buffered (headless `gemini -p` is single-shot):
-# the CLI prints each model call's events once that call returns, so the live
-# trajectory advances per call.
+# /gemini passthrough. A successful answer streams back as it arrives: the CLI gives
+# up on a call that sends nothing for 300 s. The CLI still prints each model call's
+# events once that call returns, so the live trajectory advances per call.
 _LITELLM_PROXY_PATH = "/litellm-gemini"
 _UPSTREAM_ERROR_BODY_LOG_LIMIT = 500
 _LITELLM_PROXY_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -480,6 +482,99 @@ def _chat_call_usage(response: Any) -> dict[str, Any] | None:
 def _answer(uploaded: Uploaded) -> dict[str, Any]:
     """An upload, as agent-env reads it back."""
     return uploaded.model_dump(mode="json")
+
+
+class _RelayedAnswer:
+    """One answer relayed from LiteLLM: ``chunks()`` yields its bytes as they arrive, and ``close()`` records the call
+    in ``calls`` (counted from the whole answer, or refused when it broke off or never finished), stops counting it
+    running and closes the connection, once, whether or not the answer was ever read.
+
+    An answer that breaks off ends the stream rather than raising: the CLI retries a stream that stops without a
+    finish reason, but not a connection the server tears down. The CLI also tears down, without retrying, a body
+    silent for 300 s, which a model writing one long tool call can be. So while LiteLLM is silent between events the
+    CLI gets a bare newline every ``_KEEPALIVE_S``, which its parser skips; a model that never speaks again is cut
+    by LiteLLM's read timeout, and one silent for ``_STALL_S`` inside a half-sent event, where a newline would
+    corrupt it, is ended short."""
+
+    def __init__(self, client: httpx.AsyncClient, upstream: httpx.Response, calls: _Calls | None,
+                 model: str | None) -> None:
+        self._client, self._upstream, self._calls, self._model = client, upstream, calls, model
+        self._received = bytearray()
+        self._ended = False
+        self._closed = False
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        pieces = self._upstream.aiter_bytes()
+        pending: asyncio.Future[bytes] | None = None
+        silent_s = 0.0
+        try:
+            while True:
+                pending = pending or asyncio.ensure_future(anext(pieces))
+                done, _ = await asyncio.wait({pending}, timeout=_KEEPALIVE_S)
+                if not done:
+                    silent_s += _KEEPALIVE_S
+                    if self._between_events():
+                        yield b"\n"
+                    elif silent_s >= _STALL_S:
+                        logger.warning("gemini: upstream went silent mid-event for %ds, ending the answer short so "
+                                       "the CLI retries it event=litellm_upstream_stall", _STALL_S,
+                                       extra={"event": "litellm_upstream_stall", "proxy": "gemini",
+                                              "model": self._model})
+                        return
+                    continue
+                try:
+                    chunk = pending.result()
+                except StopAsyncIteration:
+                    break
+                pending, silent_s = None, 0.0
+                self._received += chunk
+                yield chunk
+            self._ended = True
+        except httpx.HTTPError as e:
+            _log_transport_error("gemini", e)
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            await self.close()
+
+    def _between_events(self) -> bool:
+        return not self._received or self._received.endswith((b"\n\n", b"\r\n\r\n"))
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._calls is not None:
+                self._calls.running -= 1
+                self._calls.record(via="passthrough", model=self._model,
+                                   status=self._upstream.status_code if self._ended else None,
+                                   counts=native_call_usage(bytes(self._received)) if self._ended else None)
+        finally:
+            try:
+                await self._upstream.aclose()
+            finally:
+                await self._client.aclose()
+
+
+class _RelayedAnswerResponse(StreamingResponse):
+    """A relayed answer streamed to the CLI, closed when the response ends however it ends: before its first chunk
+    (closing a generator that never started skips its ``finally``), or when a CLI that hangs up cancels a blocked
+    send rather than the iterator."""
+
+    def __init__(self, answer: _RelayedAnswer, *, status_code: int, headers: dict[str, str]) -> None:
+        super().__init__(answer.chunks(), status_code=status_code, headers=headers)
+        self._answer = answer
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                await self._answer.close()
 
 
 async def _vertex_openai_bridge(
@@ -909,18 +1004,22 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
         route_model = (route.model or "").strip()
         if not is_generate_path(rest):
             return await self._passthrough(request, rest, base, route, None)
+        if not needs_openai_route(route_model):
+            return await self._passthrough(request, rest, base, route, route.calls)
         route.calls.running += 1
         try:
-            if needs_openai_route(route_model):
-                return await _vertex_openai_bridge(rest, request, base, route_model, route.project_id,
-                                                   route.task_id, route.calls)
-            return await self._passthrough(request, rest, base, route, route.calls)
+            return await _vertex_openai_bridge(rest, request, base, route_model, route.project_id,
+                                               route.task_id, route.calls)
         finally:
             route.calls.running -= 1
 
     @staticmethod
     async def _passthrough(request: Request, rest: str, base: str, route: _Route, calls: _Calls | None) -> Response:
-        """Forward a call verbatim to LiteLLM's /gemini route; a generate call is recorded in ``calls``."""
+        """Forward a call verbatim to LiteLLM's /gemini route, a successful answer streamed back as its bytes arrive;
+        a generate call is recorded in ``calls`` once its answer has ended, and counted running until then.
+
+        The CLI gives up on a call that sends nothing for 300 s (gemini-cli's fetch dispatcher), so an answer held
+        here until it was whole failed every call the model took longer than that to finish, and with it the turn."""
         fwd_headers = _upstream_headers(
             {k: v for k, v in request.headers.items() if k.lower() not in _PROXY_DROP_REQ_HEADERS},
             route.project_id, route.task_id,
@@ -928,24 +1027,76 @@ class GeminiAgent(DurableSessionRefs, AgentEnvAgent):
         body, textualized = _textualize_mislabeled_media(await request.body())
         if textualized:
             logger.info("gemini: sent %d tool files whose bytes aren't their declared type as text", textualized)
-        status = None
-        try:
-            async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S) as client:
-                async with client.stream(request.method, f"{base}/gemini/{rest}", params=request.query_params,
-                                         headers=fwd_headers, content=body) as upstream:
-                    status = upstream.status_code
-                    await upstream.aread()
-        except httpx.HTTPError as e:
-            if calls is not None:
-                calls.record(via="passthrough", model=call_model(rest), status=status, counts=None)
-            raise HTTPException(status_code=502, detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
-        if upstream.status_code >= 400:
-            _log_upstream_error("gemini", upstream)
+        model = call_model(rest)
+        client: httpx.AsyncClient | None = None
+        streaming = False
         if calls is not None:
-            calls.record(via="passthrough", model=call_model(rest), status=status,
-                         counts=native_call_usage(upstream.content) if status < 400 else None)
-        resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
-        return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+            calls.running += 1
+        try:
+            client = httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT_S)
+            try:
+                upstream = await client.send(
+                    client.build_request(request.method, f"{base}/gemini/{rest}", params=request.query_params,
+                                         headers=fwd_headers, content=body),
+                    stream=True,
+                )
+            except httpx.HTTPError as e:
+                if calls is not None:
+                    calls.record(via="passthrough", model=model, status=None, counts=None)
+                raise HTTPException(status_code=502,
+                                    detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+            if upstream.status_code >= 400:
+                try:
+                    await upstream.aread()
+                except httpx.HTTPError as e:
+                    if calls is not None:
+                        calls.record(via="passthrough", model=model, status=None, counts=None)
+                    raise HTTPException(status_code=502,
+                                        detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+                finally:
+                    await upstream.aclose()
+                _log_upstream_error("gemini", upstream)
+                unsigned = _rejected_signature(upstream) and _skip_thought_signatures(body)
+                if unsigned:
+                    logger.warning("gemini: Google rejected a thought signature; resending with %d signatures "
+                                   "replaced by %s", unsigned[1], _SKIP_THOUGHT_SIGNATURE)
+                    try:
+                        upstream = await client.send(
+                            client.build_request(request.method, f"{base}/gemini/{rest}",
+                                                 params=request.query_params, headers=fwd_headers,
+                                                 content=unsigned[0]),
+                            stream=True,
+                        )
+                    except httpx.HTTPError as e:
+                        if calls is not None:
+                            calls.record(via="passthrough", model=model, status=None, counts=None)
+                        raise HTTPException(status_code=502,
+                                            detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+            resp_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _PROXY_DROP_RESP_HEADERS}
+            if upstream.status_code >= 400:
+                if not upstream.is_closed:
+                    try:
+                        await upstream.aread()
+                    except httpx.HTTPError as e:
+                        if calls is not None:
+                            calls.record(via="passthrough", model=model, status=None, counts=None)
+                        raise HTTPException(status_code=502,
+                                            detail=f"gemini upstream request failed: {_log_transport_error('gemini', e)}")
+                    finally:
+                        await upstream.aclose()
+                    _log_upstream_error("gemini", upstream)
+                if calls is not None:
+                    calls.record(via="passthrough", model=model, status=upstream.status_code, counts=None)
+                return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+            streaming = True
+            return _RelayedAnswerResponse(_RelayedAnswer(client, upstream, calls, model),
+                                          status_code=upstream.status_code, headers=resp_headers)
+        finally:
+            if not streaming:
+                if calls is not None:
+                    calls.running -= 1
+                if client is not None:
+                    await client.aclose()
 
 
 class GeminiChangelogAgent(GeminiAgent):
@@ -1067,6 +1218,37 @@ _MEDIA_MAGIC = {
     "image/gif": lambda raw: raw.startswith((b"GIF87a", b"GIF89a")),
     "image/webp": lambda raw: raw.startswith(b"RIFF") and raw[8:12] == b"WEBP",
 }
+
+
+# Google's documented stand-in for a thought signature, which its validator accepts in place of one.
+_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_SIGNATURE_KEYS = ("thoughtSignature", "thought_signature")
+
+
+def _rejected_signature(upstream: httpx.Response) -> bool:
+    """Whether Google refused the call over a thought signature it could not validate: Gemini answers
+    400 INVALID_THOUGHT_SIGNATURE ("Corrupted thought signature") and the CLI ends the turn on it."""
+    return upstream.status_code == 400 and b"INVALID_THOUGHT_SIGNATURE" in upstream.content
+
+
+def _skip_thought_signatures(body: bytes) -> tuple[bytes, int] | None:
+    """The request body with every thought signature in its history replaced by Google's stand-in, and how many
+    were; None when it has none or isn't a JSON object. The model loses its earlier reasoning, not the turn."""
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(request, dict):
+        return None
+    replaced = 0
+    for content in request.get("contents") or []:
+        parts = content.get("parts") if isinstance(content, dict) else None
+        for part in parts if isinstance(parts, list) else []:
+            for key in _SIGNATURE_KEYS:
+                if isinstance(part, dict) and part.get(key) and part[key] != _SKIP_THOUGHT_SIGNATURE:
+                    part[key] = _SKIP_THOUGHT_SIGNATURE
+                    replaced += 1
+    return (json.dumps(request).encode(), replaced) if replaced else None
 
 
 def _textualize_mislabeled_media(body: bytes) -> tuple[bytes, int]:

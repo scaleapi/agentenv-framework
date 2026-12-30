@@ -100,7 +100,8 @@ def test_an_episode_is_played_over_openenvs_websocket_and_the_session_closing_te
 
 
 @pytest.mark.parametrize(("reward", "message"), [
-    (None, "records a score at each of replies, again; name the one that is its reward with reward=<step id>"),
+    (None, "records a score at each of replies, again; name its headline in headline_verifiers, or pass "
+           "reward=<step id>"),
     ("nope", "records no score at step 'nope'; it records them at ['replies', 'again']"),
 ])
 def test_a_reward_that_cant_score_every_task_is_refused(bundles, reward, message):

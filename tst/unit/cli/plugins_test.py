@@ -355,6 +355,7 @@ def test_bare_install_core_commands_unchanged():
         "plugin",
         "run",
         "task",
+        "trajectory",
         "up",
     ]
 

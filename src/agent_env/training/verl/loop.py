@@ -3,7 +3,7 @@
 ``multi_turn.format``'s parser and adds their answers to the context, with the row's tools in place of verl's own: each
 call is a call to the tool on the row's episode, the model's last reply ends the turn it left open, and the episode's
 reward is the rollout's ``reward_score``, so verl's reward function isn't called. CI checks it on verl 0.9.1 and
-main."""
+main, which keeps the tools under ``verl.experimental.agent_loop.tools`` where 0.9 had them in ``verl.tools``."""
 
 from __future__ import annotations
 
@@ -15,15 +15,21 @@ from typing import Any
 try:
     from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
     from verl.experimental.agent_loop.tool_agent_loop import ToolAgentLoop
-    from verl.tools.function_tool import FunctionTool
-    from verl.tools.schemas import OpenAIFunctionToolSchema
+    try:
+        from verl.experimental.agent_loop.tools.function_tool import FunctionTool
+        from verl.experimental.agent_loop.tools.schemas import OpenAIFunctionToolSchema
+    except ModuleNotFoundError as moved:
+        if moved.name is None or not moved.name.startswith("verl.experimental.agent_loop.tools"):
+            raise
+        from verl.tools.function_tool import FunctionTool
+        from verl.tools.schemas import OpenAIFunctionToolSchema
 except ModuleNotFoundError as exc:
     if exc.name is None or exc.name.split(".")[0] != "verl":
         raise
     raise ImportError("agent_env.training.verl.loop runs in verl's agent loop workers: install "
                       "'agentenv-framework[verl]' into verl's environment") from exc
 
-from agent_env.training._openenv import Rollout, Session, Shared, attempt_numbers, token_in
+from agent_env.training._openenv import FIRST_TURN_TOOLS, Rollout, Session, Shared, attempt_numbers, exactly, token_in
 
 logger = logging.getLogger(__name__)
 #: The tools whose answers verl was seen to cut, each warned of once a process.
@@ -82,7 +88,8 @@ class AgentEnvAgentLoop(ToolAgentLoop):
         row = self._row = kwargs["extra_info"]
         schemas = json.loads(row["tools"])
         shared = Shared(self._url, frozenset(schema["function"]["name"] for schema in schemas), self._tool_timeout,
-                        self._reset_timeout, patience=self._reset_timeout, waits_for_server=True, token=self._token)
+                        self._reset_timeout, patience=self._reset_timeout, waits_for_server=True, token=self._token,
+                        exactly=exactly(row.get(FIRST_TURN_TOOLS)))
         for attempt in attempt_numbers(self._attempts, self._reset_timeout):
             session = _Session(shared)
             try:

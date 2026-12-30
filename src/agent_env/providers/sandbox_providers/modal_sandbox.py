@@ -6,6 +6,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import enum
 import functools
 import hashlib
 import logging
@@ -19,7 +20,8 @@ import modal
 
 from agent_env.attribution import PIPELINE_STEP_KEY, RUN_ID_KEY, Attribution
 from agent_env.config import get_config
-from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, Sandbox
+from agent_env.providers.sandbox_providers.images import asked
+from agent_env.providers.sandbox_providers.sandbox import NetworkMode, NetworkPolicy, RanImage, Sandbox
 from agent_env.providers.sandbox_providers.sandbox_provider import (
     SANDBOX_MODE_CONTAINER,
     Accepts,
@@ -30,6 +32,7 @@ from agent_env.providers.sandbox_providers.modal_image_build import context_imag
 
 if TYPE_CHECKING:
     from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
+    from agent_env.providers.sandbox_providers.modal_vm_sandbox import ModalVmSandbox
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,13 @@ DEFAULT_APP_NAME = "agent-env"
 # base name instead of the shared default. Resolved per-construction, so it's read
 # from the env at deploy time, not import time.
 MODAL_APP_NAME_ENV_VAR = "AGENT_ENV_MODAL_APP_NAME"
+
+# An env whose container env sets this to "1" gets a Modal OIDC identity token (MODAL_IDENTITY_TOKEN, refreshed in the
+# file at MODAL_IDENTITY_TOKEN_FILE), which it exchanges for short-lived cloud credentials (an AWS role trusting
+# oidc.modal.com, for instance) instead of holding long-lived keys. Only a provider configured with
+# oidc_identity_token = true issues one: cloud roles trust a token by its workspace, so tokens are issued only from a
+# provider whose workspace is reserved for the envs those roles serve. Sandboxes get no token unless they ask for one.
+OIDC_IDENTITY_TOKEN_ENV_VAR = "AGENT_ENV_OIDC_IDENTITY_TOKEN"
 
 # Public: out-of-tree Modal providers (a GPU one, for instance) import it too.
 ECR_READER_SECRET_KEYS = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
@@ -95,12 +105,162 @@ def _tunnel_url(t) -> str:
     return f"https://{t.host}" + (f":{t.port}" if t.port != 443 else "")
 
 
-async def _terminate_by_id(client, sandbox_id: str) -> None:
+#: The Modal sandbox tag that marks a VM as a shared box, several tasks' slots on one VM; its value is the box's id.
+SHARED_BOX_TAG = "agent_env_shared_box"
+SHARED_BOX_TAG_READ_FAILED_EVENT = "agent_env.modal_shared_box_tag_read_failed"
+#: The Modal sandbox tag that says a shared box's walls between its slots passed their self-test; its value is the
+#: WALLS_VERSION they passed. Only ``modal_vm_sandbox._mark_walls_verified`` writes it.
+WALLS_TAG = "agent_env_walls"
+WALLS_VERSION = "walls-v1"
+_TAG_READ_ATTEMPTS, _TAG_READ_BACKOFF_SECONDS = 3, 1.0
+#: Set to 1 on every process that creates a shared box or may terminate or reattach to one. Unset, no shared box can
+#: be created and no handle reads its tags to ask whether it is one, so a terminate is unconditional as it was before
+#: shared boxes, and a Modal tag-API failure can't stop an ordinary sandbox from ending. Every process of a deployment
+#: must have it set before any of them creates a shared box, or one without it could end a box's every slot.
+SHARED_BOXES_ENV = "AGENT_ENV_SHARED_BOXES"
+
+
+def shared_boxes_enabled() -> bool:
+    return os.environ.get(SHARED_BOXES_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+class _Unread(enum.Enum):
+    UNREAD = "unread"
+
+
+#: A handle's ``shared_box_id`` before its tags are read: one this process reattached to by id.
+UNREAD = _Unread.UNREAD
+SharedBox = Optional[str] | _Unread
+
+
+class SharedBoxTerminateRefused(Exception):
+    """A terminate that would have ended a shared box, or a ``terminate_shared_box`` naming a box the sandbox isn't;
+    the sandbox was left running."""
+
+    def __init__(self, sandbox_id: str, box_id: Optional[str], ending_box: Optional[str] = None):
+        self.sandbox_id, self.box_id = sandbox_id, box_id
+        if ending_box is None:
+            why = f"is shared box {box_id!r}, which only terminate_shared_box ends"
+        else:
+            why = f"is {f'shared box {box_id!r}' if box_id else 'no shared box'}, not shared box {ending_box!r}"
+        super().__init__(f"Modal sandbox {sandbox_id} {why}; it was not terminated")
+
+
+class SharedBoxMismatch(LookupError):
+    """A sandbox reached as shared box ``expected`` is tagged as another box, or as none."""
+
+    def __init__(self, sandbox_id: str, box_id: Optional[str], expected: str):
+        self.sandbox_id, self.box_id, self.expected = sandbox_id, box_id, expected
+        found = f"shared box {box_id!r}" if box_id else "no shared box"
+        super().__init__(f"Modal sandbox {sandbox_id} is {found}, not shared box {expected!r}")
+
+
+async def _read_tags(sb: modal.Sandbox) -> dict[str, str]:
+    """``sb``'s tags, the read retried; one that keeps failing raises, and NotFoundError raises at once."""
+    attempt = 1
+    while True:
+        try:
+            return dict(await sb.get_tags.aio())
+        except modal.exception.NotFoundError:
+            raise
+        except Exception:
+            if attempt == _TAG_READ_ATTEMPTS:
+                raise
+        await asyncio.sleep(_TAG_READ_BACKOFF_SECONDS * 2 ** (attempt - 1))
+        attempt += 1
+
+
+async def _has_exited(sb: modal.Sandbox) -> bool:
+    with contextlib.suppress(Exception):
+        return await sb.poll.aio() is not None
+    return False
+
+
+async def _is_shared_box(handle: ModalSandbox | ModalVmSandbox) -> bool:
+    """Whether a handle's sandbox is a shared box, its tags read once if the handle hasn't; a read that fails raises.
+    With shared boxes off, an unread handle is no shared box and nothing is read."""
+    if handle.shared_box_id is UNREAD and not shared_boxes_enabled():
+        handle.shared_box_id = None
+    if handle.shared_box_id is UNREAD:
+        handle.shared_box_id = (await _read_tags(handle._sb)).get(SHARED_BOX_TAG)
+    return handle.shared_box_id is not None
+
+
+async def _terminate(sb: modal.Sandbox, box: SharedBox, *, ending_box: Optional[str] = None) -> None:
+    """Terminate ``sb`` when it is the shared box ``ending_box``, or, with none, when it is no shared box; else raise
+    SharedBoxTerminateRefused. Every Modal terminate goes through here but the cleanup of a create that failed, whose
+    sandbox holds no slots yet. ``box`` is what the caller knows of ``sb``; UNREAD reads its tags, and one gone already
+    counts as terminated, as does one whose tags can't be read but which has exited. Tags that can't be read on a
+    sandbox still running leave it running and raise. With shared boxes off, a terminate that ends no box reads
+    nothing and terminates."""
+    if box is UNREAD and ending_box is None and not shared_boxes_enabled():
+        box = None
+    if box is UNREAD:
+        try:
+            box = (await _read_tags(sb)).get(SHARED_BOX_TAG)
+        except modal.exception.NotFoundError:
+            logger.info("Modal sandbox %s was already gone at terminate", sb.object_id)
+            return
+        except Exception as e:
+            if await _has_exited(sb):
+                logger.info("Modal sandbox %s had already exited at terminate", sb.object_id)
+                return
+            logger.warning(f"Modal sandbox {sb.object_id} was not terminated: its tags, which say whether it's a "
+                           f"shared box, couldn't be read: {fmt_exc(e)}",
+                           extra={"event": SHARED_BOX_TAG_READ_FAILED_EVENT, "modal_sandbox_id": sb.object_id})
+            raise
+    if box != ending_box:
+        raise SharedBoxTerminateRefused(sb.object_id, box, ending_box)
+    await sb.terminate.aio()
+
+
+async def _terminate_by_id(client, sandbox_id: str, *, ending_box: Optional[str] = None) -> None:
     try:
         sb = await modal.Sandbox.from_id.aio(sandbox_id, client=client)
-        await sb.terminate.aio()
+        await _terminate(sb, UNREAD, ending_box=ending_box)
     except modal.exception.NotFoundError:
         logger.info("Modal sandbox %s was already gone at terminate", sandbox_id)
+
+
+async def _terminate_handle(handle: ModalSandbox | ModalVmSandbox) -> None:
+    """Terminate a handle's sandbox through ``_terminate``, keeping the shared box a refusal found on the handle."""
+    try:
+        await _terminate(handle._sb, handle.shared_box_id)
+    except SharedBoxTerminateRefused as refused:
+        handle.shared_box_id = refused.box_id
+        raise
+
+
+def _host_within(host: str, ceiling: str) -> bool:
+    """Whether every name ``host`` admits is also admitted by ``ceiling``: equal names, or a ``*.suffix`` ceiling and a
+    host (or ``*.`` pattern) under that suffix."""
+    host, ceiling = host.lower(), ceiling.lower()
+    if ceiling.startswith("*."):
+        return host.endswith(ceiling[1:])
+    return host == ceiling
+
+
+def _cidr_within(cidr: str, ceiling: str) -> bool:
+    import ipaddress
+
+    inner, outer = ipaddress.ip_network(cidr, strict=False), ipaddress.ip_network(ceiling, strict=False)
+    return inner.version == outer.version and inner.subnet_of(outer)
+
+
+def _within_ceiling(requested: NetworkPolicy, ceiling: NetworkPolicy) -> NetworkPolicy:
+    """The egress a sandbox gets under a provider's ceiling: the ceiling when the deploy asks for no limit, otherwise
+    the destinations the deploy asks for that the ceiling also allows. Never more than either; what the ceiling
+    forbids is dropped (and logged), so a narrower request stays narrow."""
+    if not ceiling.restricts_egress:
+        return requested
+    if not requested.restricts_egress:
+        return ceiling
+    hosts = tuple(h for h in requested.allow_hosts if any(_host_within(h, c) for c in ceiling.allow_hosts))
+    cidrs = tuple(c for c in requested.allow_cidrs if any(_cidr_within(c, x) for x in ceiling.allow_cidrs))
+    dropped = [h for h in requested.allow_hosts if h not in hosts] + [c for c in requested.allow_cidrs if c not in cidrs]
+    if dropped:
+        logger.warning(f"egress outside the provider's network policy dropped: {dropped}")
+    return NetworkPolicy(mode=NetworkMode.ALLOWLIST, allow_hosts=hosts, allow_cidrs=cidrs)
 
 
 def _modal_network_kwargs(policy: NetworkPolicy) -> dict:
@@ -179,6 +339,12 @@ class _ModalStreamAdapter:
     async def read(self) -> bytes:
         return await self._stream.read.aio()
 
+    async def __aiter__(self):
+        # Chunks as Modal delivers them, so a caller can stream a large output (collect_artifacts
+        # decoding a multi-GB file) instead of holding all of it in worker memory.
+        async for chunk in self._stream:
+            yield chunk
+
 
 class _ModalProcessAdapter:
     def __init__(self, process):
@@ -194,8 +360,9 @@ class ModalSandbox(Sandbox):
     type = "modal"
 
     def __init__(self, sb: modal.Sandbox, tunnel_urls: dict[int, str], i6pn_address: Optional[str] = None,
-                 network_policy: NetworkPolicy | None = None):
+                 network_policy: NetworkPolicy | None = None, shared_box_id: SharedBox = UNREAD):
         self._sb = sb
+        self.shared_box_id = shared_box_id
         self.sandbox_id = sb.object_id
         self.tunnel_urls = tunnel_urls
         self.i6pn_address = i6pn_address
@@ -210,7 +377,10 @@ class ModalSandbox(Sandbox):
         return f"[{self.i6pn_address}]" if self.i6pn_address else None
 
     async def terminate(self) -> None:
-        await self._sb.terminate.aio()
+        await _terminate_handle(self)
+
+    async def is_shared_box(self) -> bool:
+        return await _is_shared_box(self)
 
     async def exit_status(self) -> Optional[int]:
         return await self._sb.poll.aio()
@@ -303,10 +473,33 @@ class ModalSandboxProvider(SandboxProvider):
         gpu: Optional[str] = None,
         ecr_pull_secret_name: Optional[str] = None,
         environment_name: Optional[str] = None,
+        idle_timeout: Optional[int] = None,
+        sandbox_type: Optional[str] = None,
+        token_id: Optional[str] = None,
+        token_secret: Optional[str] = None,
+        oidc_identity_token: bool = False,
+        network_policy: Optional[dict] = None,
     ):
+        """``sandbox_type``, ``token_id``/``token_secret`` (``env:``/``secret:`` references) and ``oidc_identity_token``
+        let a second ``[sandbox.providers.<name>]`` table run sandboxes in another Modal workspace, e.g. one reserved
+        for a restricted dataset, whose envs may request identity tokens. Without them the provider is the default
+        ``modal`` one: the deployment's Modal credentials, and no identity tokens. ``network_policy`` (a NetworkPolicy
+        dict, e.g. ``{"mode": "allowlist", "allow_hosts": [...]}``) is a ceiling on every sandbox the provider makes: a
+        deploy gets its own narrower policy, or the ceiling when it asks for none."""
         self._app_name = _resolve_app_base_name(app_name)
+        if sandbox_type and sandbox_type != self._sandbox_cls.type:
+            # The registry requires a sandbox's .type to equal its provider's config key.
+            self._sandbox_cls = type(f"{self._sandbox_cls.__name__}[{sandbox_type}]", (self._sandbox_cls,), {"type": sandbox_type})
+        if (token_id is None) != (token_secret is None):
+            raise ValueError("set both token_id and token_secret, or neither")
+        self._credential_refs = (token_id, token_secret) if token_id is not None else None
+        self._oidc_identity_token = oidc_identity_token
+        # A ceiling on every sandbox's egress, whatever a deploy asks for: a provider whose sandboxes hold credentials
+        # to restricted data (oidc_identity_token) pins where they may connect. A narrower deploy policy stays narrower.
+        self._enforced_policy = NetworkPolicy.from_dict(network_policy) if network_policy else None
         self._ecr_pull_secret_name = ecr_pull_secret_name
         self._environment_name = environment_name
+        self._idle_timeout = idle_timeout
         self._client: Optional[modal.Client] = None
         # GPU sandboxes use the V1 backend, which supports Docker in gVisor but not i6pn.
         self._gpu = gpu
@@ -322,7 +515,10 @@ class ModalSandboxProvider(SandboxProvider):
     async def _get_client(self) -> modal.Client:
         if self._client is None:
             from agent_env.config import get_config
-            token_id, token_secret = get_config().get_modal_credentials()
+            if self._credential_refs is not None:
+                token_id, token_secret = (get_config().resolve_reference(ref) for ref in self._credential_refs)
+            else:
+                token_id, token_secret = get_config().get_modal_credentials()
             self._client = await modal.Client.from_credentials.aio(token_id, token_secret)
             self._token_id = token_id
         return self._client
@@ -397,6 +593,8 @@ class ModalSandboxProvider(SandboxProvider):
                 "(modal.Sandbox.create) has no i6pn parameter."
             )
         effective = self.effective_network_policy(network_policy)
+        if self._enforced_policy is not None:
+            effective = _within_ceiling(effective, self._enforced_policy)
         attribution = dict(attribution or {})
 
         # Modal bills by App tags, and the one shared App is tagged once, so it carries only the
@@ -406,16 +604,17 @@ class ModalSandboxProvider(SandboxProvider):
         app_name = self._app_name
         app = await self._get_app(app_name, app_tags)
 
-        built_id = None
+        built_id, pulled = None, self._pinned.get(image_name, image_name)
         if (prepared := self._context_images.get(image_name)) is not None:
             image, built_id = await self._context_image(prepared)
         else:
-            image = await self._registry_image(self._pinned.get(image_name, image_name))
+            image = await self._registry_image(pulled)
+        booted_id = built_id
 
         logger.info(
             f"Creating Modal sandbox from image {image_name} "
             f"(app={app_name}, tags={app_tags}, sandbox_tags={sandbox_tags}, port={port}, "
-            f"cpu={cpu}, memory={memory}MB, "
+            f"cpu={cpu}, memory={memory}MB, idle_timeout={self._idle_timeout}, "
             f"gpu={self._gpu}, i6pn={i6pn}, region={region}, expose_externally={expose_externally})"
         )
         client = await self._get_client()
@@ -429,7 +628,7 @@ class ModalSandboxProvider(SandboxProvider):
 
         # Private networking requires the experimental factory; other calls use the public API.
         create_kwargs = dict(
-            app=app, cpu=cpu, memory=memory, timeout=timeout,
+            app=app, cpu=cpu, memory=memory, timeout=timeout, idle_timeout=self._idle_timeout,
             env=env or {}, client=client, **port_kwargs,
             tags=sandbox_tags or None,
             readiness_probe=modal.Probe.with_exec("true"),
@@ -437,6 +636,13 @@ class ModalSandboxProvider(SandboxProvider):
         )
         if region is not None:
             create_kwargs["region"] = region
+        if (env or {}).get(OIDC_IDENTITY_TOKEN_ENV_VAR) == "1":
+            if not self._oidc_identity_token:
+                raise ValueError(
+                    f"{OIDC_IDENTITY_TOKEN_ENV_VAR}=1 asks for a Modal identity token, which only a sandbox provider "
+                    "configured with oidc_identity_token = true issues"
+                )
+            create_kwargs["include_oidc_identity_token"] = True
 
         async def create(image: modal.Image) -> modal.Sandbox:
             if self._gpu:
@@ -454,13 +660,14 @@ class ModalSandboxProvider(SandboxProvider):
             return await modal.Sandbox.create.aio(*(command or []), image=image, **create_kwargs)
 
         async def create_rebuilding_once() -> modal.Sandbox:
+            nonlocal booted_id
             try:
                 return await create(image)
             except modal.exception.NotFoundError:
                 if built_id is None:
                     raise
                 # Modal no longer holds the image this process built from the context, so it's built again, once.
-                rebuilt, _ = await self._context_image(prepared, stale=built_id)
+                rebuilt, booted_id = await self._context_image(prepared, stale=built_id)
                 return await create(rebuilt)
 
         # Modal may create the sandbox even when this create is cancelled, so the request runs on, and what it creates
@@ -511,7 +718,9 @@ class ModalSandboxProvider(SandboxProvider):
                 tunnel_urls,
                 i6pn_address=i6pn_address,
                 network_policy=effective,
+                shared_box_id=None,
             )
+            sandbox.booted_image = RanImage(image_name, booted_id, sandbox.type) if booted_id else asked(pulled)
             if vnc_port in tunnel_urls:
                 sandbox.vnc_url = f"{tunnel_urls[vnc_port]}/vnc.html"
                 logger.info(f"Modal sandbox vnc_url: {sandbox.vnc_url}")
@@ -589,6 +798,11 @@ def _attribution_tags(attribution: Attribution) -> dict[str, str]:
             continue
         if not _MODAL_TAG_KEY.fullmatch(key):
             raise ValueError(f"attribution key {key!r} can't be a Modal tag: use 1-63 of a-z A-Z 0-9 . _ -")
+        if key == SHARED_BOX_TAG:
+            raise ValueError(f"attribution key {key!r} is the tag that marks a shared box; only create_shared_box sets it")
+        if key == WALLS_TAG:
+            raise ValueError(f"attribution key {key!r} is the tag that says a shared box's walls passed their "
+                             "self-test; only that self-test sets it")
         tags[key] = _modal_tag_value(value)
     return tags
 

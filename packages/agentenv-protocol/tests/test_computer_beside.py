@@ -29,7 +29,7 @@ from agentenv_protocol.computer.dataplane import RECORDINGS_DIR  # noqa: E402
 from agentenv_protocol.computer.manifest import ManifestSegment  # noqa: E402
 from agentenv_protocol.computer.platform import Platform  # noqa: E402
 
-ANDROID = Platform(os="android", arch="amd64", display="none")
+ANDROID = Platform(os="android", arch="amd64", display="surfaceflinger")
 FAKE_ADB = Path(__file__).with_name("fake_adb.py")
 
 

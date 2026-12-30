@@ -7,6 +7,7 @@ from .constants import (
     AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY,
     AGENT_ENV_ROLE_HEADER,
     AGENT_ENV_ROLE_META_KEY,
+    AGENT_ENV_ROLE_TOKEN_HEADER,
     AGENT_ENV_SESSION_META_KEY,
     DEFAULT_ROLE,
     GATEWAY_TRAJECTORY_FILE,
@@ -15,6 +16,7 @@ from .constants import (
     WILDCARD,
     GatewayMode,
 )
+from .role_tokens import role_token
 
 AGENT_ENV_GATEWAY_MCP_PORT = 18765 # Reserved port for MCP gateway communications
 
@@ -46,6 +48,7 @@ __all__ = [
     "AGENT_ENV_HIDDEN_BY_DEFAULT_META_KEY",
     "AGENT_ENV_ROLE_HEADER",
     "AGENT_ENV_ROLE_META_KEY",
+    "AGENT_ENV_ROLE_TOKEN_HEADER",
     "AGENT_ENV_SESSION_META_KEY",
     "DEFAULT_ROLE",
     "ExternalChild",
@@ -55,4 +58,5 @@ __all__ = [
     "TOOL_DISABLE_ACTION",
     "TOOL_ENABLE_ACTION",
     "WILDCARD",
+    "role_token",
 ]

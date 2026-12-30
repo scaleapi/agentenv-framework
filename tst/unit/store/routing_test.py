@@ -401,6 +401,9 @@ def test_an_local_run_writes_its_objects_locally_and_reads_by_url(object_stores,
         with pytest.raises(LocalRunWriteError):
             store.signed_put_url("s3://bucket/k")
         with pytest.raises(LocalRunWriteError):
+            store.start_multipart_upload("s3://bucket/k")
+        assert store.start_multipart_upload(local.object_url("big.zip")) is None
+        with pytest.raises(LocalRunWriteError):
             get_config().get_object_store_for("rocket")
     assert configured.list("") == ["shared/data.json"]
 

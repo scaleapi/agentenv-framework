@@ -1,0 +1,802 @@
+{
+ "plan": [
+  {
+   "task_id": "qa-01",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-02",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-03",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-04",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-05",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-06",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-07",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-08",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-09",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-10",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-11",
+   "task_version": 1,
+   "grades": {
+    "correct": true,
+    "style": true
+   },
+   "headline_verifiers": null
+  },
+  {
+   "task_id": "qa-12",
+   "task_version": 1,
+   "grades": {
+    "correct": true
+   },
+   "headline_verifiers": null
+  }
+ ],
+ "runs": [
+  {
+   "task_id": "qa-01",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.75,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-01-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-01",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.57,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-01-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-02",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.95,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-02-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-02",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.94,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-02-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-03",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.5,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-03-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-03",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "failed",
+     "score": null,
+     "passed": false,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-03-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-04",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.93,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-04-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-04",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.47,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-04-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-05",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.55,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-05-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-05",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.69,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-05-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-06",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.85,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-06-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-06",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.45,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-06-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-07",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.84,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-07-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-07",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.72,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-07-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-08",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.85,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-08-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-08",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.76,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-08-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-09",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.96,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-09-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-09",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.91,
+     "passed": true,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-09-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-10",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.56,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-10-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-10",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.69,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-10-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-11",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.44,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-11-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-11",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    },
+    "style": {
+     "status": "graded",
+     "score": 0.49,
+     "passed": false,
+     "min_passing_score": 0.8
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-11-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-12",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-qa-12-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "qa-12",
+   "task_version": 1,
+   "state": "graded",
+   "grades": {
+    "correct": {
+     "status": "graded",
+     "score": 0.0,
+     "passed": false,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": null,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-qa-12-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  }
+ ],
+ "options": {
+  "grade": null,
+  "min_passing_score": null,
+  "view": false
+ }
+}

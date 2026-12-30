@@ -43,19 +43,20 @@ async def test_the_rules_go_in_the_system_prompt_when_the_agent_takes_it(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("overrides, sent", [({}, 64000), ({"agent_max_output_tokens": 96000}, 96000)])
-async def test_the_step_s_max_output_tokens_reaches_the_agent_and_a_run_s_override_wins(monkeypatch, tmp_path,
-                                                                                         overrides, sent):
+@pytest.mark.parametrize("field", ["max_output_tokens", "context_window"])
+@pytest.mark.parametrize("override, sent", [(None, 64000), (96000, 96000)])
+async def test_the_step_s_token_setting_reaches_the_agent_and_a_run_s_override_wins(monkeypatch, tmp_path, field,
+                                                                                     override, sent):
     rig = Rig(monkeypatch, tmp_path, takes_config=True)
     await rig.arm()
     ctx = rig.context()
-    ctx.metadata["user_overrides"] = overrides
-    step = rig.step(max_output_tokens=64000)
+    ctx.metadata["user_overrides"] = {} if override is None else {f"agent_{field}": override}
+    step = rig.step(**{field: 64000})
     await rig.run(step, ctx)
 
     [(_, fields)] = [(u, f) for u, f in rig.configs if u.startswith(SOLVER)]
-    assert fields["max_output_tokens"] == sent
-    assert ao.AlwaysOnTaskStep.from_dict(step.to_dict()).max_output_tokens == 64000
+    assert fields[field] == sent
+    assert getattr(ao.AlwaysOnTaskStep.from_dict(step.to_dict()), field) == 64000
 
 
 @pytest.mark.asyncio

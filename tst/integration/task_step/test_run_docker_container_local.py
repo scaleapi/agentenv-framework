@@ -26,6 +26,7 @@ from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.run_docker_container import RunDockerContainerTaskStep
 from tst.util.capabilities import missing_capability_reason
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -59,7 +60,7 @@ async def _status_once_up(url: str) -> int:
 
 
 def _docker(*args: str) -> str:
-    return subprocess.run(["docker", *args], capture_output=True, text=True, check=True).stdout.strip()
+    return docker_cli(*args, check=True).stdout.strip()
 
 
 @pytest.mark.asyncio

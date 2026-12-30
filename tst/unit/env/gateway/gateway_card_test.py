@@ -251,7 +251,7 @@ def test_every_advertised_endpoint_is_a_served_route():
 
 
 @pytest.mark.parametrize("name", ["WELL_KNOWN_PATH", "RPC_PATH", "PROTOCOL_VERSION", "METHOD_RESET", "METHOD_ADD", "METHOD_GET", "MCP_TRANSPORT",
-                                  "CONTROL_TOKEN_ENV"])
+                                  "CONTROL_TOKEN_ENV", "CONTROL_TOKEN_HEADER"])
 def test_gateway_constants_mirror_the_protocol(name):
     """constants.py copies these by hand because the gateway image has no agentenv_protocol dependency."""
     assert getattr(gateway_constants, name) == getattr(agentenv_protocol, name)
@@ -389,11 +389,12 @@ async def test_env_data_plane_unknown_method():
 
 
 def test_triggers_advertised_as_one_extension():
-    """Triggers ride a single urn:agentenv:triggers/v1 (register/config/remove/clear/state) — no separate get URI."""
+    """Triggers ride a single urn:agentenv:triggers/v1 (register/config/remove/clear/state/usage) — no separate get
+    URI."""
     exts = _gateway({})._gateway_extensions()
     trigger = [e for e in exts if e["uri"] == "urn:agentenv:triggers/v1"]
     assert len(trigger) == 1
-    assert set(trigger[0]["params"]["methods"]) == {"register", "config", "remove", "clear", "state"}
+    assert set(trigger[0]["params"]["methods"]) == {"register", "config", "remove", "clear", "state", "usage"}
     assert not any(e["uri"] == "urn:agentenv:get-triggers/v1" for e in exts)
 
 

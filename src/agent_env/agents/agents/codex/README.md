@@ -10,7 +10,11 @@ context's first task starts a Codex thread, captured from its `thread.started` e
 with `codex exec resume <thread_id>`. A turn that fails on a transient model error (a 5xx, a dropped stream) is resumed
 in the same thread, up to `CODEX_API_ERROR_RETRIES` times (2 by default) while the turn's deadline allows. A turn the
 CLI stays silent through for 300 s, or 900 s at `xhigh` or `max` effort, is stopped as stalled;
-`AGENT_CLI_INACTIVITY_TIMEOUT_S` sets another bound.
+`AGENT_CLI_INACTIVITY_TIMEOUT_S` sets another bound. The CLI prints nothing while the model waits out its own
+`clock.sleep`, so a turn quiet through one, in its rollout or a subagent's, is held until that bound has passed after
+the sleep ends, and its stall error then says so; the turn's own time limit still applies. A test fails when
+package.json's `@openai/codex` moves, until `SLEEP_RECORDS_CLI_VERSION` moves with it, so each new CLI's rollout
+records of a sleep are checked.
 
 Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
 
@@ -21,8 +25,11 @@ Codex reads its settings from `$CODEX_HOME/config.toml`, which the agent writes:
   Codex compact through the endpoint, with the turn's tools declared, instead of locally. `tools.update_plan.enabled`
   is set too, since Codex leaves `update_plan` off by default.
 - Before each task, every registered MCP server, the task's `peer_agents` tools included, as an `mcp-remote` stdio
-  server. Its `AgentEnv-Role` header is the role its registration names, unless the task has a role of its own, which
-  reaches that task's CLI alone as `-c` overrides, so tasks of different roles running at once share the file. Codex
+  server. A `deploy_agent` `peer_tools: false` turns `peer_agents` off for that task's CLI alone, its retries included,
+  with a `-c mcp_servers.peer_agents.enabled=false` override, and the entry stays in the file, so a task that keeps the
+  tools can't hand them back to one that left them out. Its `AgentEnv-Role` header is the role its registration
+  names, unless the task has a role of its own, which reaches that task's CLI alone as `-c` overrides, so tasks of
+  different roles running at once share the file. Codex
   hands such a server only a few of its own variables, so the entry names `NODE_EXTRA_CA_CERTS`,
   `NODE_TLS_REJECT_UNAUTHORIZED` and `SSL_CERT_FILE` for it to pass on, and the proxy variables an armed clock sets
   (below); `--enable-proxy` has mcp-remote take them, and connect directly when none is set.
@@ -33,7 +40,7 @@ come.
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `CodexConfig`: `model`, `effort` (Codex's `model_reasoning_effort`; a set without it clears it), `system_prompt` (Codex's `developer_instructions`), `output_format` (a JSON schema, as `--output-schema`), `project_id`, `task_id`, `timeout_seconds`, `builtin_tools`, `web_tools` (below) |
+| `agent-config/v1` | `CodexConfig`: `model`, `effort` (Codex's `model_reasoning_effort`; a set without it clears it), `system_prompt` (Codex's `developer_instructions`), `output_format` (a JSON schema, as `--output-schema`), `project_id`, `task_id`, `timeout_seconds`, `builtin_tools`, `peer_tools`, `web_tools` (below) |
 | `mcp-config/v1` | SDK default; written to `config.toml` before each task |
 | `skill-config/v1` | inline and bundle skills installed as `~/.agents/skills/<name>/SKILL.md`, where Codex finds them |
 | `trajectory/v1` | the task's `codex exec --json` events, live while it runs (format `codex-exec-json/1`); `atif/1` when the run prescribes it, built live from the CLI's rollout (`codex_atif.py`): a step per model response with its time (the rollout's, real time on an armed clock too) and usage, each sub-agent embedded under its `spawn_agent` call, a resumed attempt's steps numbered |
@@ -60,15 +67,10 @@ change. On an armed clock the CLI's commands and MCP clients go out through the 
 relay directly, and the relay, on real time, reaches the endpoint directly. Without a `LITELLM_BASE_URL` the CLI has no
 provider of agent-env's and no relay, so nothing tells it the env's date.
 
-For a model in its catalog, such as `gpt-6-astra`, the CLI runs in code mode: the model calls its tools from JavaScript
+For a model in its catalog, such as `gpt-6.3-astra`, the CLI runs in code mode: the model calls its tools from JavaScript
 it hands the `exec` tool, which runs in `codex-code-mode-host`, another static binary. The tools it calls there follow
 the clock as above, but JavaScript's own `Date` in that code reads real time; the `clock` namespace's `sleep` only
 waits, so it's unaffected.
-
-A sub-agent the model forks with the conversation so far (`spawn_agent` with `fork_turns`) on a model outside code
-mode, such as `gpt-5.5`, gets nothing done: the CLI gives it the parent's `spawn_agent` call in its history but not the
-collaboration tools, and the endpoint refuses its every call ("Portable encrypted function call arguments require their
-original tool declaration"). A sub-agent spawned without a fork, or forked in code mode, works.
 
 A `deploy_agent` `builtin_tools` selection turns the CLI's own tools off with `-c` overrides on the task's CLI alone;
 config.toml stays as it is. `{"disable": "*"}` turns off every setting below, `{"only": [...]}` every one but those whose
@@ -87,13 +89,16 @@ whatever `builtin_tools` selects.
 | `create_goal`, `get_goal`, `update_goal` | `features.goals=false` |
 | `web_search` | `web_search="disabled"` |
 
-No setting turns off `apply_patch`: a model's entry in Codex's model catalog offers it (every GPT model 0.172.0 ships
+No setting turns off `apply_patch`: a model's entry in Codex's model catalog offers it (every GPT model 0.177.4 ships
 with does). So a selection without it (`{"disable": "*"}`, a list naming it, or an `{"only": [...]}` that doesn't)
 writes a copy of the catalog the CLI would use, with `apply_patch_tool_type` null for every model, to
 `$CODEX_HOME/model_catalog_without_apply_patch.json`, and points the task's CLI at it with `-c model_catalog_json=...`.
 The copy is made from `codex debug models --bundled`, or from the file config.toml's own `model_catalog_json` names.
 
 The MCP tools agent-env gives the agent stay with any selection, and so do the tools Codex adds for them:
-`tool_search`, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. The names are `CodexTool`'s
+`tool_search`, `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`. The CLI also puts the goal
+tools and `request_user_input` behind `tool_search`, which a selection turning both off removes when no MCP server brings
+it. `list_agent_models`, which lists the models `spawn_agent` can take, comes and goes with the collaboration tools: its
+own setting, `features.model_catalog_lookup`, is one the CLI takes only from config.toml. The names are `CodexTool`'s
 in `codex_config.py`; a test fails when package.json's `@openai/codex` moves, until `CodexTool` and
 `TOOLS_CLI_VERSION` move with it.

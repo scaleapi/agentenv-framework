@@ -125,7 +125,9 @@ async def test_the_user_sim_reads_the_wrap_up_and_her_reaction_and_held_reply_ar
     assert tail.index("message_to_user") < tail.index("user_sim_read")
     [read] = rig.events(ctx, "user_sim_read")
     assert read["last_read"] is True and read["outcome"] == "reply"
-    assert read["virtual_time"] == "2026-11-11T14:00:00Z" and read["deliver_at"] == "2026-11-11T16:30:00Z"
+    # she looks at the wrap-up at 9 AM and answers once her response time is up: the answer she'd send then
+    assert read["looked_at"] == "2026-11-11T14:00:00Z"
+    assert read["virtual_time"] == "2026-11-11T16:30:00Z" and read["deliver_at"] == "2026-11-11T16:30:00Z"
     held = rig.record(ctx)["pending_at_end"]["held_replies"]
     assert held == {"count": 1, "items": [{"at": "2026-11-11T16:30:00Z", "text": "amazing, book La Ola too",
                                            "done": False}]}
@@ -167,9 +169,10 @@ async def test_a_last_read_that_would_fall_in_her_night_waits_for_the_morning(mo
     ctx = await rig.run(rig.step(max_wakes=1), rig.context(user=DAY))
 
     [read] = rig.reads
-    assert read["time"] == "2026-11-10T12:30:00Z"  # 7:30 AM, when she wakes
+    assert read["time"] == "2026-11-10T12:45:00Z"  # she looks at 7:30 AM, when she wakes, and answers 15 min later
     [event] = rig.events(ctx, "user_sim_read")
-    assert (event["mode"], event["deliver_at"]) == ("morning", "2026-11-10T12:45:00Z")
+    assert (event["mode"], event["looked_at"], event["deliver_at"]) == (
+        "morning", "2026-11-10T12:30:00Z", "2026-11-10T12:45:00Z")
 
 
 @pytest.mark.asyncio
@@ -188,9 +191,10 @@ async def test_a_read_whose_time_passed_during_a_turn_that_ran_into_her_night_wa
     ctx = await rig.run(rig.step(max_wakes=3), rig.context(user=DAY))
 
     [read, *_] = rig.reads
-    assert read["time"] == "2026-11-10T12:30:00Z"  # 7:30 AM, when she wakes, not at midnight
+    assert read["time"] == "2026-11-10T12:45:00Z"  # she looks at 7:30 AM, when she wakes, not at midnight
     [event, *_] = rig.events(ctx, "user_sim_read")
-    assert (event["mode"], event["deliver_at"]) == ("morning", "2026-11-10T12:45:00Z")
+    assert (event["mode"], event["looked_at"], event["deliver_at"]) == (
+        "morning", "2026-11-10T12:30:00Z", "2026-11-10T12:45:00Z")
 
 
 @pytest.mark.asyncio

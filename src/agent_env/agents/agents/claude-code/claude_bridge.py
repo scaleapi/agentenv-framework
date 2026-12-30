@@ -63,7 +63,7 @@ CLI_SETTINGS = {"cleanupPeriodDays": 100_000_000}
 
 
 # The CLI version ClaudeCodeTool names the tools of; a test holds it to the Dockerfile's CLAUDE_CODE_VERSION.
-TOOLS_CLI_VERSION = "2.1.322"
+TOOLS_CLI_VERSION = "2.1.354"
 # The CLI's own tools, by the names its model sees. Which of them it offers by default depends on the model, and its MCP
 # resource tools come only with MCP servers.
 ClaudeCodeTool = Literal["Agent", "Bash", "CronCreate", "CronDelete", "CronList", "Edit", "EnterWorktree",
@@ -913,8 +913,8 @@ async def _stream_cli(proc, stdin_data: bytes, on_line: Callable[[str], None]) -
 
 # Behind a gateway the CLI gives a bare id of these a 200K window, and envs whose tool definitions alone pass that
 # make it exit with "Autocompact is thrashing". Add a model only once the pinned CLI maps its [1m] form.
-_NATIVE_1M_MODELS = frozenset({"claude-opus-5", "claude-opus-5-5", "claude-fable-5-1", "claude-fable-5-2",
-                               "claude-opus-4-8", "claude-opus-4-7"})
+_NATIVE_1M_MODELS = frozenset({"claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6",
+                               "claude-fable-5-1", "claude-fable-5-2", "claude-opus-4-8", "claude-opus-4-7"})
 
 
 def _with_1m_window(model: str) -> str:

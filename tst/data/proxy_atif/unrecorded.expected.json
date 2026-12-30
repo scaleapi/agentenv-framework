@@ -1,0 +1,78 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-proxy-unrecorded",
+ "agent": {
+  "name": "agentenv-proxy",
+  "version": "1.0.0"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-18T18:14:40.191993Z",
+   "source": "user",
+   "message": "Run echo hi.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-proxy-unrecorded",
+     "task_id": "78f46c96-9a74-4364-a9dc-50a1ab11cc35",
+     "message_id": "94c9c87a56b4472e8d92ad7d4dd5ddfe",
+     "turn": 3
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-18T18:14:40.193939Z",
+   "source": "agent",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "action-1",
+     "function_name": "bash",
+     "arguments": {
+      "command": "echo hi"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "action-1",
+      "content": "hi\n",
+      "extra": {
+       "agentenv": {
+        "exit_code": 0
+       }
+      }
+     }
+    ]
+   },
+   "llm_call_count": 0
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-18T18:14:40.246808Z",
+   "source": "agent",
+   "message": "hi",
+   "llm_call_count": 0,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_steps": 3
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "agentenv-proxy/v1",
+   "adapter": {
+    "name": "agentenv-proxy-atif",
+    "version": "1.0.0"
+   }
+  }
+ }
+}

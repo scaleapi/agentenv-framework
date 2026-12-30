@@ -22,6 +22,7 @@ from agentenv_protocol.a2a_agent import (
 
 from agent_env.a2a_agent import protocol
 from agent_env.a2a_agent.a2a_agent import A2AAgent
+from agent_env.env.gateway import AGENT_ENV_ROLE_HEADER
 from agent_env.providers.sandbox_providers.sandbox_provider import sandbox_request_headers_for_url
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import RunRecord, RunStatus, run_outcome
@@ -260,10 +261,12 @@ class Episode:
         running.set()
         with namespace_routing():
             failure: BaseException | None = None
+            seeing: asyncio.Task[None] | None = None
             try:
                 # Before any await, so start() returns with the run listed; a write that fails is the run's error, and
                 # the finally below still takes the episode out of _live.
                 _record_run(self._task, self.id, self._context.metadata)
+                seeing = asyncio.create_task(self._keep_seen())
                 await self._task.run(context=self._context, instance_id=self.id)
                 self._ran = True
                 self._notify()
@@ -283,10 +286,28 @@ class Episode:
                         await asyncio.to_thread(_record_cancelled, self._task.id, self.id, self._abandoned,
                                                 self._seeded_steps(), self._context, epoch)
                 finally:
+                    if seeing is not None:
+                        seeing.cancel()
                     try:
                         await asyncio.to_thread(_record_ended, self._task.id, self.id, *self._outcome(failure))
                     finally:
                         del _live[self.id]
+
+    async def _keep_seen(self) -> None:
+        """Mark the run seen as a LocalRunner marks its own, through teardown, so a reconciler on another host leaves
+        it while this process plays it and fails it once it doesn't. A run already ended under it, as a reconciler
+        ends one whose owner looked gone, can't be marked again: the episode plays on and its run stays ended."""
+        while True:
+            await asyncio.sleep(run_store.OWNER_SEEN_SECONDS)
+            try:
+                if not await asyncio.to_thread(_record_seen, self._task.id, self.id):
+                    logger.warning("episode %s: run %s was ended by another process, as a reconciler ends a run whose "
+                                   "owner looks gone; the episode plays on, but its run and instance stay ended",
+                                   self.id, _run_id(self.id))
+                    return
+            except Exception:
+                logger.warning("episode %s: couldn't mark its run seen; trying again in %ss", self.id,
+                               run_store.OWNER_SEEN_SECONDS, exc_info=True)
 
     def _outcome(self, failure: BaseException | None) -> tuple[RunStatus, str | None]:
         """How the run ended, by the rule every runner records a run's end by (``run_outcome``: a step that failed
@@ -314,9 +335,11 @@ class Episode:
         if (error := self._run.exception()) is not None:
             raise error
 
-    async def _serve_in_process(self, agent: str, role: str | None, mcp_urls: dict[str, str]) -> DeployedAgent:
+    async def _serve_in_process(self, agent: str, role: str | None,
+                                mcp_urls: dict[str, tuple[str, dict[str, str]]]) -> DeployedAgent:
         """A proxy served in this process for ``agent``, which works in no sandbox, with each env server registered as
-        ``deploy_agent`` registers them with any agent, at the URL this process reaches: played as the others are."""
+        ``deploy_agent`` registers them with any agent, at the URL this process reaches and with the slot door's header
+        it takes, both by env id in ``mcp_urls``: played as the others are."""
         server = InProcessProxy()
         self._in_process.append(server)
         url = await server.start()
@@ -325,8 +348,9 @@ class Episode:
             response.raise_for_status()
             card = response.json()
             mcp_config = A2AAgent.find_extension(card, A2AAgent.EXT_MCP_CONFIG)
-            for env_id, mcp_url in mcp_urls.items():
-                body = _mcp_add_body(mcp_config, mcp_url, sandbox_request_headers_for_url(mcp_url), env_id, role)
+            for env_id, (mcp_url, door) in mcp_urls.items():
+                body = _mcp_add_body(mcp_config, mcp_url, {**sandbox_request_headers_for_url(mcp_url), **door}, env_id,
+                                     {AGENT_ENV_ROLE_HEADER: role} if role else None)
                 (await client.post(url + mcp_config["params"]["endpoint"], json=body)).raise_for_status()
         deployed = DeployedAgent(agent_name=agent, api_url=url, a2a_url=url, a2a_card=card, role=role)
         await self._attach(agent, deployed)
@@ -405,9 +429,9 @@ def _record_run(task: Task, instance_id: str, metadata: dict[str, Any]) -> None:
     now = datetime.now(timezone.utc).isoformat()
     with run_scope(task.id):
         run_store.insert_run(RunRecord(
-            run_id=_run_id(instance_id), runner="episode", task_id=task.id, task_version=task.version,
+            run_id=_run_id(instance_id), runner=run_store.EPISODE_RUNNER, task_id=task.id, task_version=task.version,
             instance_id=instance_id, status=RunStatus.RUNNING, started_at_utc=now,
-            owner={"host": socket.gethostname(), "pid": os.getpid(), "seen": now},
+            owner={"host": socket.gethostname(), "pid": os.getpid(), "seen": now, run_store.OWNER_RENEWS: True},
             overrides={"metadata": {key: metadata[key] for key in ("episode", "run_group_id", "seed")
                                     if key in metadata}}))
 
@@ -415,6 +439,11 @@ def _record_run(task: Task, instance_id: str, metadata: dict[str, Any]) -> None:
 def _record_ended(task_id: str, instance_id: str, status: RunStatus, error: str | None) -> None:
     with run_scope(task_id):
         run_store.mark_terminal(_run_id(instance_id), status, error=error)
+
+
+def _record_seen(task_id: str, instance_id: str) -> bool:
+    with run_scope(task_id):
+        return run_store.see(_run_id(instance_id))
 
 
 def _run_id(instance_id: str) -> str:

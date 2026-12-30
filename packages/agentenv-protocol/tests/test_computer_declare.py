@@ -486,3 +486,24 @@ print(sorted(name for name in sys.modules if name.startswith("agentenv_protocol.
 
     assert done.returncode == 0, done.stderr
     assert "agentenv_protocol.computer.driver" not in done.stdout
+
+
+def test_a_driver_on_android_driver_declares_where_the_android_extra_isnt_installed(tmp_path):
+    (tmp_path / "driver.py").write_text(
+        "from agentenv_protocol.computer import AndroidDriver, computer_driver\n\n\n"
+        '@computer_driver(name="phone", supports=[{"os": {"type": "android"}, "arch": ["amd64"]}])\n'
+        "class Phone(AndroidDriver):\n    pass\n")
+    without_grpc = f"""
+import importlib.abc, importlib.machinery, sys
+from agentenv_protocol.computer import _declare
+class Stubbed(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name.split(".")[0] == "grpc" or name.startswith("google.protobuf"):
+            return importlib.machinery.ModuleSpec(name, _declare._Stubs(), is_package=True)
+sys.meta_path.insert(0, Stubbed())
+sys.exit(_declare.main([{str(tmp_path)!r}, "driver.py", "Phone"]))
+"""
+    done = subprocess.run([sys.executable, "-c", without_grpc], capture_output=True, text=True, env=os.environ)
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["name"] == "phone"

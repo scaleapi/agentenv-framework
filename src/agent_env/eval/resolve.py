@@ -51,23 +51,26 @@ class Resolution:
 
 
 def resolve(tasks: Sequence[tuple[Task, bool]], user_overrides: Mapping[str, Any], *,
-            agent_model: Optional[str] = None, agent_artifact_id: Optional[str] = None) -> Resolution:
+            agent_model: Optional[str] = None, agent_artifact_id: Optional[str] = None,
+            scoring: Optional[Mapping[str, Any]] = None) -> Resolution:
     """Resolve each ``(task, floating)``, ``floating`` when the eval named no version for it, as its runs with
-    ``user_overrides``, ``agent_model`` and ``agent_artifact_id`` would read it, and the intent they share."""
+    ``user_overrides``, ``agent_model`` and ``agent_artifact_id`` would read it, and the intent they share, with the
+    ``scoring`` the instance's summary reads its runs by."""
     resolver = _Resolver()
     locks = {(task.id, task.version): resolver.task_lock(task, floating, user_overrides, agent_artifact_id)
              for task, floating in tasks}
-    return Resolution(intent_lock(user_overrides, agent_model=agent_model, agent_artifact_id=agent_artifact_id),
-                      locks)
+    return Resolution(intent_lock(user_overrides, agent_model=agent_model, agent_artifact_id=agent_artifact_id,
+                                  scoring=scoring), locks)
 
 
 def intent_lock(user_overrides: Mapping[str, Any], *, agent_model: Optional[str] = None,
-                agent_artifact_id: Optional[str] = None) -> IntentLock:
-    """The intent every run shares: each role's model and endpoint host, the overrides, the result rules version and
-    the package versions."""
+                agent_artifact_id: Optional[str] = None, scoring: Optional[Mapping[str, Any]] = None) -> IntentLock:
+    """The intent every run shares: each role's model and endpoint host, the overrides, the result rules version, the
+    package versions and the scoring."""
     overrides = run_overrides(user_overrides, agent_model=agent_model, agent_artifact_id=agent_artifact_id)
     return IntentLock(roles=role_models(overrides), overrides=recorded_overrides(overrides),
-                      result_rules_version=RESULT_RULES_VERSION, packages={name: installed(name) for name in CORE})
+                      result_rules_version=RESULT_RULES_VERSION, packages={name: installed(name) for name in CORE},
+                      scoring=dict(scoring or {}))
 
 
 class _Resolver:

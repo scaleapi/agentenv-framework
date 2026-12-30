@@ -40,6 +40,7 @@ from agent_env.task_step.task_steps.verifiers.judge_utils.trajectory_filter impo
     _TOOL_RESULT_MAX_INLINE_SIZE,
     ImageFrame,
     TrajectoryFilter,
+    keeps_thinking,
 )
 
 logger = logging.getLogger(__name__)
@@ -291,7 +292,7 @@ def compact_atif_trajectory(
             if step.get("source") != "agent" or is_compaction(step):
                 continue
             timestamp = step.get("timestamp") or ""
-            if trajectory_filter.include_thinking and step.get("reasoning_content"):
+            if keeps_thinking(trajectory_filter) and step.get("reasoning_content"):
                 events.append({"type": "thinking", "text": step["reasoning_content"], "timestamp": timestamp, **tag})
             for call, results in calls_with_results(step):
                 tool = (call or {}).get("function_name") or ""

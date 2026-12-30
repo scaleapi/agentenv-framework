@@ -62,29 +62,3 @@ export function classifyVerifier(v: unknown): VerifierKind {
   if ('passed' in obj) return 'other';
   return 'rubric';
 }
-
-/**
- * Final rollout score for one instance's `metadata.verifications` map. Keys are in
- * completion order, not "aggregate last", so the aggregate is found structurally:
- * the entry `aggregate_verifiers` stamps with `source_verifier_ids`. One aggregate
- * → its score; else a lone verifier → its score; otherwise null (renders `--`).
- */
-export function selectFinalScore(
-  verifications: Record<string, unknown> | undefined | null,
-): number | null {
-  if (!verifications) return null;
-  const scoreOf = (v: unknown): number | null => {
-    const s = (v as { score?: unknown } | null | undefined)?.score;
-    return typeof s === 'number' ? s : null;
-  };
-  const entries = Object.entries(verifications);
-  const aggregates = entries.filter(
-    ([, v]) => classifyVerifier(v) === 'aggregate',
-  );
-  const soleAggregate = aggregates.length === 1 ? aggregates[0] : undefined;
-  if (soleAggregate) return scoreOf(soleAggregate[1]);
-  const soleVerifier =
-    aggregates.length === 0 && entries.length === 1 ? entries[0] : undefined;
-  if (soleVerifier) return scoreOf(soleVerifier[1]);
-  return null;
-}

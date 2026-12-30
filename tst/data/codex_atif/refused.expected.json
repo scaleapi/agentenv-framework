@@ -9,21 +9,21 @@
  "steps": [
   {
    "step_id": 1,
-   "timestamp": "2026-11-28T05:58:17.020737Z",
+   "timestamp": "2026-12-16T16:38:16.148427Z",
    "source": "user",
    "message": "Reply with ok.",
    "extra": {
     "agentenv": {
      "context_id": "ctx-codex-refused",
-     "task_id": "dbcab610-c143-4fca-983d-07b4b7cdb7c8",
-     "message_id": "b1c5e276450846cb9cc2ef52e7faadff",
+     "task_id": "ec668043-68fb-4d5e-a780-03cef9531935",
+     "message_id": "f59782d946f54e08abc69986d307bbc7",
      "turn": 0
     }
    }
   },
   {
    "step_id": 2,
-   "timestamp": "2026-11-28T05:58:17.541Z",
+   "timestamp": "2026-12-16T16:38:16.683Z",
    "source": "agent",
    "message": "",
    "llm_call_count": 0,
@@ -38,13 +38,28 @@
   },
   {
    "step_id": 3,
-   "timestamp": "2026-11-28T05:58:17.561131Z",
+   "timestamp": "2026-12-16T16:38:18.719274Z",
    "source": "agent",
    "message": "codex CLI exited with code 1: refused by the recording proxy [400]",
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "data": [
+      {
+       "data": {
+        "tool_call_count": 0,
+        "warnings": [
+         "{\"type\": \"error\", \"message\": \"{\\\"error\\\": {\\\"message\\\": \\\"refused by the recording proxy\\\", \\\"code\\\": 400}}\", \"timestamp\": \"2026-12-16T16:38:16.682+00:00\"}"
+        ]
+       }
+      }
+     ],
+     "error": {
+      "kind": "agent_error",
+      "message": "codex CLI exited with code 1: refused by the recording proxy [400]",
+      "code": "cli_error"
+     }
     }
    }
   }

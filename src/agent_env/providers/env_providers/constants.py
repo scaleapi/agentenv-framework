@@ -10,6 +10,9 @@ GATEWAY_SERVICE_NAME = "gateway"
 # websites adds is checked against that deploy's own services, whatever it's named, when its compose is rendered.
 GATEWAY_SERVICE_NAMES = frozenset({GATEWAY_SERVICE_NAME, "servicedb", "pgweb", "db-mcp"})
 GATEWAY_APP_DIR = "/app"
+# The compose networks of the built-in segments: the one every service shares, and the website browser's with the sites.
+ENV_NETWORK = "env-network"
+SITES_NETWORK = "website-network"
 
 AGENT_ENV_WEBSITE_BACKEND_PORT = 8000
 AGENT_ENV_WEBSITE_HEALTH_PATH = "/api/health"

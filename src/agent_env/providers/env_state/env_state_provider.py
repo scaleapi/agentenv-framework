@@ -22,6 +22,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Optional, Self, TYPE_CHECKING
 
+from agent_env.providers.env_providers.constants import ENV_NETWORK
 from agent_env.plugins import _registration
 
 if TYPE_CHECKING:
@@ -170,6 +171,10 @@ class EnvStateProvider(ABC):
 class DatabaseStateProvider(EnvStateProvider):
     """Intermediate base for DB-backed state providers."""
 
+    # Whether its compose services take the ``networks`` an env's topology puts the database on; one that doesn't
+    # deploys only where the database stays on the env's network alone.
+    renders_on_networks: ClassVar[bool] = False
+
     def base_url(self, instance: EnvStateInstance) -> str:
         """Unscoped connection URL"""
         return instance._db_url_base
@@ -191,6 +196,7 @@ class DatabaseStateProvider(EnvStateProvider):
         environment_names: list[str],
         *,
         instance: EnvStateInstance | None = None,
+        networks: tuple[str, ...] = (ENV_NETWORK,),
     ) -> list[str]:
         """Compose lines for the ONE readiness service — named ``env_state_docker_service_name``,
         carrying a ``healthcheck`` — that clients ``depends_on``. Every DB backend must render one."""
@@ -202,6 +208,7 @@ class DatabaseStateProvider(EnvStateProvider):
         *,
         host_port: Optional[Callable[[int], int]] = None,
         host_ips: tuple[str, ...] = (),
+        networks: tuple[str, ...] = (ENV_NETWORK,),
     ) -> list[str]:
         """Extra co-deployed compose services beyond the readiness one (e.g. pgweb / db-mcp browse
         UIs). Optional: a backend may have none, in which case this returns an empty list."""
@@ -219,16 +226,20 @@ class DatabaseStateProvider(EnvStateProvider):
         instance: EnvStateInstance | None = None,
         host_port: Optional[Callable[[int], int]] = None,
         host_ips: tuple[str, ...] = (),
+        networks: tuple[str, ...] = (ENV_NETWORK,),
     ) -> list[str]:
         """All co-deployed compose services for this backend — the mandatory readiness service plus
         any sidecars — spliced into the gateway's docker-compose doc.
 
         ``host_port`` maps a container port to the host port to publish it on; defaults
         to identity. ``host_ips`` are the host IPs to publish on; none means every interface.
+        ``networks`` are the ones every service here joins, which the deploy's topology picks; a backend
+        is handed them only when they aren't the env's network alone.
         """
+        placed = {} if networks == (ENV_NETWORK,) else {"networks": networks}
         return [
-            *self.render_healthcheck_service(environment_names, instance=instance),
-            *self.render_sidecar_containers(environment_names, host_port=host_port, host_ips=host_ips),
+            *self.render_healthcheck_service(environment_names, instance=instance, **placed),
+            *self.render_sidecar_containers(environment_names, host_port=host_port, host_ips=host_ips, **placed),
         ]
 
     def docker_service_dependency(self) -> list[str]:

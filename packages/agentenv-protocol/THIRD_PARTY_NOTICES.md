@@ -2,8 +2,8 @@
 
 This project is licensed under the Apache License, Version 2.0, but depends on third-party
 software identified below. These dependencies are installed separately from the Python Package
-Index and imported at runtime. Apart from Harbor's ATIF models, described below, third-party source
-code is not incorporated into or statically linked with the source repository.
+Index and imported at runtime. Apart from Harbor's ATIF models and the Android Emulator's gRPC API, described below,
+third-party source code is not incorporated into or statically linked with the source repository.
 
 Each third-party component remains subject to its applicable license. Copyright notices, license
 files, source-code offers, and other materials accompanying each component form part of its
@@ -264,6 +264,18 @@ Version 2.0: the folder's `LICENSE` is the license file Harbor's wheel ships, wh
 
 - Source: <https://github.com/harbor-framework/harbor> (`harbor` 0.26.0 on PyPI)
 - Author: Alex Shaw
+- License: Apache-2.0
+
+## The Android Emulator's gRPC API
+
+`src/agentenv_protocol/computer/_emulator/emulator_controller.proto` is the Android Emulator's gRPC API, copied
+unchanged, with its copyright header, from the `emulator/lib/` folder of the emulator 37.3.10 (build 16970787) Linux
+download from Google's SDK repository. The folder's `emulator_controller_pb2*` modules are generated from it by
+grpcio-tools. It is licensed under the Apache License, Version 2.0: the folder's `LICENSE` is the download's
+`emulator/LICENSE`. The folder's `VENDORED.md` records the download's and the proto's sha256 and the command.
+
+- Source: <https://android.googlesource.com/platform/external/qemu/> (`emulator-linux_x64-16970787.zip`)
+- Author: The Android Open Source Project
 - License: Apache-2.0
 
 ## License texts

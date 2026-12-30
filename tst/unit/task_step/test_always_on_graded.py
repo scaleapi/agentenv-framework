@@ -1,12 +1,14 @@
 """What graders read of an always_on run: the graded response (the user's whole chat from the agent, with times), the
-conversation (what the user saw: her messages and the agent's message_user texts, her last word, an end marker), and
-error_type on a run whose agent turn failed or timed out, so verifiers skip it."""
+conversation (what the user saw: her messages and the agent's message_user texts, her last word, an end marker), a
+failed turn ending only its wake, and error_type on a run whose turn timed out; one whose turn failed for an
+infrastructure reason is recorded the same way, then fails its step."""
 
 from __future__ import annotations
 
 import pytest
 
 from agent_env.a2a_agent import conversation_store
+from agent_env.task_step.context import AgentTurnInfraError
 from agent_env.task_step.task_steps import always_on as ao
 from agent_env.task_step.task_steps.verifiers.agent_prompt_response_verifier import (
     AgentPromptResponseVerifierTaskStep,
@@ -218,35 +220,54 @@ async def test_a_take_refused_before_the_run_still_closes_the_conversation_and_r
     assert conversation_store.get_conversation(ctx.metadata["a2a_conversations"]["week"])["status"] == "closed"
 
 
-# ---- failed turns are errors -----------------------------------------------------------------------------------------
+# ---- a failed turn ends only its wake; a timed-out one ends the run ---------------------------------------------------
 
-@pytest.mark.parametrize("play,error_type,end_reason", [
-    (lambda rig: Fail("the CLI crashed"), "agent_turn_failed", "agent_turn_failed"),
-    (lambda rig: Fail("sandbox gone", error_type="infra_error"), "infra_error", "agent_turn_failed"),
-    (lambda rig: (_ for _ in ()).throw(TimeoutError("no answer")), "agent_turn_timeout", "agent_turn_timeout"),
-    (lambda rig: Fail("stopped", state="canceled"), "agent_turn_canceled", "agent_turn_failed"),
-    (lambda rig: Fail("won't do that", state="rejected"), "agent_turn_rejected", "agent_turn_failed"),
-], ids=["failed", "failed with the agent's error type", "timed out", "canceled", "rejected"])
+@pytest.mark.parametrize("play,error_type", [
+    (lambda rig: Fail("the CLI crashed"), "agent_turn_failed"),
+    (lambda rig: Fail("bad tool call", error_type="agent_error"), "agent_error"),
+    (lambda rig: Fail("stopped", state="canceled"), "agent_turn_canceled"),
+    (lambda rig: Fail("won't do that", state="rejected"), "agent_turn_rejected"),
+], ids=["failed", "failed with the agent's own error", "canceled", "rejected"])
 @pytest.mark.asyncio
-async def test_a_failed_or_timed_out_turn_sets_error_type_and_the_verifier_skips_the_run(monkeypatch, tmp_path, play,
-                                                                                         error_type, end_reason):
-    rig = Rig(monkeypatch, tmp_path, agent=_agent(t1=_message("on it"), t2=play),
+async def test_a_failed_turn_ends_only_its_wake_and_the_verifier_checks_the_run(monkeypatch, tmp_path, play,
+                                                                                 error_type):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(t1=_message("on it"), t2=play, t3=_message("booked it")),
+              answers=[{"outcome": "reply", "message": "great"}])
+    await rig.arm()
+    rig.triggers(rig.notify_at("sam", "2026-11-10T14:00:00Z", "Sam: shh", channel="noor 30"))
+    ctx = await rig.run(rig.step())
+
+    [response] = ctx.prompt_responses
+    record = rig.record(ctx)
+    assert (response.error_type, record["error_type"], record["end_reason"]) == (
+        None, None, "finished_nothing_pending")
+    assert [(f["wake"], f["error_type"]) for f in record["failed_turns"]] == [(2, error_type)]
+    verifier = AgentPromptResponseVerifierTaskStep("check", None, prompt_id="ask", verifier_id="words",
+                                                   criteria=[{"type": "response_contains", "needles": ["booked it"]}])
+    await verifier.execute(ctx)
+    assert ctx.metadata["verifications"]["words"]["score"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_turn_ends_the_run_sets_error_type_and_the_verifier_still_checks_the_run(monkeypatch,
+                                                                                                  tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(t1=_message("on it"),
+                                                  t2=lambda rig: (_ for _ in ()).throw(TimeoutError("no answer"))),
               answers=[{"outcome": "reply", "message": "great"}])
     await rig.arm()
     ctx = await rig.run(rig.step())
 
     [response] = ctx.prompt_responses
-    assert (response.error_type, rig.record(ctx)["end_reason"]) == (error_type, end_reason)
-    assert rig.record(ctx)["error_type"] == error_type
+    assert (response.error_type, rig.record(ctx)["end_reason"]) == ("agent_turn_timeout", "agent_turn_timeout")
     verifier = AgentPromptResponseVerifierTaskStep("check", None, prompt_id="ask", verifier_id="words",
                                                    criteria=[{"type": "response_contains", "needles": ["on it"]}])
     await verifier.execute(ctx)
-    assert ctx.metadata["verifications"]["words"]["results"][0]["id"] == "prompt_error"
+    assert ctx.metadata["verifications"]["words"]["score"] == 1  # its agent's own failure: checked, not skipped
 
 
 @pytest.mark.parametrize("state", ["failed", "canceled", "rejected"])
 @pytest.mark.asyncio
-async def test_a_nudge_turn_that_doesn_t_complete_sets_error_type_too(monkeypatch, tmp_path, state):
+async def test_a_nudge_turn_that_doesn_t_complete_is_a_failed_turn_too(monkeypatch, tmp_path, state):
     rig = Rig(monkeypatch, tmp_path, agent=_agent(t1=lambda rig: "PRIVATE all done", t2=lambda rig: Fail(state=state)))
     await rig.arm()
     ctx = await rig.run(rig.step())
@@ -254,4 +275,73 @@ async def test_a_nudge_turn_that_doesn_t_complete_sets_error_type_too(monkeypatc
     [nudge] = rig.events(ctx, "nudge")
     assert nudge["state"] == state and len(rig.sent) == 2
     [response] = ctx.prompt_responses
-    assert (response.error_type, rig.record(ctx)["end_reason"]) == (f"agent_turn_{state}", "agent_turn_failed")
+    assert (response.error_type, rig.record(ctx)["end_reason"]) == (None, "finished_nothing_pending")
+    [failed] = rig.record(ctx)["failed_turns"]
+    assert (failed["wake"], failed["turn"], failed["error_type"]) == (1, "nudge", f"agent_turn_{state}")
+
+
+@pytest.mark.asyncio
+async def test_an_agent_error_turn_keeps_its_error_code_in_the_record_and_the_run_goes_on(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(
+        t1=_message("on it"), t2=lambda rig: Fail("the model refused", error_type="agent_error", error_code="psi.model")),
+              answers=[{"outcome": "reply", "message": "great"}])
+    await rig.arm()
+    ctx = await rig.run(rig.step())
+
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["error_code"]) == ("finished_nothing_pending", None, None)
+    [failed] = record["failed_turns"]
+    assert (failed["error_type"], failed["error_code"], failed["error"]) == ("agent_error", "psi.model",
+                                                                             "the model refused")
+    assert ctx.prompt_responses[0].error_code is None
+
+
+# ---- a turn that failed for an infrastructure reason fails the step, once the run is recorded -------------------------
+
+def _gateway_502(rig):
+    rig.message("checking flights now")
+    return Fail("APIStatusError: 502 Bad Gateway", error_type="infra_error", error_code="psi.gateway")
+
+
+@pytest.mark.asyncio
+async def test_an_infra_error_turn_is_recorded_as_any_failed_turn_and_then_fails_the_step(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(t1=_message("on it"), t2=_gateway_502),
+              answers=[{"outcome": "reply", "message": "great"}])
+    await rig.arm()
+    ctx = rig.context()
+    with pytest.raises(AgentTurnInfraError, match=r"wake 2's agent turn failed for an infrastructure reason "
+                                                  r"\(error_type=infra_error, error_code=psi.gateway\)"):
+        await rig.run(rig.step(), ctx)
+
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_type"], record["error_code"]) == (
+        ao.AGENT_TURN_INFRA_ERROR, "infra_error", "psi.gateway")
+    assert record["error"] == "APIStatusError: 502 Bad Gateway" and record["object_url"]
+    [response] = ctx.prompt_responses
+    assert (response.error_type, response.error_code, response.error_message) == (
+        "infra_error", "psi.gateway", "APIStatusError: 502 Bad Gateway")
+    assert response.response == ("[Mon Nov 9, 9:00 AM EST] on it\n\n"
+                                 "[Mon Nov 9, 9:00 AM EST] checking flights now")
+    assert len(response.target_agent_per_turn_trajectory_object_urls) == 2
+    [end] = rig.events(ctx, "end")
+    assert end["reason"] == ao.AGENT_TURN_INFRA_ERROR
+    assert rig.events(ctx, "agent_turn_end")[-1]["state"] == "failed"
+    assert rig.chat(ctx)[-1]["parts"][-1]["metadata"]["agentenv"]["end_reason"] == ao.AGENT_TURN_INFRA_ERROR
+    assert conversation_store.get_conversation(ctx.metadata["a2a_conversations"]["week"])["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_a_nudge_turn_that_fails_for_an_infrastructure_reason_fails_the_step_too(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, agent=_agent(
+        t1=lambda rig: "PRIVATE all done",
+        t2=lambda rig: Fail("connection reset", error_type="infra_error", error_code="psi.gateway")))
+    await rig.arm()
+    ctx = rig.context()
+    with pytest.raises(AgentTurnInfraError):
+        await rig.run(rig.step(), ctx)
+
+    [nudge] = rig.events(ctx, "nudge")
+    assert nudge["state"] == "failed"
+    record = rig.record(ctx)
+    assert (record["end_reason"], record["error_code"]) == (ao.AGENT_TURN_INFRA_ERROR, "psi.gateway")
+    assert ctx.prompt_responses[0].error_type == "infra_error"

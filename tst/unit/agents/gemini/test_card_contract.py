@@ -109,7 +109,7 @@ def test_endpoints_and_verbs(app):
         "urn:agentenv:attribution-probe/v1": ("/ext/attribution-probe", {"probe": ("POST", None)}),
         "urn:agentenv:trajectory/v1": ("/ext/trajectory", {
             "get": ("POST", None), "prescribe": ("POST", "/ext/trajectory/prescribe"),
-            "media": ("POST", "/ext/trajectory/media")}),
+            "media": ("POST", "/ext/trajectory/media"), "convert": ("POST", "/ext/trajectory/convert")}),
         "urn:agentenv:mcp-config/v1": ("/ext/mcp-config", {"add": ("POST", None), "list": ("GET", None)}),
         "urn:agentenv:skill-config/v1": ("/ext/skill-config", {"add": ("POST", None), "list": ("GET", None)}),
         "urn:agentenv:peer-agents/v1": ("/ext/peer-agents", {"set": ("POST", None), "list": ("GET", None)}),

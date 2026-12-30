@@ -140,6 +140,20 @@ async def a_run_is_retried_after_an_infrastructure_failure_only_when_the_runner_
         assert "ConnectionError" in record.error
 
 
+async def a_runner_admits_up_to_its_configured_workers_and_refuses_more(runner):
+    """The eval engine asks a runner to admit the runs it keeps in flight before its first submit: a configured workers
+    limit is a ceiling, and a runner with none configured admits what it's asked."""
+    if (limit := runner.workers_limit) is None:
+        runner.admit(8)
+    else:
+        runner.admit(limit)
+        try:
+            runner.admit(limit + 1)
+        except ValueError:
+            return
+        raise AssertionError(f"admitted {limit + 1} runs at once over its configured {limit}")
+
+
 CASES = [
     a_run_completes_and_is_recorded_under_its_handle,
     a_run_whose_step_fails_fails_with_its_error,
@@ -148,6 +162,7 @@ CASES = [
     a_run_it_does_not_have_or_that_ended_cannot_be_cancelled,
     a_run_outlives_its_submitter_only_when_the_runner_says_so,
     a_run_is_retried_after_an_infrastructure_failure_only_when_the_runner_says_so,
+    a_runner_admits_up_to_its_configured_workers_and_refuses_more,
 ]
 
 

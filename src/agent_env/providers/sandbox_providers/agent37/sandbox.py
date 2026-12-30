@@ -230,8 +230,8 @@ class Agent37Sandbox(VmSandbox):
                 if response.status_code == 200:
                     result = response.json()
                     if result.get("truncated"):
-                        logger.warning("Agent37 cut the output of a command in %s to 512 KB per stream: %.200s",
-                                       self.sandbox_id, body["command"])
+                        logger.warning("Agent37 cut the output of a command of %d characters in %s to 512 KB per stream",
+                                       len(body["command"]), self.sandbox_id)
                     return _CompletedProcess(result["stdout"], result["stderr"], int(result["exit_code"]))
                 if response.status_code not in RESENDABLE:
                     raise Agent37Error(response)

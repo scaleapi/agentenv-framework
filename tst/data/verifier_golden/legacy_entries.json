@@ -2624,5 +2624,214 @@
  "aggregate_missing_a_source": {
   "raised": "RuntimeError: AggregateVerifiers: verifier_id(s) not found in context.metadata.verifications: ['gone']. Available: ['fs', 'judge', 'inner', 'no-rows']",
   "entry": null
+ },
+ "reward_empty": {
+  "raised": null,
+  "entry": {
+   "results": [
+    {
+     "id": "reward",
+     "score": 0.0,
+     "result": false,
+     "message": "reward file '/logs/verifier/reward.txt' missing or non-numeric (exit_code=0 timed_out=False)"
+    }
+   ],
+   "score": 0.0,
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": ""
+   }
+  }
+ },
+ "reward_nan_reads_as_a_pass": {
+  "raised": null,
+  "entry": {
+   "results": [
+    {
+     "id": "reward",
+     "score": 1.0,
+     "result": true,
+     "message": "reward=1.0 (exit_code=0 timed_out=False)"
+    }
+   ],
+   "score": 1.0,
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": "nan"
+   }
+  }
+ },
+ "reward_infinity_reads_as_a_pass": {
+  "raised": null,
+  "entry": {
+   "results": [
+    {
+     "id": "reward",
+     "score": 1.0,
+     "result": true,
+     "message": "reward=1.0 (exit_code=0 timed_out=False)"
+    }
+   ],
+   "score": 1.0,
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.txt": "inf"
+   }
+  }
+ },
+ "reward_json_with_one_key_scores_0": {
+  "raised": null,
+  "entry": {
+   "results": [
+    {
+     "id": "reward",
+     "score": 0.0,
+     "result": false,
+     "message": "reward file '/logs/verifier/reward.json' missing or non-numeric (exit_code=0 timed_out=False)"
+    }
+   ],
+   "score": 0.0,
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.json": {
+     "reward": 1
+    }
+   }
+  }
+ },
+ "reward_json_with_two_keys_scores_0": {
+  "raised": null,
+  "entry": {
+   "results": [
+    {
+     "id": "reward",
+     "score": 0.0,
+     "result": false,
+     "message": "reward file '/logs/verifier/reward.json' missing or non-numeric (exit_code=0 timed_out=False)"
+    }
+   ],
+   "score": 0.0,
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.json": {
+     "a": 1,
+     "b": 0
+    }
+   }
+  }
+ },
+ "reward_json_number": {
+  "raised": null,
+  "entry": {
+   "results": [
+    {
+     "id": "reward",
+     "score": 1.0,
+     "result": true,
+     "message": "reward=1.0 (exit_code=0 timed_out=False)"
+    }
+   ],
+   "score": 1.0,
+   "command": "bash /tests/test.sh",
+   "exit_code": 0,
+   "timed_out": false,
+   "stdout_artifact": {
+    "id": "inst-1__verifier-stdout-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stdout.txt"
+   },
+   "stderr_artifact": {
+    "id": "inst-1__verifier-stderr-tests-1790000000-000000000000",
+    "version": 1,
+    "s3_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt",
+    "object_url": "<objects>/verifier-outputs/tests/inst-1-1790000000-000000000000/stderr.txt"
+   },
+   "stdout_head": "3 passed",
+   "stderr_head": "",
+   "extracted_files": {
+    "/logs/verifier/reward.json": 1
+   }
+  }
  }
 }

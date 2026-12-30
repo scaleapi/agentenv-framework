@@ -78,10 +78,15 @@ from .extensions import (
     TaskObjectTrajectoryRequest,
     TaskTrajectoryRequest,
     TrajectoryEventsResponse,
+    TrajectoryConvertTask,
+    TrajectoryFromAtifRequest,
+    TrajectoryFromAtifResponse,
     TrajectoryMediaRequest,
     TrajectoryMediaResponse,
     TrajectoryPrescribeRequest,
     TrajectoryPrescribeResponse,
+    TrajectoryToAtifRequest,
+    TrajectoryToAtifResponse,
     TrajectoryObjectsResponse,
     AtifEventsResponse,
     AtifObjectsResponse,
@@ -97,6 +102,7 @@ from .extensions import (
     extension,
     request_fields,
 )
+from ._secrets import Secrets, header_secrets, query_credentials
 from .control_token import ControlTokenMiddleware
 from ._snapshot_state import SNAPSHOT_STATE_PARAM
 from .framework import (
@@ -150,6 +156,7 @@ from .tasks.v1 import (
 )
 from ..transfers import (
     HttpGetGrant,
+    HttpPartsPutGrant,
     HttpPostPolicyGrant,
     HttpPutGrant,
     NamespaceUploader,
@@ -225,6 +232,7 @@ __all__ = [
     "FieldSchema",
     "FilePart",
     "HttpGetGrant",
+    "HttpPartsPutGrant",
     "HttpPostPolicyGrant",
     "HttpPutGrant",
     "ImplementationOwner",
@@ -275,10 +283,15 @@ __all__ = [
     "AtifObjectsResponse",
     "AtifUploadedObjects",
     "TrajectoryLog",
+    "TrajectoryConvertTask",
+    "TrajectoryFromAtifRequest",
+    "TrajectoryFromAtifResponse",
     "TrajectoryMediaRequest",
     "TrajectoryMediaResponse",
     "TrajectoryPrescribeRequest",
     "TrajectoryPrescribeResponse",
+    "TrajectoryToAtifRequest",
+    "TrajectoryToAtifResponse",
     "TrajectoryObjectsResponse",
     "TrajectoryState",
     "TrajectoryUploadedObjects",
@@ -316,4 +329,7 @@ __all__ = [
     "serve",
     "staging_routes",
     "upload",
+    "Secrets",
+    "header_secrets",
+    "query_credentials",
 ]

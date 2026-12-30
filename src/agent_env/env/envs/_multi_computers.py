@@ -232,11 +232,14 @@ class Computers:
         """Once the gateway is up, before ``deployed``, the multi env's record, is registered: each computer that routes
         the multi env's websites, those its ``site_routing`` names or all, has its start tabs checked against their
         names as the cards declare them and the live hosts (``start_tab_problems``), then routes them once they're
-        ready and launches its held apps; each computer whose card says it follows the clock has its follower follow
-        the gateway's; then each computer's own record is kept in ``deployed`` (``record``)."""
+        ready, presenting its own control token to a gateway that requires role tokens, and launches its held apps;
+        each computer whose card says it follows the clock has its follower follow the gateway's; then each computer's
+        own record is kept in ``deployed`` (``record``)."""
         if self._routes:
             # Selected by the name each website is served as, its environment_name, which its card's name needn't be.
             routed = {name: await sites.deployed_sites([deployed], services=only) for name, only in self._routes.items()}
+            if deployed.require_role_tokens:  # the gateway then asks each computer's requests for the computer's token
+                routed = {name: [{**site, "presents_token": True} for site in found] for name, found in routed.items()}
             if problems := [f"computer {env.environment_name!r}: {problem}" for env in self.every
                             if env.environment_name in routed for problem in start_tab_problems(
                                 env, self._entries.get(env.environment_name), [

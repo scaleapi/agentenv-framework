@@ -26,7 +26,7 @@ def docker(monkeypatch):
         failed = state["fails"].get(argv[1], "")
         return subprocess.CompletedProcess(argv, 1 if argv[1] in state["fails"] else 0, failed, failed)
 
-    monkeypatch.setattr(published_image.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(published_image, "published_pinned", lambda image: state["served"])
     monkeypatch.setattr(published_image, "read_manifest", lambda ref, auth: {"manifests": [
         {"digest": f"sha256:{'b' * 64}", "platform": {"os": "linux", "architecture": "arm64"}},
@@ -83,9 +83,33 @@ def test_sources_nothing_has_published_and_ones_agent_env_doesnt_publish_are_bui
                                   "mcp-slack", str(tmp_path)]
 
 
-def test_a_failed_build_raises_with_dockers_output(docker):
+def test_a_build_that_fails_twice_raises_with_dockers_output(docker, monkeypatch):
+    pauses = []
+    monkeypatch.setattr(published_image.time, "sleep", pauses.append)
     docker["served"] = None
     docker["fails"]["build"] = "no such file: Dockerfile"
 
     with pytest.raises(RuntimeError, match=r"docker build of env-gateway failed \(exit 1\):\nno such file: Dockerfile"):
         _make()
+    assert [call[0] for call in docker["calls"]] == ["build", "build"]
+    assert pauses == [published_image.BUILD_RETRY_PAUSE_S]
+
+
+def test_a_build_a_registry_refused_once_is_built_again_after_a_pause(docker, monkeypatch, caplog):
+    """A registry answering 429 for a base layer, or PyPI not in time, fails one build; the second goes through."""
+    pauses = []
+    monkeypatch.setattr(published_image.time, "sleep", pauses.append)
+    docker["served"] = None
+    run = subprocess.run
+
+    def refused_once(argv, **kwargs):
+        if argv[1] == "build" and not pauses:
+            return subprocess.CompletedProcess(argv, 1, "429 Too Many Requests", "")
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", refused_once)
+
+    _make()
+
+    assert [call[0] for call in docker["calls"]] == ["build"] and pauses == [published_image.BUILD_RETRY_PAUSE_S]
+    assert "built once more in 30 s" in caplog.text and "429 Too Many Requests" in caplog.text

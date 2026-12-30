@@ -268,6 +268,9 @@ def _platform(base: ComputerArtifact, driver: ComputerDriverEnv) -> list[str]:
         problems += [f"driver: its service {service.name!r} runs as root, and {base.id}'s {init} runs every program as "
                      f"{base.session.user}" for service in install.services if service.scope == "system"]
         problems += _apt_on_omarchy(driver.install, os, "driver", driver.id)
+    if os.type == "android" and driver.placement != "beside":
+        problems.append(f"driver: {driver.id} runs {driver.placement} the computer, and an Android phone can't run "
+                        "it; its driver runs beside the phone, in the launcher: set placement = \"beside\" in its env.toml")
     return problems
 
 

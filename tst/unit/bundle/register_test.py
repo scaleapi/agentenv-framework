@@ -369,10 +369,10 @@ def test_a_shared_store_refuses_a_credential_or_reference_in_env_vars_and_a_url_
     assert refused.value.problems == (
         "tasks/t.json: [0].env_vars.API_KEY: its name looks like a secret's and it's set, which a shared store shows "
         "to anyone who reads it; leave it out, for whatever runs the task to give it",
-        "tasks/t.json: [0].env_vars.DB_URL: it's a reference, and nothing resolves one in a step's env vars, so the run "
-        "would get the reference itself; leave it out, for whatever runs the task to give it",
-        "tasks/t.json: [0].env_vars.TOKEN: it's a reference, and nothing resolves one in a step's env vars, so the run "
-        "would get the reference itself; leave it out, for whatever runs the task to give it",
+        "tasks/t.json: [0].env_vars.DB_URL: it's a reference, and nothing resolves one in a step's env vars or model "
+        "headers, so the run would get the reference itself; leave it out, for whatever runs the task to give it",
+        "tasks/t.json: [0].env_vars.TOKEN: it's a reference, and nothing resolves one in a step's env vars or model "
+        "headers, so the run would get the reference itself; leave it out, for whatever runs the task to give it",
         "tasks/t.json: [1].metadata.wiki names http://localhost:8080, which only this machine reaches")
 
 

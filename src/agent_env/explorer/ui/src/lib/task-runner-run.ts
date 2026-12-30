@@ -93,7 +93,8 @@ export interface InstancePoll {
   startedInstanceId: string | null;
 }
 
-/** Reconcile one GET /instances page against the last one; null when nothing shown changed. */
+/** Reconcile one GET /instances page against the last one; null when nothing shown changed. A run's stored result
+ *  is written a moment after its status turns terminal, so a page where only that arrived is a change. */
 export function reconcileInstances(
   items: Instance[],
   previousSnapshot: string,
@@ -101,7 +102,12 @@ export function reconcileInstances(
   pendingRun: boolean,
 ): InstancePoll | null {
   const snapshot = JSON.stringify(
-    items.map(i => `${i.instance_id}:${i.status}:${i.current_step}`),
+    items.map(
+      i =>
+        `${i.instance_id}:${i.status}:${i.current_step}:${
+          (i.result_line as { text?: string } | null | undefined)?.text ?? ''
+        }`,
+    ),
   );
   if (snapshot === previousSnapshot) return null;
   const started = pendingRun

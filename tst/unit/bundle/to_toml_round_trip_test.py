@@ -83,6 +83,15 @@ def test_an_mcp_server_env_reads_back_with_its_name_provider_and_the_image_its_d
         assert written == {name: data for name, data in original.items() if name != "unread.md"}
 
 
+def test_an_mcp_server_env_reads_back_with_its_settings_still_references(home):
+    settings = {"CRM_API_KEY": "secret:crm-api-key", "CRM_REGION": "env:CRM_REGION", "CRM_PAGE_SIZE": 50}
+    MCPServerEnv.put(id="crm", docker_image_artifact=context_image(home, "crm-image"), environment_name="crm",
+                     settings=settings, secret_settings=["CRM_API_KEY"])
+
+    with _read_back(home, [{"id": "env", "type": "deploy_env", "env_id": "crm"}], "env", "crm") as (read, _):
+        assert (read.settings, read.secret_settings) == (settings, ["CRM_API_KEY"])
+
+
 def test_a_multi_env_reads_back_naming_its_envs_in_order(home):
     children = [_env(home, "slack"), _env(home, "gmail")]
     MultiEnv.put(id="suite", mcp_server_envs=children, name="suite-gateway")

@@ -42,7 +42,8 @@ def problems(steps: list[TaskStep], outside: list[str]) -> list[str]:
         step.id: step.prompt_id for step in steps if step.type == "prompt_agent" and step.agent_name in outside
     })
     for step in steps:
-        why = ["retry_config can replay an outside turn"] if step.retry_config is not None else []
+        retry = step.retry_config
+        why = ["retry_config can replay an outside turn"] if retry is not None and not retry.implied else []
         if check := CHECKS.get(step.type):
             why += check(step, scope)
         found.extend(f"step {step.id!r}: {reason}" for reason in why)
@@ -144,7 +145,8 @@ CHECKS: dict[str, Callable[..., list[str]]] = {
     "rubrics_verifier": _rubrics_verifier,
     "always_on_agent_verifier": _rubrics_verifier,
     **dict.fromkeys((
-        "verify_a2a_agent_card", "verify_a2a_agent_config_identity", "verify_a2a_agent_mcp", "verify_a2a_builtin_tools",
+        "verify_a2a_agent_card", "verify_a2a_agent_config_identity", "verify_a2a_agent_mcp", "verify_a2a_atif",
+        "verify_a2a_builtin_tools",
         "verify_a2a_control_token", "verify_a2a_core_protocol", "verify_a2a_install", "verify_a2a_modalities", "verify_a2a_peer_agents",
         "verify_a2a_role", "verify_a2a_skill_config", "verify_a2a_snapshot", "verify_a2a_system_prompt",
         "verify_a2a_trajectory",
@@ -158,7 +160,8 @@ UNAFFECTED = frozenset({
     "browser_release_context", "browser_set_cookies", "browser_sign_in", "browser_set_local_storage", "build_mcp_cli",
     "combine_universe_verdicts", "computer_exec", "configure_scheduled_checks", "deploy_env", "deploy_sandbox", "end_browser_recording",
     "end_computer_recording", "start_browser_recording", "start_computer_recording", "env_outcome_verifier",
-    "modify_env_tool_access", "reset_env", "review", "user_sim_judge",
+    "modify_env_tool_access", "reset_env", "review", "user_interaction_grading",
+    "user_sim_judge",
     "run_container_unit_tests_verifier", "run_docker_container", "set_env_clock_rate", "snapshot_env", "snapshot_computer_env",
     "sync_env_clock",
     "validation_gate_aggregator", "verify_env_card", "verify_env_core_protocol", "verify_mcp_tool_schema",

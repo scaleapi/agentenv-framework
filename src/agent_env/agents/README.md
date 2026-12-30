@@ -32,7 +32,28 @@ turn off becomes `--disallowedTools`, which keeps the CLI's defaults for the res
 `--strict-mcp-config`, so its MCP servers are only the task env's. A `deploy_agent` `peer_tools: false` also leaves out the peer_agents MCP
 server, so the agent can't message the task's other agents; an agent whose agent-config takes no `peer_tools` fails
 the deploy. A `deploy_agent` `web_tools: false` adds `WebSearch` and `WebFetch` to `--disallowedTools`, whatever
-`builtin_tools` selects. Tool search is off unless the agent's environment sets
+`builtin_tools` selects. A `deploy_agent` `egress_proxy` (`sandbox_name` and `port` of a `deploy_sandbox` step that
+serves an explicit HTTP proxy, optionally `container_name` and `ca_cert_path`) sends the agent's web traffic through
+that proxy: the step needs an allowlist `network_policy`, adds the proxy's exact tunnel host to it, and sets the
+`HTTP(S)_PROXY` and `ALL_PROXY` variables, which the CLI and the commands it runs read. `NO_PROXY` keeps loopback,
+the model endpoint, the envs it is registered with and any host the step's own `NO_PROXY` names direct; other
+allowlisted hosts stay on the proxy, since `NO_PROXY` also matches their subdomains. A step that sets its own proxy
+variables is refused. As
+under any restricting policy, the agent's own web tools are off unless the step sets `web_tools: true`, which also
+turns on hosted search, a path that doesn't go through the proxy. The proxy must take forward requests and `CONNECT`
+through the provider's tunnel, which is up to the provider. With `ca_cert_path`, for a proxy that intercepts TLS, the step reads that one public
+certificate from the proxy's sandbox, refuses anything but a single CA certificate with no key, appends it to the
+agent's `/etc/agentenv/ca.pem` and `ca-bundle.pem` before the agent's first prompt, and records its SHA-256 on the
+deployed agent; nothing is stored. While an agent clock is armed the image's own clock proxy takes the CLI's proxy
+variables, so an agent behind `egress_proxy` should not be armed. `egress_proxy` can't be combined with the step's
+`sandbox_name`: a restricting policy can't be applied to an existing sandbox, so the deploy is refused. `NO_PROXY` is
+fixed at deploy, so a host the agent learns later (another agent's URL, an env outside `env_ids`) goes through the
+proxy. Only the antigravity, claude-code, codex, grok-build, letta-code, muse-code, opencode and prime-agent images ship those two
+files and point `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` at them. On any other image
+`ca_cert_path` fails: the step closes the agent and raises `egress_proxy could not add the proxy's CA to the agent's
+trust files: no /etc/agentenv/ca.pem`. A client that ignores those variables rejects an intercepting proxy. The CA is
+appended as root in the agent's container on a VM, and as the provider's exec user otherwise; the step fails if any
+append fails. Tool search is off unless the agent's environment sets
 `ENABLE_TOOL_SEARCH`, so the CLI sends the env's tools and its own up front. The names are `ClaudeCodeTool`'s in
 `claude_bridge.py`: every tool the pinned CLI has, though which it offers by default depends on the model. A test fails
 when the Dockerfile's `CLAUDE_CODE_VERSION` moves, until `ClaudeCodeTool` and `TOOLS_CLI_VERSION` move with it.
@@ -81,7 +102,7 @@ The A2A server starts with the real-time marker, so it and its records stay on r
   take (`agent_clock = "utils/agent_clock"` in `shared_sources.toml`), so changing it rebuilds no computer base. The
   bridge imports it, and the image and `install.sh` copy it beside the bridge with the clock's `clockpage.py`, whose
   layout and check it reads the page by, so every agent put on the clock, OpenCode's, Letta Code's, Antigravity's,
-  Codex's, Grok Build's and Muse Code's too, goes out the same way.
+  Codex's, Grok Build's, Muse Code's and Prime Agent's too, goes out the same way.
 - **Codex's CLI on real time.** The Codex CLI is a static binary, which the preloaded library never reaches, so it
   keeps real time whatever the clock; the commands it runs read the env's time. While the clock is armed, each CLI
   run's model relay puts the env's date, read from `date`, where the CLI writes its own, and refuses a call it can't date
@@ -92,6 +113,9 @@ The A2A server starts with the real-time marker, so it and its records stay on r
 - **Muse Code's CLI on real time.** The Muse Code CLI is a static binary too, so it keeps real time whatever the clock,
   while the commands it runs read the env's time. While the clock is armed, each CLI run's model relay puts the env's
   date, read from `date`, where the CLI writes its own, and refuses a call it can't date (`muse_date.py`).
+- **Prime Agent's CLI on the env's clock.** The Prime Agent CLI is a glibc binary and its Python kernel a glibc build,
+  so the preloaded libfaketime reaches both: the date its system prompt gives the model, its session logs and every
+  command the model runs read the env's time, and no relay rewrite is needed.
 
 Started as a user other than root, the image runs the A2A server alone, on real time, as before.
 
@@ -154,6 +178,17 @@ model relay that adds the run's attribution and counts usage, and takes its mode
 `install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. Its image and an install fetch
 the pinned CLI from Meta and check its sha256. Its folder's `README.md` covers the extensions it implements.
 
+`agents/prime-agent/` runs Prime Intellect's [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) CLI behind
+the protocol's A2A agent framework: each turn is one headless `prime-agent --mode json` run, without its daemon, resumed
+in the context's session, each context with an agent dir of its own whose `settings.json` takes the task env's MCP
+servers, and its JSON events are the turn's trajectory. Name it as `prime-agent`, its alias, or by its id,
+`@local/agentenv-framework/agents/prime-agent`. It calls the `[model]` endpoint as an OpenAI-compatible one,
+`<base>/v1/chat/completions`, through a model relay that adds the run's attribution and counts usage, and takes its
+model from the prompt, else `PrimeIntellect/INTELLECT-4`, which runs with the CLI's own catalog entry for it. It
+declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host, with glibc 2.35 or newer. Its image
+and an install fetch the pinned CLI from Prime Intellect's GitHub release and check its sha256. Its folder's
+`README.md` covers the extensions it implements.
+
 `agents/antigravity/` runs Google's [Antigravity SDK](https://pypi.org/project/google-antigravity/) behind the
 protocol's A2A agent framework, in process rather than a CLI: each turn is one `Agent.chat()` of the SDK, resumed in the
 context's SDK conversation, the task env's MCP servers are its streamable-HTTP servers, and its streamed steps, with each
@@ -205,12 +240,12 @@ it as `hermes`, its alias, or by its id, `@local/agentenv-framework/agents/herme
 an OpenAI-compatible one, `<base>/v1/chat/completions`, and takes its model from the prompt, else
 `anthropic/claude-sonnet-4-6`. Its folder's `README.md` covers the extensions it implements.
 
-A release publishes Antigravity's, Codex's, Gemini's, Grok Build's, Muse Code's, Hermes', OpenCode's, pi's, OpenHands'
-and Pydantic AI's images too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`,
+A release publishes Antigravity's, Codex's, Gemini's, Grok Build's, Muse Code's, Hermes', OpenCode's, pi's, Prime
+Agent's, OpenHands' and Pydantic AI's images too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-codex:src-<hex>`, `ghcr.io/scaleapi/agentenv-gemini:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-grok-build:src-<hex>`, `ghcr.io/scaleapi/agentenv-muse-code:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-hermes:src-<hex>`, `ghcr.io/scaleapi/agentenv-opencode:src-<hex>`, `ghcr.io/scaleapi/agentenv-pi:src-<hex>`,
-`ghcr.io/scaleapi/agentenv-openhands:src-<hex>` and `ghcr.io/scaleapi/agentenv-pydantic-ai:src-<hex>`, each built again only when its folder changes, and a run deploys
+`ghcr.io/scaleapi/agentenv-prime-agent:src-<hex>`, `ghcr.io/scaleapi/agentenv-openhands:src-<hex>` and `ghcr.io/scaleapi/agentenv-pydantic-ai:src-<hex>`, each built again only when its folder changes, and a run deploys
 them as it does Claude Code's: it pulls the image
 published for the sources installed, by its digest, and builds it from the agent's folder only when it can't.
 
@@ -226,4 +261,4 @@ others'. It has no alias and no smoke task: with nobody driving it, a prompt onl
 
 `agent-env run agents` runs every agent's smoke task, pulling or building each image; `--task claude-code-smoke` runs
 Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task grok-build-smoke` Grok Build's, `--task muse-code-smoke` Muse Code's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
-`--task antigravity-smoke` Antigravity's, `--task pi-smoke` pi's, `--task openhands-smoke` OpenHands', `--task pydantic-ai-smoke` Pydantic AI's.
+`--task antigravity-smoke` Antigravity's, `--task pi-smoke` pi's, `--task prime-agent-smoke` Prime Agent's, `--task openhands-smoke` OpenHands', `--task pydantic-ai-smoke` Pydantic AI's.

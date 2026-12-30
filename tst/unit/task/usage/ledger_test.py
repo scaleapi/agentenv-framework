@@ -17,9 +17,10 @@ from agent_env.config.model import ModelRole
 import agent_env.task.task as task_mod
 from agent_env.store import LocalSqliteDocumentStore
 from agent_env.task.store import SupersededAttemptError, TaskInstanceStore, get_task_instance_store, \
-    set_task_instance_store
+    record_running_usage, record_task_failure, record_usage, register_task_instance, set_task_instance_store
 from agent_env.task.task import Task
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task.usage.ledger import entries_of
+from agent_env.task_step.context import ATTEMPT_EPOCH, STEP_TRY, TaskStepContext
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.usage import StepUsage
 
@@ -180,3 +181,51 @@ async def test_a_runner_that_sets_no_attempt_epoch_gets_its_runs_usage_without_r
         context=TaskStepContext())
     assert _ledger(store, context.instance_id) == [(None, "ask", 100), (None, "next", 5)]
     assert store.get(context.instance_id).usage_total["input_tokens"] == 105
+
+
+async def _try(step, context, epoch, step_try):
+    """``step`` run as a runner that retries it under one epoch runs it: under the run's epoch and the try it numbers."""
+    epoch_token, try_token = ATTEMPT_EPOCH.set(epoch), STEP_TRY.set(step_try)
+    try:
+        await step.execute(context)
+    finally:
+        STEP_TRY.reset(try_token)
+        ATTEMPT_EPOCH.reset(epoch_token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tries, kept", [((1, 2, 3), [(1, 100), (2, 40), (3, 60)]), ((None,) * 3, [(None, 60)])])
+async def test_a_step_run_again_under_one_epoch_keeps_each_try_its_runner_numbers(store, tries, kept):
+    """As a durable-execution retry of one step: every try under the run's epoch, a failed try's entries written
+    before the next starts, the last failure recorded as the run's. A try nobody numbers replaces the one before."""
+    instance = register_task_instance("t", 1, 1, instance_id="run-1")
+    for n, (step_try, spent) in enumerate(zip(tries, (100, 40, 60)), start=1):
+        context = TaskStepContext(instance_id=instance.instance_id)
+        with pytest.raises(RuntimeError) as failed:
+            await _try(_Spends("ask", input_tokens=spent, fail_on={1}), context, instance.attempt_epoch, step_try)
+        if n < len(tries):
+            assert await record_usage(instance.instance_id, entries_of(context.metadata["step_usage"], ["ask"]))
+        else:
+            await record_task_failure(instance.instance_id, "ask", context, failed.value, "2026-12-15 00:00 UTC",
+                                      instance.attempt_epoch)
+    ledger = store.get(instance.instance_id).usage
+    assert [(e.get("step_try"), e["input_tokens"]) for e in ledger] == kept
+    assert {e["attempt"] for e in ledger} == {instance.attempt_epoch}
+
+
+@pytest.mark.asyncio
+async def test_a_tries_running_snapshots_replace_each_other_beside_the_try_before(store):
+    instance = register_task_instance("t", 1, 1, instance_id="run-1")
+
+    def entry(step_try, turns, input_tokens):
+        return {"attempt": 0, "step_id": "ask", "step_try": step_try, "role": "solver", "turns": turns,
+                "input_tokens": input_tokens, "output_tokens": 1, "partial": False}
+
+    assert await record_usage(instance.instance_id, [entry(1, 3, 100)])
+    for step_try, turns, input_tokens in ((2, 1, 40), (2, 2, 70), (2, 1, 40)):
+        await record_running_usage(instance.instance_id, [entry(step_try, turns, input_tokens)])
+
+    ledger = store.get(instance.instance_id).usage
+    assert [(e["step_try"], e["turns"], e["input_tokens"], bool(e.get("running"))) for e in ledger] == [
+        (1, 3, 100, False), (2, 2, 70, True)]
+    assert store.get(instance.instance_id).usage_total["input_tokens"] == 170

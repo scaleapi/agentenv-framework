@@ -96,7 +96,7 @@ def _report(imported: BundleImport, folder: Path) -> None:
               help="Skip, rather than emulate, a computer env's arch the provider it composes on doesn't run "
                    "natively; a later register or env build builds it.")
 @click.option("--skip-lint", is_flag=True,
-              help="Register tasks agent-env task lint refuses for its own rules (a field no step reads, a headline or aggregate source that grades nothing), saying them; a step's own config problems still refuse it.")
+              help="Register tasks agent-env task lint refuses for its own rules (a field no step reads, a headline or aggregate source that grades nothing, a headline that can't be the reward), saying them; a step's own config problems still refuse it.")
 def register(folder: Path, tasks: tuple[str, ...], evals: tuple[str, ...], prefix: str | None,
              dry_run: bool, yes: bool, sandbox: str | None, no_emulate: bool, skip_lint: bool):
     """Write the bundle at FOLDER into the configured stores under registry ids, so whatever runs the stores' tasks

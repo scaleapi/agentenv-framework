@@ -1,0 +1,34 @@
+# What an emulator computer's base layer holds beside Google's SDK, which its artifact pins, each pinned by sha256.
+
+# The Python the driver's venv runs on, beside the device: python-build-standalone's CPython 3.12.16, the release
+# computers/vm_bundle/macos/lib.sh and computers/disk/windows/setup.ps1 pin, for x86_64 Linux. Laid out in base/python.
+[python]
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-x86_64-unknown-linux-gnu-install_only.tar.gz"
+sha256 = "6a79e922e50006b601f29e688407659da1c2b86ebcd4e9c7254cf234be8b89de"
+
+# The shared libraries Google's emulator opens as it starts, even headless, which the launcher image doesn't hold:
+# libX11 and libX11-xcb and what they need. Ubuntu 24.04's packages from a dated snapshot; their
+# usr/lib/x86_64-linux-gnu is laid out in the base layer's lib, which the emulator finds through LD_LIBRARY_PATH.
+[[library]]
+url = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libx/libx11/libx11-6_1.8.7-1ubuntu0.1_amd64.deb"
+sha256 = "9102f73477081a9a57994c80587ca9760341f644ed51bdfa46f2248083d418b3"
+
+[[library]]
+url = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libx/libx11/libx11-xcb1_1.8.7-1ubuntu0.1_amd64.deb"
+sha256 = "5ce7093e58aaaf753ed0904351a4e07f209e0c282ee8ef4f5f7988d0b40dccc1"
+
+[[library]]
+url = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libx/libxcb/libxcb1_1.15-1ubuntu2_amd64.deb"
+sha256 = "e1c6611d11ad7398326f1bf028afc34c3b14c51d917a3426b966ed4b9687fa58"
+
+[[library]]
+url = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libx/libxau/libxau6_1.0.9-1build6_amd64.deb"
+sha256 = "e40d29f1d1a62393bacaedebe0da3d9006084152a9f7e5e029293f08ce1c5c80"
+
+[[library]]
+url = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu6_amd64.deb"
+sha256 = "bcd336fce11ce2a45f34d0f95e6980af22529f22147e8f98c156e5cee8ee42bb"
+
+[[library]]
+url = "https://snapshot.ubuntu.com/ubuntu/20261201T000000Z/pool/main/libb/libbsd/libbsd0_0.12.1-1build1.1_amd64.deb"
+sha256 = "f3857b0863ac5cfd4263e9bf6cfb1d4be88d5321e4070d5bc2b62b0949e6c86f"

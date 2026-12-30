@@ -30,7 +30,7 @@ from agent_env.a2a_agent import A2AAgent
 from agent_env.a2a_agent.a2a_agent import TAKES_CREDENTIALS
 from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
 from agent_env.config import ConfigError, get_config
-from agent_env.config.model import ModelRole, endpoint_host
+from agent_env.config.model import ModelRole, check_header, endpoint_host
 from agent_env.entity.scopes import FieldScope
 from agent_env.env.envs.computer.utils.boot import control_token as new_control_token
 from agent_env.providers.sandbox_providers.local_docker.provider import (
@@ -43,7 +43,8 @@ from agent_env.providers.sandbox_providers.local_docker.provider import (
 from agent_env.store.base import NotFoundError
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.deploy_agent import picks_another_agent
 from agentenv_protocol.types import CONTROL_TOKEN_ENV
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,7 @@ REQUIRED_PARAMS_KEY = "required_params"
 REQUIRED_PARAMS_HOST_KEY = "required_params_host"
 OPTIONAL_PARAMS_KEY = "optional_params"
 OPTIONAL_PARAMS_HOST_KEY = "optional_params_host"
+_RUN_KEY_HOW = "litellm_api_key in the run's overrides"
 A2A_PORT_KEY = "a2a_port"
 WORKDIR_HOST_KEY = "workdir_host"
 USER_HOST_KEY = "user_host"
@@ -93,6 +95,7 @@ def _build_param_resolvers(
     sandbox_type: Optional[str] = None,
     trust_lines: str = "",
     replaced: Optional[HostPlace] = None,
+    model_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, Callable[[], str]]:
     """Per-install registry: required_params name -> zero-arg resolver returning the raw value.
 
@@ -121,6 +124,13 @@ def _build_param_resolvers(
             )
         return getattr(replaced, field)
 
+    def _resolve_litellm_api_key() -> str:
+        if not litellm_api_key_override:
+            return config.get_sandbox_litellm_api_key(_RUN_KEY_HOW)
+        key = config.resolve_reference(litellm_api_key_override)
+        config.refuse_kept_model_key([key], "litellm_api_key")
+        return key
+
     def _resolve_container() -> str:
         if container_name is None:
             raise KeyError(
@@ -141,15 +151,29 @@ def _build_param_resolvers(
         "host_workdir":   lambda: _replaced("workdir"),
         "host_user":      lambda: _replaced("user"),
         # Config-sourced (from agent-env config)
-        "litellm_api_key":   lambda: (config.resolve_reference(litellm_api_key_override) if litellm_api_key_override
-                                      else config.get_litellm_api_key()),
+        "litellm_api_key":   _resolve_litellm_api_key,
         "litellm_base_url":  lambda: host_url_for(config.get_litellm_base_url(), sandbox_type),
-        # A JSON object, {} when [model.headers] is unset.
-        "litellm_extra_headers": lambda: json.dumps(config.get_model_headers(config.get_litellm_base_url())),
+        # A JSON object: the step's model headers, else [model.headers], {} when neither is set.
+        "litellm_extra_headers": lambda: json.dumps(
+            model_headers or config.get_sandbox_model_headers(config.get_litellm_base_url())
+        ),
         # KEY='VALUE' lines pointing TLS clients at the local transfer CA, which grants on a sandbox on this machine
         # need; empty elsewhere. Asking for it puts the CA's files where the lines point.
         "trust_env":         lambda: trust_lines,
     }
+
+
+def _headers(value: Any, what: str) -> Optional[dict[str, str]]:
+    """``value`` as model headers, header names to values HTTP can carry; None for none, as for an empty mapping, which
+    leaves [model.headers] in place as an unset field does, so a bundle export that leaves the field out changes
+    nothing."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
+        raise ValueError(f"{what} must map header names to strings")
+    for name, header in value.items():
+        check_header(name, header, what)
+    return dict(value) or None
 
 
 def _installed_model_host(agent: A2AAgent) -> Optional[str]:
@@ -165,8 +189,10 @@ def _installed_model_host(agent: A2AAgent) -> Optional[str]:
 
 class InstallAgentTaskStep(TaskStep):
     type: ClassVar[str] = "install_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = (EntityRef.agent("a2a_agent_id", version_field="a2a_agent_version"),)
-    field_scopes = {**TaskStep.field_scopes, "a2a_agent_id": FieldScope.USER, "a2a_agent_version": FieldScope.USER}
+    field_scopes = {**TaskStep.field_scopes, "a2a_agent_id": FieldScope.USER, "a2a_agent_version": FieldScope.USER,
+                    "model_headers": FieldScope.USER}
 
     def __init__(
         self,
@@ -179,6 +205,7 @@ class InstallAgentTaskStep(TaskStep):
         agent_name: str = TaskStep.DEFAULT_AGENT_NAME,
         a2a_port: Optional[int] = None,
         workspace_dir: Optional[str] = None,
+        model_headers: Optional[dict[str, str]] = None,
         depends_on: Optional[list[TaskStepDependency]] = None,
         fail_task_on_error: bool = True,
     ):
@@ -190,6 +217,9 @@ class InstallAgentTaskStep(TaskStep):
         self.agent_name = agent_name
         self.a2a_port = a2a_port
         self.workspace_dir = workspace_dir
+        # The headers the installed agent's model calls carry, in place of [model.headers]: what a deploy_agent
+        # step's LITELLM_EXTRA_HEADERS env var is to its agent.
+        self.model_headers = _headers(model_headers, f"install_agent '{id}': `model_headers`")
 
     def to_dict(self) -> dict:
         base = super().to_dict()
@@ -200,6 +230,8 @@ class InstallAgentTaskStep(TaskStep):
         base["agent_name"] = self.agent_name
         base["a2a_port"] = self.a2a_port
         base["workspace_dir"] = self.workspace_dir
+        if self.model_headers is not None:
+            base["model_headers"] = self.model_headers
         return base
 
     @classmethod
@@ -213,6 +245,7 @@ class InstallAgentTaskStep(TaskStep):
             agent_name=data.get("agent_name", TaskStep.DEFAULT_AGENT_NAME),
             a2a_port=data.get("a2a_port"),
             workspace_dir=data.get("workspace_dir"),
+            model_headers=data.get("model_headers"),
         )
 
     def preflight(self) -> list[str]:
@@ -231,17 +264,26 @@ class InstallAgentTaskStep(TaskStep):
         fields["a2a_agent_id"], fields["a2a_agent_version"] = self._agent_ref(context)
         return fields
 
+    def _model_headers(self, context: TaskStepContext) -> Optional[dict[str, str]]:
+        """The model headers this run's agent carries: this step's ``step_params`` override, else the step's own; None
+        for [model.headers]."""
+        run = _headers(self.step_param_overrides(context).get("model_headers"),
+                       f"install_agent '{self.id}': the run's `model_headers`")
+        return run if run is not None else self.model_headers
+
     def _agent_ref(self, context: TaskStepContext) -> tuple[str, Optional[int]]:
         """The agent id and version this run installs: this step's ``step_params`` override names both, else the
-        run-wide ``a2a_agent_id`` override or the step's agent, at the step's version."""
+        step's agent at the step's version, or another agent the run-wide ``a2a_agent_id`` names at the run-wide
+        ``a2a_agent_version`` (latest when unset)."""
         step_overrides = self.step_param_overrides(context)
         if "a2a_agent_id" in step_overrides:
             return step_overrides["a2a_agent_id"], step_overrides.get("a2a_agent_version")
         # Honor `--a2a-agent-id` override (same pattern as DeployAgentTaskStep) — lets the
         # caller swap which agent gets installed without rewriting the task definition.
         user_overrides = context.metadata.get("user_overrides", {})
-        a2a_agent_id = user_overrides.get("a2a_agent_id") or self.a2a_agent_id or get_config().get_default_a2a_agent_id()
-        return a2a_agent_id, self.a2a_agent_version
+        if picks_another_agent(user_overrides, self.a2a_agent_id):
+            return user_overrides["a2a_agent_id"], user_overrides.get("a2a_agent_version")
+        return self.a2a_agent_id or get_config().get_default_a2a_agent_id(), self.a2a_agent_version
 
     async def execute(self, context: TaskStepContext) -> TaskStepContext:
         from agent_env.providers.sandbox_providers.sandbox_provider import (
@@ -355,6 +397,7 @@ class InstallAgentTaskStep(TaskStep):
             sandbox_type=None if host_mode else sandbox.type,
             trust_lines=trust_lines,
             replaced=replaced,
+            model_headers=self._model_headers(context),
         )
         resolved: dict[str, str] = {}
         for name in required_params:

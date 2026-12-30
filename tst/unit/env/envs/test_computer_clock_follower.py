@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 import agent_env
+from agentenv_protocol import CONTROL_TOKEN_HEADER
 from agentenv_protocol.computer import clock as protocol_clock
 
 CLOCK = Path(agent_env.__file__).parent / "utils" / "faketime_clock"
@@ -42,10 +43,13 @@ def _clockpage(page: Path):
 
 class Gateway:
     """A watch that holds while ``after`` is the current version (``hold`` seconds), answers the clock's state with
-    its receive and send stamps, and records each watch's version, follower and token."""
+    its receive and send stamps, and records each watch's version, follower and token, and the token it carries in
+    ``CONTROL_TOKEN_HEADER``. Behind a front door that takes Authorization off every request (``strips_authorization``,
+    as ARP's tunnels do), no watch's Authorization arrives, so the header is the only way its token reaches the gateway."""
 
-    def __init__(self, hold: float = 5.0):
-        self.hold, self.watches = hold, []
+    def __init__(self, hold: float = 5.0, strips_authorization: bool = False):
+        self.hold, self.watches, self.header_tokens = hold, [], []
+        self.strips_authorization = strips_authorization
         self.state = {"armed": False, "version": "boot:0"}
         self.changed = threading.Condition()
         gateway = self
@@ -55,7 +59,8 @@ class Gateway:
                 received = time.time()
                 query = {key: values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
                 gateway.watches.append((query.get("after", ""), query.get("follower"),
-                                        self.headers.get("Authorization")))
+                                        None if gateway.strips_authorization else self.headers.get("Authorization")))
+                gateway.header_tokens.append(self.headers.get(CONTROL_TOKEN_HEADER))
                 with gateway.changed:
                     if query.get("after", "") == gateway.state["version"]:
                         gateway.changed.wait(gateway.hold)
@@ -163,6 +168,22 @@ def test_it_follows_the_gateway_its_config_names_and_acknowledges_each_version_w
         assert follower.universe() == frozen.timestamp()
         follower.until(lambda: ("boot:2", "desktop", "Bearer read-token") in gateway.watches)
         assert "read-token" not in json.dumps(follower.status())
+    finally:
+        gateway.close()
+
+
+def test_its_watch_carries_the_read_token_in_the_control_token_header_too(follower):
+    """Behind ARP's tunnel, which removes Authorization, the header is the only way a computer's read token reaches its
+    gateway, which counts a watch as the computer's acknowledgement only with that token: without it, every clock write
+    that waits for followers would time out naming the computer."""
+    assert f'"{CONTROL_TOKEN_HEADER}"' in FOLLOWER.read_text()
+    gateway = Gateway(strips_authorization=True)
+    try:
+        gateway.set("boot:1", datetime(2020, 1, 1, tzinfo=timezone.utc), 1.0)
+        follower.configure({"watch_url": gateway.url, "name": "desktop", "token": "read-token"})
+        follower.until(lambda: follower.status().get("version") == "boot:1")
+        follower.until(lambda: ("boot:1", "desktop", None) in gateway.watches)  # the watch that acknowledges boot:1
+        assert set(gateway.header_tokens) == {"read-token"}
     finally:
         gateway.close()
 

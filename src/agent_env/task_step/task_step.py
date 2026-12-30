@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, Self
 
 from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.templates import TemplateKind, check_declarations, resolve_fields
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
 
@@ -47,6 +50,8 @@ class StepRole(StrEnum):
     GRADER = "grader"
     EVIDENCE = "evidence"
     AGENT = "agent"
+    ENVIRONMENT = "environment"  # deploys what the agent acts in
+    AGENT_SETUP = "agent_setup"  # deploys or installs an agent, or the user it talks to
     OTHER = "other"
 
 
@@ -77,6 +82,11 @@ class RetryConfig:
 
     retry_from_step_id: str
     max_retries: int = 1
+    # A step type's own default (``TaskStep.default_retry_config``), never written into the stored task.
+    implied: bool = dataclasses.field(default=False, compare=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"retry_from_step_id": self.retry_from_step_id, "max_retries": self.max_retries}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RetryConfig":
@@ -105,6 +115,9 @@ class TaskStep(ABC):
     # Fields holding paths into a run's context (``context_path_segments``), as dotted keys with ``[]`` / ``{}`` for each
     # element or value; a bundle rewrites the ids in them as it does entity_refs'.
     context_paths: ClassVar[tuple[str, ...]] = ()
+    # The fields whose templates resolve when the step runs (``resolve_templates``), by the path grammar context_paths
+    # uses, each with what its value becomes; everywhere else ``${`` is literal. Never inherited, as entity_refs isn't.
+    template_fields: ClassVar[Mapping[str, TemplateKind]] = {}
     # Each field of a scope other than the task's, by its path in the stored step; any other field is task-scoped. A
     # subclass merges its parent's. Such a field is optional, so a step written out without it still builds and runs.
     field_scopes: ClassVar[Mapping[str, FieldScope]] = {"metadata.attribution": FieldScope.USER}
@@ -119,6 +132,9 @@ class TaskStep(ABC):
             cls.entity_refs = None
         if "context_paths" not in vars(cls):
             cls.context_paths = ()
+        if "template_fields" not in vars(cls):
+            cls.template_fields = {}
+        check_declarations(cls)
 
     def __init__(
         self,
@@ -163,6 +179,11 @@ class TaskStep(ABC):
         fine. Task lint reports them as warnings, as it reports ``config_problems`` as errors."""
         return []
 
+    def default_retry_config(self, ancestors: list["TaskStep"]) -> Optional["RetryConfig"]:
+        """The retry a step of this type takes when its task gives it none (``ancestors``: the steps it depends on,
+        directly or not, in task order); None for no retry. A task's own ``retry_config`` always wins."""
+        return None
+
     def task_problems(self, steps: list["TaskStep"]) -> list[str]:
         """Problems this step has with the task's other steps (``steps``: all of them, this one included, in order),
         found without reading a store; empty when fine. A task with any is refused when it loads."""
@@ -183,12 +204,22 @@ class TaskStep(ABC):
         read."""
         return {**self.to_dict(), **self.step_param_overrides(context)}
 
+    async def resolve_templates(self, context: TaskStepContext) -> dict[str, Any]:
+        """This run's fields (``run_fields``) with every template in a declared field resolved, for the step to use
+        before its first side effect: a copy, never kept on the step, in the context or in ``to_dict``.
+        Records what each reference read, never its value, under ``metadata["templates"][<step id>]``. Raises one
+        ``TemplateError`` naming every reference that can't resolve."""
+        resolved = copy.deepcopy(self.run_fields(context))
+        if read := resolve_fields(self, resolved, os.environ):
+            context.metadata.setdefault("templates", {})[self.id] = read
+        return resolved
+
     def to_dict(self) -> dict[str, Any]:
         base: dict[str, Any] = {"id": self.id, "type": self.type, "version": self.version, "fail_task_on_error": self.fail_task_on_error}
         if self.depends_on is not None:
             base["depends_on"] = [dataclasses.asdict(d) for d in self.depends_on]
-        if self.retry_config is not None:
-            base["retry_config"] = dataclasses.asdict(self.retry_config)
+        if self.retry_config is not None and not self.retry_config.implied:
+            base["retry_config"] = self.retry_config.to_dict()
         if self.step_role != type(self).step_role:
             base["step_role"] = self.step_role.value
         return base

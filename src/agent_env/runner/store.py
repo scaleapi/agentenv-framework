@@ -16,6 +16,13 @@ from agent_env.store import Eq, Filter, In, Sort, UpdateSpec
 from agent_env.task_step.context import strip_redacted_keys
 
 RUNS_COLLECTION = "runs"
+# The runner an episode records its run under, naming the process that plays it as a LocalRunner names its own.
+EPISODE_RUNNER = "episode"
+# Set in an episode's owner by the versions that renew its ``seen``, the only episodes the reconciler fails.
+OWNER_RENEWS = "renews"
+# How often a process marks the runs it owns seen, and how long after its last mark it still counts as alive.
+OWNER_SEEN_SECONDS = 30
+OWNER_LEASE_SECONDS = 120
 
 # Terminal states are never overwritten: mark_terminal/set_running only act on a run that
 # is still QUEUED or RUNNING, so a completion racing a cancel can't resurrect a CANCELED run.
@@ -30,13 +37,14 @@ _indexed = None
 
 
 def _docs():
-    """The configured document store, with the indexes backing the two reads (status-by-run-id and the per-task
-    listing) made once per store: a caller that never ``start()``s a runner still gets them."""
+    """The configured document store, with the indexes backing its reads (status-by-run-id, the per-task listing and
+    the runs of an instance) made once per store: a caller that never ``start()``s a runner still gets them."""
     global _indexed
     docs = get_config().get_document_store()
     if _indexed is not docs:
         docs.ensure_index(RUNS_COLLECTION, ["run_id"], unique=True)
         docs.ensure_index(RUNS_COLLECTION, ["task_id", "created_at_utc"])
+        docs.ensure_index(RUNS_COLLECTION, ["instance_id"])
         _indexed = docs
     return docs
 
@@ -85,6 +93,16 @@ def active_runs(runner: str, limit: int = 100_000) -> list[RunRecord]:
     return [RunRecord.from_dict(d) for d in docs]
 
 
+def in_flight_runs(instance_id: str) -> list[RunRecord]:
+    """Every QUEUED/RUNNING run naming one instance: the run that made it, any that resumed it, and any submitted for
+    it under another task, which fails only once it starts."""
+    docs = _docs().query(
+        RUNS_COLLECTION,
+        Filter(conditions={"instance_id": [Eq(instance_id)], "status": _NON_TERMINAL}),
+    )
+    return [RunRecord.from_dict(d) for d in docs]
+
+
 def set_running(run_id: str) -> None:
     """QUEUED -> RUNNING once a worker slot frees. No-op if the run is no longer QUEUED
     (e.g. it was canceled while waiting for the slot)."""
@@ -95,13 +113,14 @@ def set_running(run_id: str) -> None:
     )
 
 
-def see(run_id: str) -> None:
-    """Mark a non-terminal run as still seen by its owner: what keeps an owner on another host counting as alive."""
-    _docs().update(
+def see(run_id: str) -> bool:
+    """Mark a non-terminal run as still seen by its owner: what keeps an owner on another host counting as alive.
+    Whether the run was still in flight to mark."""
+    return bool(_docs().update(
         RUNS_COLLECTION,
         Filter(conditions={"run_id": [Eq(run_id)], "status": _NON_TERMINAL}),
         UpdateSpec(set={"owner.seen": _now()}),
-    )
+    ))
 
 
 def mark_terminal(run_id: str, status: RunStatus, error: Optional[str] = None) -> None:

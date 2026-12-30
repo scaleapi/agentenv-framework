@@ -1,0 +1,304 @@
+{
+ "default": [
+  [
+   [
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "crate"
+     },
+     "timestamp": "2026-01-01T00:01:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "add_item",
+     "output": "{\"added\": \"crate\"}",
+     "timestamp": "2026-01-01T00:01:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "shot",
+     "input": {},
+     "timestamp": "2026-01-01T00:02:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "shot",
+     "output": "The page.",
+     "timestamp": "2026-01-01T00:02:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "echo hi"
+     },
+     "timestamp": "2026-01-01T00:03:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "bash",
+     "output": "hi\n",
+     "timestamp": "2026-01-01T00:03:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "exit 3"
+     },
+     "timestamp": "2026-01-01T00:05:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "bash",
+     "output": "",
+     "timestamp": "2026-01-01T00:05:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "box"
+     },
+     "timestamp": "2026-01-01T00:06:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "add_item",
+     "output": "{\"added\": \"box\"}",
+     "timestamp": "2026-01-01T00:06:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "box"
+     },
+     "timestamp": "2026-01-01T00:07:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "add_item",
+     "output": "{\"added\": \"box\"}",
+     "timestamp": "2026-01-01T00:07:30Z"
+    },
+    {
+     "type": "final_response",
+     "text": "Done.",
+     "timestamp": "2026-01-01T00:09:30Z"
+    }
+   ],
+   []
+  ],
+  [
+   [
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "echo again"
+     },
+     "timestamp": "2026-01-01T00:00:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "bash",
+     "output": "again\n",
+     "timestamp": "2026-01-01T00:00:30Z"
+    },
+    {
+     "type": "final_response",
+     "text": "Again.",
+     "timestamp": "2026-01-01T00:01:30Z"
+    }
+   ],
+   []
+  ]
+ ],
+ "no_tool_results": [
+  [
+   [
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "crate"
+     },
+     "timestamp": "2026-01-01T00:01:00Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "shot",
+     "input": {},
+     "timestamp": "2026-01-01T00:02:00Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "echo hi"
+     },
+     "timestamp": "2026-01-01T00:03:00Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "exit 3"
+     },
+     "timestamp": "2026-01-01T00:05:00Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "box"
+     },
+     "timestamp": "2026-01-01T00:06:00Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "box"
+     },
+     "timestamp": "2026-01-01T00:07:00Z"
+    },
+    {
+     "type": "final_response",
+     "text": "Done.",
+     "timestamp": "2026-01-01T00:09:30Z"
+    }
+   ],
+   []
+  ],
+  [
+   [
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "echo again"
+     },
+     "timestamp": "2026-01-01T00:00:00Z"
+    },
+    {
+     "type": "final_response",
+     "text": "Again.",
+     "timestamp": "2026-01-01T00:01:30Z"
+    }
+   ],
+   []
+  ]
+ ],
+ "no_response": [
+  [
+   [
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "crate"
+     },
+     "timestamp": "2026-01-01T00:01:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "add_item",
+     "output": "{\"added\": \"crate\"}",
+     "timestamp": "2026-01-01T00:01:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "shot",
+     "input": {},
+     "timestamp": "2026-01-01T00:02:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "shot",
+     "output": "The page.",
+     "timestamp": "2026-01-01T00:02:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "echo hi"
+     },
+     "timestamp": "2026-01-01T00:03:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "bash",
+     "output": "hi\n",
+     "timestamp": "2026-01-01T00:03:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "exit 3"
+     },
+     "timestamp": "2026-01-01T00:05:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "bash",
+     "output": "",
+     "timestamp": "2026-01-01T00:05:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "box"
+     },
+     "timestamp": "2026-01-01T00:06:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "add_item",
+     "output": "{\"added\": \"box\"}",
+     "timestamp": "2026-01-01T00:06:30Z"
+    },
+    {
+     "type": "tool_call",
+     "tool": "add_item",
+     "input": {
+      "item": "box"
+     },
+     "timestamp": "2026-01-01T00:07:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "add_item",
+     "output": "{\"added\": \"box\"}",
+     "timestamp": "2026-01-01T00:07:30Z"
+    }
+   ],
+   []
+  ],
+  [
+   [
+    {
+     "type": "tool_call",
+     "tool": "bash",
+     "input": {
+      "command": "echo again"
+     },
+     "timestamp": "2026-01-01T00:00:00Z"
+    },
+    {
+     "type": "tool_result",
+     "tool": "bash",
+     "output": "again\n",
+     "timestamp": "2026-01-01T00:00:30Z"
+    }
+   ],
+   []
+  ]
+ ]
+}

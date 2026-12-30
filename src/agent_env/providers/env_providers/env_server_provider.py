@@ -11,9 +11,11 @@ import anyio
 
 from agent_env.attribution import Attribution
 from agent_env.env.env import DeployedSandboxEnv
+from agent_env.env.envs._settings import settings_environment
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
 from agent_env.env.gateway.constants import WELL_KNOWN_PATH
 from agent_env.providers.env_providers.env_provider import _SandboxEnvironmentProvider, _size_kwargs, _tool_names
+from agent_env.providers.sandbox_providers.images import note_image, of_artifact
 from agent_env.providers.sandbox_providers.sandbox_provider import Accepts, SandboxProvider
 
 if TYPE_CHECKING:
@@ -83,6 +85,7 @@ class EnvironmentServerProvider(_SandboxEnvironmentProvider):
             image_name=env.docker_image_artifact.image_name,
             port=AGENT_ENV_GATEWAY_MCP_PORT,
             env={
+                **settings_environment(env.settings),
                 "ENVIRONMENT_NAME": name,
                 "MCP_HOST": "0.0.0.0",  # IPv4 too: an IPv6-only "::" bind starves tunnels and published ports
                 "DATABASE_URL": f"sqlite:////tmp/{name}.sqlite",
@@ -93,6 +96,7 @@ class EnvironmentServerProvider(_SandboxEnvironmentProvider):
         )
         self._container_sandboxes.append(server)
         self._environment_sandboxes[name] = server
+        await note_image(server, name, of_artifact(env.docker_image_artifact))
         server_url = server.tunnel_urls[AGENT_ENV_GATEWAY_MCP_PORT]
         try:
             async with asyncio.timeout(_READINESS_TIMEOUT_S):

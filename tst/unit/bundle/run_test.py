@@ -79,6 +79,13 @@ class _Failing(_Scored):
         raise RuntimeError("boom")
 
 
+class _FailsAtLength(_Scored):
+    type = "fails_at_length_run_test"
+
+    async def execute(self, context):
+        raise RuntimeError("The env's services didn't start:\nitems exited (1):\n    ModuleNotFoundError: No module named 'x'")
+
+
 class _Cancelled(_Scored):
     type = "cancelled_run_test"
 
@@ -187,8 +194,8 @@ LAYOUT = {
 @pytest.fixture(autouse=True)
 def registries(monkeypatch):
     steps = {**Config().task_step_registry(),
-             **{cls.type: cls for cls in (_Scored, _Failing, _Cancelled, _NamesAgent, _RecordsModels, _Spends,
-                                                         _ReadsCache, _SplitGrade)}}
+             **{cls.type: cls for cls in (_Scored, _Failing, _FailsAtLength, _Cancelled, _NamesAgent, _RecordsModels,
+                                                         _Spends, _ReadsCache, _SplitGrade)}}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     fake_plugins(monkeypatch)  # no installed package ships these classes
     monkeypatch.setattr(_Scored, "seen", [])
@@ -240,7 +247,7 @@ def test_each_run_keeps_its_outcome_scores_and_context_and_a_failure_doesnt_stop
     result = run_bundle(bundle_dir)
     a, b, c = result.runs
 
-    assert [run.outcome for run in result.runs] == [Outcome.PASSED, Outcome.BELOW_ONE, Outcome.FAILED]
+    assert [run.outcome for run in result.runs] == [Outcome.PASSED, Outcome.BELOW_THRESHOLD, Outcome.FAILED]
     assert result.failed
     assert (a.scores, b.scores, c.scores) == ({"check": 1.0}, {"check": 0.5}, {})
     assert isinstance(c.error, RuntimeError)
@@ -284,7 +291,7 @@ def test_each_task_runs_at_the_version_materializing_left(bundle_dir, monkeypatc
     result = run_bundle(bundle_dir, evals=["smoke"])
 
     assert [(run.entry.name, run.task.version, run.outcome) for run in result.runs] == [
-        ("a", 2, Outcome.BELOW_ONE), ("b", 1, Outcome.BELOW_ONE)]
+        ("a", 2, Outcome.BELOW_THRESHOLD), ("b", 1, Outcome.BELOW_THRESHOLD)]
     assert result.evals[0].version == 1  # it names its tasks without a version, so it is reused
 
 
@@ -435,20 +442,31 @@ def test_a_cancelled_run_raises_rather_than_being_kept_as_a_failure(bundle_dir):
 
 
 @pytest.mark.parametrize("metadata, outcome", [
-    ({}, Outcome.UNSCORED),
+    ({}, Outcome.FAILED),
     ({"verifications": {"v": {"score": 1}}}, Outcome.PASSED),
-    ({"verifications": {"v": {"score": 0.9}}}, Outcome.BELOW_ONE),
-    ({"verifications": {"v": {"score": "n/a"}}}, Outcome.UNSCORED),
-    ({"verifications": {"v": {"score": 1}, "v-trajectory-mistakes": {"score": 0.4}}}, Outcome.BELOW_ONE),
+    ({"verifications": {"v": {"score": 0.9}}}, Outcome.BELOW_THRESHOLD),
+    ({"verifications": {"v": {"score": "n/a"}}}, Outcome.FAILED),
+    ({"verifications": {"v": {"score": 1}, "v-trajectory-mistakes": {"score": 0.4}}}, Outcome.PASSED),
     ({"verifications": {"v": {"score": 1}}, "failed_steps": [{"step_id": "check"}]}, Outcome.FAILED),
     ({"verifications": {"v": {"score": 1}}, "failed_steps": [{"step_id": "check", "retried": True}]}, Outcome.PASSED),
-], ids=["unscored", "passed", "below-one", "not-a-number", "another-score-below-one", "tolerant-failure",
-        "retried-failure"])
-def test_an_outcome_is_the_worst_of_its_failures_and_scores(bundle_dir, metadata, outcome):
+], ids=["grader-recorded-nothing", "passed", "below-threshold", "not-a-number", "only-the-headline-decides",
+        "headline-step-failed", "retried-failure"])
+def test_an_outcome_is_its_headlines_unless_a_failure_leaves_it_ungraded(bundle_dir, metadata, outcome):
     task = Task(id="t", version=1, steps=[_Scored(id="check", version=None, verifier_id="v")])
     entry = plan_of(bundle_dir).bundle.entries[0].entry
 
     assert TaskRun(entry, task, TaskStepContext(metadata=metadata), None, 0.0).outcome is outcome
+
+
+def test_a_runs_outcome_reads_its_tasks_named_headline(bundle_dir):
+    steps = [_Scored(id="check", version=None, verifier_id="v"), _Scored(id="other", version=None, verifier_id="w")]
+    entry = plan_of(bundle_dir).bundle.entries[0].entry
+    context = TaskStepContext(metadata={"verifications": {"v": {"score": 1}, "w": {"score": 0.2}}})
+
+    named = Task(id="t", version=1, steps=steps, headline_verifiers=["check"])
+    assert TaskRun(entry, named, context, None, 0.0).outcome is Outcome.PASSED
+    assert TaskRun(entry, Task(id="t", version=1, steps=steps), context, None, 0.0).outcome is Outcome.GRADED
+    assert Outcome.BELOW_ONE is Outcome.BELOW_THRESHOLD
 
 
 @pytest.fixture
@@ -498,8 +516,9 @@ def test_the_cli_prints_every_run_and_eval_and_exits_1_when_a_run_failed(bundle_
     assert summary == (
         "Tasks:\n"
         "  tasks/a.json v1: passed (check: 1), <t>, instance a-<id>\n"
-        "  tasks/b.json v1: scored below 1 (check: 0.5), <t>, instance b-<id>\n"
-        "  tasks/c.json v1: failed at step 'boom': RuntimeError: boom, <t>, instance c-<id>\n"
+        "  tasks/b.json v1: below threshold (check: 0.5), <t>, instance b-<id>\n"
+        "  tasks/c.json v1: ungraded: task_error (the task's own step failed; fix the task) at step 'boom': "
+        "RuntimeError: boom, <t>, instance c-<id>\n"
         "Evals:\n"
         "  evals/full.toml v1: 1 of 2 passed, 1 failed\n"
         "  evals/smoke.toml v1: 1 of 2 passed\n"
@@ -603,7 +622,19 @@ def test_the_cli_exits_0_when_no_run_failed_even_if_one_scored_below_1(bundle_di
     result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--eval", "smoke"])
 
     assert result.exit_code == 0, result.output
-    assert "tasks/b.json v1: scored below 1" in result.output
+    assert "tasks/b.json v1: below threshold" in result.output
+
+
+def test_the_cli_keeps_each_run_to_one_line_and_prints_an_error_it_cut_after_the_summary(bundle_dir, quiet_logs):
+    (bundle_dir / "tasks/loud.json").write_text(json.dumps([{"id": "env", "type": "fails_at_length_run_test"}]))
+
+    result = CliRunner().invoke(cli, ["run", str(bundle_dir), "--task", "loud"])
+
+    line = next(line for line in result.output.splitlines() if line.startswith("  tasks/loud.json v1: "))
+    assert ("ungraded: task_error (the task's own step failed; fix the task) at step 'env': RuntimeError: The env's "
+            "services didn't start: … ModuleNotFoundError: No module named 'x'") in line
+    assert result.output.endswith("tasks/loud.json at step 'env':\nThe env's services didn't start:\nitems exited (1):\n"
+                                  "    ModuleNotFoundError: No module named 'x'\n"), result.output
 
 
 def test_the_cli_prints_an_unknown_sandbox_as_one_line(bundle_dir, quiet_logs):

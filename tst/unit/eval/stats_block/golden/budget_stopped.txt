@@ -1,0 +1,17 @@
+Headline: check (min passing score 0.8), 10 tasks
+  mean        0.63   95% CI 0.53–0.73
+  pass rate   0.25   95% CI 0.06–0.44
+  pass@2      0.62   95% CI 0.31–0.86; 2 tasks with fewer than 2 graded runs left out
+  pass^2      0.00   95% CI 0.00–0.32
+  Too few tasks to split the uncertainty (10; it needs 20).
+
+Runs: 30 slots · 18 graded · 1 ungraded (agent_error) · 11 not run (budget)
+Coverage: 10 of 10 tasks graded
+
+Tasks, lowest first  mean   passed
+  b-07               0.33   0 of 2
+  b-02               0.45   0 of 2
+  b-01               0.59   1 of 2
+  b-03               0.61   0 of 2
+  b-08               0.64   0 of 1
+  ...                (5 more)

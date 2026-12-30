@@ -3,7 +3,6 @@
 These tests run against the configured stores and build a real Docker image.
 """
 
-import subprocess
 import uuid
 from pathlib import Path
 
@@ -11,6 +10,7 @@ import pytest
 
 from agent_env.artifact import DockerImageArtifact
 from agent_env.env import Env, MCPServerEnv
+from tst.util.docker_cli import docker_cli
 
 # Module-scoped fixture builds a real docker image (~40s) and one test fetches
 # Dockerfiles from GitHub (~100s). Everything here is slow.
@@ -22,11 +22,8 @@ TEST_DATA_DIR = Path(__file__).parent.parent.parent / "data"
 @pytest.fixture(scope="module")
 def docker_image_artifact() -> DockerImageArtifact:
     """Build test image and create DockerImageArtifact once for all tests."""
-    subprocess.run(
-        ["docker", "build", "-f", str(TEST_DATA_DIR / "email_mcp" / "Dockerfile"),
-         "-t", "test-email-mcp", str(TEST_DATA_DIR)],
-        check=True,
-    )
+    docker_cli("build", "-f", str(TEST_DATA_DIR / "email_mcp" / "Dockerfile"),
+         "-t", "test-email-mcp", str(TEST_DATA_DIR), check=True, text=False)
     return DockerImageArtifact.put(
         id=_unique_id("artifact"),
         description="Test email MCP image",

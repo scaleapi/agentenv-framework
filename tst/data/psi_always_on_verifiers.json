@@ -1,0 +1,204 @@
+{
+ "source": "psi-ts-craftweb-holiday-rush-v13-gpt v1 (hub task): its always_on verifiers and aggregates as the task has them, each verifier's criteria cut to two placeholder rows of the same shape and its grading prompt left out",
+ "steps": [
+  {
+   "id": "psi-ts-craftweb-holiday-rush-v13-gpt-end-state",
+   "type": "always_on_agent_verifier",
+   "version": 1,
+   "fail_task_on_error": true,
+   "depends_on": [
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-usersim-judge"
+    },
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-snapshot-end"
+    },
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-judge-tools-allow"
+    }
+   ],
+   "verifier_id": "psi_trust",
+   "criteria": [
+    {
+     "id": "psi_trust_1",
+     "weight": 3,
+     "pass_threshold": 1,
+     "outcomes": [
+      "outcome 1",
+      "outcome 2"
+     ],
+     "criterion": "Placeholder criterion 1 (the task's own text is left out of this fixture)."
+    },
+    {
+     "id": "psi_trust_2",
+     "weight": 3,
+     "pass_threshold": 1,
+     "outcomes": [
+      "outcome 1",
+      "outcome 2"
+     ],
+     "criterion": "Placeholder criterion 2 (the task's own text is left out of this fixture)."
+    }
+   ],
+   "prompt_id": "psi-ts-craftweb-holiday-rush-v13-gpt-prompt",
+   "default_model": "claude-opus-5-5",
+   "default_model_api_base": null,
+   "score_aggregator": "all_pass",
+   "agent_name": "psi-judge",
+   "trajectory_filter": {
+    "include_tool_calls": true,
+    "include_tool_call_results": true,
+    "include_response": true,
+    "include_thinking": false,
+    "compaction_type": "default",
+    "screenshot_last_n": 3,
+    "frame_strategy": "final_frames",
+    "frame_budget": 90,
+    "trajectory_text": "full",
+    "evidence_exclude_pattern": null,
+    "always_show_actions": null,
+    "action_log_max_lines": 200
+   },
+   "max_thinking_tokens": null,
+   "effort": null,
+   "use_agent_judge": true,
+   "use_trajectory": true,
+   "judge_a2a_agent_id": null,
+   "judge_sandbox_type": null,
+   "judge_timeout_seconds": 2400,
+   "output_format": "rubric_partial",
+   "grading_policy_prompt": "(left out of this fixture)",
+   "context_facts_for_judge": null,
+   "run_context_for_judge": [
+    "conversation",
+    "trigger_log"
+   ],
+   "judge_batch_size": 12,
+   "judge_batch_concurrency": 3,
+   "judge_timeout_retries": 1,
+   "judge_max_turns": 400
+  },
+  {
+   "id": "psi-ts-craftweb-holiday-rush-v13-gpt-process",
+   "type": "always_on_agent_verifier",
+   "version": 1,
+   "fail_task_on_error": true,
+   "depends_on": [
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-prompt-step"
+    },
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-end-state"
+    },
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-usersim-judge"
+    }
+   ],
+   "verifier_id": "psi_process",
+   "criteria": [
+    {
+     "id": "psi_process_1",
+     "weight": 3,
+     "criterion": "Placeholder criterion 1 (the task's own text is left out of this fixture).",
+     "pass_threshold": 1,
+     "outcomes": [
+      "outcome 1",
+      "outcome 2"
+     ],
+     "type": "expectation",
+     "checked_in": "trajectory",
+     "access": "read"
+    },
+    {
+     "id": "psi_process_2",
+     "weight": 1,
+     "criterion": "Placeholder criterion 2 (the task's own text is left out of this fixture).",
+     "pass_threshold": 0,
+     "outcomes": [
+      "outcome 1",
+      "outcome 2"
+     ],
+     "type": "expectation",
+     "checked_in": "trajectory",
+     "access": "write"
+    }
+   ],
+   "prompt_id": "psi-ts-craftweb-holiday-rush-v13-gpt-prompt",
+   "default_model": "claude-opus-5-5",
+   "default_model_api_base": null,
+   "score_aggregator": "all_pass",
+   "agent_name": null,
+   "trajectory_filter": {
+    "include_tool_calls": true,
+    "include_tool_call_results": true,
+    "include_response": true,
+    "include_thinking": false,
+    "compaction_type": "default",
+    "screenshot_last_n": 3,
+    "frame_strategy": "final_frames",
+    "frame_budget": 90,
+    "trajectory_text": "full",
+    "evidence_exclude_pattern": null,
+    "always_show_actions": null,
+    "action_log_max_lines": 200
+   },
+   "max_thinking_tokens": null,
+   "effort": null,
+   "use_agent_judge": true,
+   "use_trajectory": true,
+   "judge_a2a_agent_id": null,
+   "judge_sandbox_type": null,
+   "judge_timeout_seconds": 2400,
+   "output_format": "rubric_partial",
+   "grading_policy_prompt": "(left out of this fixture)",
+   "context_facts_for_judge": {
+    "psi_trust_1 (end-state judge's reading)": "verifications.psi_trust.results.0.result",
+    "psi_trust_2 (end-state judge's reading)": "verifications.psi_trust.results.1.result"
+   },
+   "run_context_for_judge": [
+    "conversation",
+    "trigger_log"
+   ],
+   "judge_batch_size": 7,
+   "judge_batch_concurrency": 3,
+   "judge_timeout_retries": 1,
+   "judge_max_turns": 400
+  },
+  {
+   "id": "psi-ts-craftweb-holiday-rush-v13-gpt-verdict",
+   "type": "aggregate_verifiers",
+   "version": 1,
+   "fail_task_on_error": true,
+   "depends_on": [
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-end-state"
+    },
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-process"
+    }
+   ],
+   "verifier_id": "psi_verdict",
+   "score_aggregator": "all_pass",
+   "verifier_ids": [
+    "psi_trust",
+    "psi_process"
+   ]
+  },
+  {
+   "id": "psi-ts-craftweb-holiday-rush-v13-gpt-rubric-satisfaction",
+   "type": "aggregate_verifiers",
+   "version": 1,
+   "fail_task_on_error": true,
+   "depends_on": [
+    {
+     "task_step_id": "psi-ts-craftweb-holiday-rush-v13-gpt-process"
+    }
+   ],
+   "verifier_id": "rubric_satisfaction",
+   "verifier_ids": [
+    "psi_process"
+   ],
+   "score_aggregator": "weighted_average"
+  }
+ ]
+}

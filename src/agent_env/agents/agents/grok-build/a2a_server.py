@@ -57,6 +57,7 @@ from agentenv_protocol.a2a_agent import (
     TaskRequest,
     TaskResult,
     TextPart,
+    WriteOnly,
     Usage,
     a2a_agent,
     download,
@@ -69,13 +70,18 @@ from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 
 from grok_bridge import (
+    MEMORY_STATE,
     ERROR_MESSAGE_LIMIT,
     WORKSPACE_DIR as _WORKSPACE,
+    RESERVED_MODEL_KEYS,
     GrokTools,
     context_home,
+    env_memory_dir,
+    env_model_settings,
     get_last_attribution_snapshot,
     kill_running_clis,
     run_grok,
+    sampling_from_params,
     validate_output_format,
 )
 from grok_build_atif import GrokBuildAtif
@@ -172,6 +178,27 @@ class GrokBuildConfig(AgentConfig):
     builtin_tools: GrokTools | None = None
     # False: the CLI's own web tools, web_search and x_search, are off whatever builtin_tools selects.
     web_tools: bool = True
+    # Sampling for the task's model, as the CLI's ``[model."<key>"]`` temperature and top_p.
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, gt=0, le=1)
+    # Laid over the model's ``[model."<key>"]`` table, for a model the CLI doesn't know (context_window,
+    # reasoning_efforts, system_prompt_label, auto_compact_threshold_percent...). Routing keys can't be overridden.
+    model_settings: dict[str, Any] | None = None
+    # The step's model_params, the one per-task channel for sampling: temperature, top_p and max_completion_tokens
+    # go on the model's table (a top-level temperature or top_p wins over them).
+    model_params: WriteOnly[dict[str, Any] | None] = None
+    # Cross-session memory, off unless asked for. ``memory_dir`` is a folder on this machine (an artifact the task loads
+    # to a path) whose Markdown files become the global scope's topics, which turns memory on; ``memory`` alone turns
+    # it on with none.
+    memory: bool = False
+    memory_dir: str | None = None
+
+    @field_validator("model_settings")
+    @classmethod
+    def check_model_settings(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None and (reserved := sorted(set(value) & RESERVED_MODEL_KEYS)):
+            raise ValueError(f"model_settings can't set {reserved}: the agent routes the model")
+        return value
 
     @field_validator("output_format")
     @classmethod
@@ -384,6 +411,18 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
     def _turn_lock(self, context_id: str) -> asyncio.Lock:
         return self._turn_locks.setdefault(context_id, asyncio.Lock())
 
+    @staticmethod
+    def _cli_settings(config: GrokBuildConfig) -> dict[str, Any]:
+        """Temperature, model settings and memory for the CLI: the config's own fields, else what the task's
+        model_params and the deploy's environment (GROK_BUILD_MEMORY_DIR, GROK_BUILD_MODEL_SETTINGS) give."""
+        sampling = sampling_from_params(config.model_params)
+        temperature = config.temperature if config.temperature is not None else sampling.pop("temperature", None)
+        top_p = config.top_p if config.top_p is not None else sampling.pop("top_p", None)
+        settings = {**env_model_settings(config.model), **(config.model_settings or {}),
+                    **{k: v for k, v in sampling.items() if k not in ("temperature", "top_p")}}
+        return {"temperature": temperature, "top_p": top_p, "model_settings": settings or None,
+                "memory": config.memory, "memory_dir": config.memory_dir or env_memory_dir()}
+
     async def run(self, request: TaskRequest[GrokBuildConfig]) -> TaskResult:
         # The CLI's events, appended as it prints them, are the turn's trajectory: readable while it runs, and its
         # final record once it ends.
@@ -434,6 +473,7 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                         aux_callback=request.trajectory.aux if request.trajectory.builds_atif else None,
                         workspace=str(WORKSPACE_DIR),
                         max_turns=request.config.max_turns,
+                        **self._cli_settings(request.config),
                     )
             except Exception:
                 logger.exception("Grok Build invocation failed")
@@ -494,8 +534,12 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                 root = context_home(request.context_id) / "sessions"
                 if not session_id or not root.is_dir():
                     raise HTTPException(status_code=404, detail="No active session for context_id")
+                # The context's memory rides in the same archive, beside the sessions' folders.
+                home = context_home(request.context_id)
+                memory = [name for name in MEMORY_STATE if (home / name).exists()]
                 await asyncio.to_thread(
-                    subprocess.run, ["tar", "-czf", str(sessions), "-C", str(root), "."],
+                    subprocess.run,
+                    ["tar", "-czf", str(sessions), "-C", str(root), ".", *(a for n in memory for a in ("-C", str(home), n))],
                     check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 )
                 if request.objects.workspace is not None:
@@ -521,6 +565,10 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                 subprocess.run, ["tar", "-xzf", str(archive), "-C", str(staged_sessions)],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
+            # Memory comes out of the sessions' folder; an older snapshot has none.
+            staged_memory = {name: staged_sessions / name for name in MEMORY_STATE if (staged_sessions / name).exists()}
+            for name, path in staged_memory.items():
+                path.rename(Path(directory) / f"memory-{name}")
             session_id = _latest_session(staged_sessions)
             if session_id is None:
                 raise HTTPException(status_code=400, detail="The snapshot holds no Grok Build session")
@@ -539,6 +587,14 @@ class GrokBuildAgent(DurableSessionRefs, AgentEnvAgent):
                 await asyncio.to_thread(shutil.rmtree, target, True)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 await asyncio.to_thread(shutil.move, str(staged_sessions), str(target))
+                # The target's memory is replaced by the snapshot's, or cleared when the snapshot (an older one, or a
+                # context that ran without memory) has none: the restored context is the saved one.
+                home = context_home(target_context_id)
+                for name in MEMORY_STATE:
+                    await asyncio.to_thread(shutil.rmtree, home / name, True)
+                    (home / name).unlink(missing_ok=True)
+                for name in staged_memory:
+                    await asyncio.to_thread(shutil.move, str(Path(directory) / f"memory-{name}"), str(home / name))
                 if staged is not None:
                     await asyncio.to_thread(_replace_workspace, staged)
                 self.set_session_ref_for_context(target_context_id, session_id)

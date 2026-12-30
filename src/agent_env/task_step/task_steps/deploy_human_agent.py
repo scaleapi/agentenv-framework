@@ -12,7 +12,7 @@ import httpx
 
 from agent_env.task_step.context import DeployedAgent, StepContextError, TaskStepContext
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,7 @@ _CARD_FETCH_TIMEOUT_SECONDS = 5
 
 class DeployHumanAgentTaskStep(TaskStep):
     type: ClassVar[str] = "deploy_human_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = ()
     field_scopes = {**TaskStep.field_scopes, "a2a_url": FieldScope.USER}
 

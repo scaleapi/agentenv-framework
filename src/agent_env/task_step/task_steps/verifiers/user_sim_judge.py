@@ -127,8 +127,9 @@ What it writes, all in one place, ``metadata["verifications"][verifier_id]``:
   and ``unpriced_calls`` (the calls whose cost has no figure, when there are some); and rubrics_verifier's
   ``judge_output_retries`` / ``judge_output_discrepancies`` / ``judge_batches``.
 - ``skipped`` instead, with ``score`` None and no rows, for a run that isn't judged: one that ended in an error (the
-  always_on record's or the prompt response's ``error_type``: every verifier skips its prompt anyway), a chat run
-  whose user sim never read, and a run with no graded turn.
+  always_on record's or the prompt response's ``error_type``), but for an always_on run that ended on its agent's own
+  failure (its turns failing too many times in a row, or one timing out), which is judged as any run is; a chat run
+  whose user sim never read; and a run with no graded turn.
 
 The gate, ``fail_task_when_not_passing`` (on by default): the step raises ``VerifierNotPassingError``, naming the failing rows, when ``user_sim_error`` is
 yes and the rebuilt instructions match the recorded ``prompt_sha256``. The task then ends FAILED with no score, and
@@ -172,17 +173,17 @@ from typing import Any, ClassVar, Optional
 from agent_env.config import model_call
 from agent_env.task_step.context import PromptResponse, StepContextError, TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_steps.always_on_ends import ALWAYS_ON_KEY, ended_on_agent_failure
 from agent_env.task_step.task_steps.verifiers import user_sim_judge_core as core
 from agent_env.task_step.task_steps.verifiers.judge_utils.judge_output_format import JudgeOutputFormat
 from agent_env.task_step.task_steps.verifiers.judge_utils import judge_usage
 from agent_env.task_step.task_steps.verifiers.rubrics_verifier import RubricsVerdict, RubricsVerifierTaskStep
 from agent_env.task_step.task_steps.verifiers.scoring import ScoreAggregator
-from agent_env.task_step.task_steps.verifiers.verifier import Verification
+from agent_env.task_step.task_steps.verifiers.verifier import VERIFICATIONS_KEY, Verification
 
 logger = logging.getLogger(__name__)
 
-# Not imported: always_on and prompt_agent import the verifiers' peers. Each is the key its module names.
-ALWAYS_ON_KEY = "always_on"  # always_on.ALWAYS_ON_KEY
+# Not imported: prompt_agent imports the verifiers' peers. Each is the key its module names.
 READS_KEY = "user_sim_reads"  # prompt_agent's _BuiltInUserSim
 USER_SIMS_KEY = "user_sims"  # deploy_user_sim_agent.USER_SIMS_KEY
 ALWAYS_ON, CHAT = "always_on", "prompt_agent"
@@ -355,6 +356,11 @@ class UserSimJudge(RubricsVerifierTaskStep):
                    fail_task_when_not_passing=data.get("fail_task_when_not_passing", True),
                    judge_timeout_seconds=data.get("judge_timeout_seconds"))
 
+    def _judges_failed_run(self, context: TaskStepContext, prompt_response: PromptResponse) -> bool:
+        """A run ``verify`` didn't skip for its error is judged, as rubrics_verifier's call would otherwise score it 0
+        unjudged: an always_on run its agent's own failure ended."""
+        return ended_on_agent_failure(context.metadata, prompt_response.step_id)
+
     def _recorded_values(self, context: TaskStepContext) -> dict[str, Any]:
         """rubrics_verifier's, but the criteria, which each run's plan replaces, and the trajectory filter: its judge
         reads no trajectory."""
@@ -366,19 +372,13 @@ class UserSimJudge(RubricsVerifierTaskStep):
         if problems:
             raise ValueError(f"user_sim_judge '{self.id}': " + "; ".join(problems))
         items = [core.RubricItem.from_dict(i) for i in self.rubric_items]
-        kind, step_id = self._find_run(context)
-        response = _prompt_response(context, step_id)
+        found = find_run(context, self.run_step_id, f"user_sim_judge '{self.id}'")
+        response = found.response
         model = self._judge_model(context)
-        entry: dict[str, Any] = {"run_step_id": step_id, "run_kind": kind, "judge_model": model}
-        record = (context.metadata.get(ALWAYS_ON_KEY) or {}).get(step_id) if kind == ALWAYS_ON else None
-        error_type = (record or {}).get("error_type") or (response.error_type if response else None)
-        skipped = None
-        if error_type:
-            skipped = f"the run ended with error_type={error_type}"
-        elif kind == CHAT and not (context.metadata.get(READS_KEY) or {}).get(step_id):
-            skipped = "the user sim never read: the run has no user_sim_reads"
-        else:
-            run, about = await asyncio.to_thread(_read_run, kind, step_id, record, context)
+        entry: dict[str, Any] = {"run_step_id": found.step_id, "run_kind": found.kind, "judge_model": model}
+        skipped = found.skipped
+        if not skipped:
+            run, about = await found.read(context)
             grading = self._grading.in_run(context) if self._grading is not None else None
             run.grading = _seeded(grading, context.metadata.get("seed") or {})
             entry.update(user_sim=about["user_sim"], instructions=about["instructions"],
@@ -393,7 +393,7 @@ class UserSimJudge(RubricsVerifierTaskStep):
             if not graded:
                 skipped = "no graded turns"
             elif response is None:
-                raise StepContextError(f"user_sim_judge '{self.id}': step '{step_id}' left no prompt response")
+                raise StepContextError(f"user_sim_judge '{self.id}': step '{found.step_id}' left no prompt response")
         if skipped:
             logger.warning(f"user_sim_judge '{self.id}': skipped, {skipped}")
             return Verification(skipped=skipped, output={
@@ -422,9 +422,7 @@ class UserSimJudge(RubricsVerifierTaskStep):
                 error["not_failing"] = NOT_FAILING_UNCONFIRMED
             else:
                 error["fails_task"] = True
-        answered = [call for call in judge_usage.calls() if call["outcome"] == "answered"]
-        output = {**judged.output, **entry, "user_sim_error": error, "calls": len(answered),
-                  "usage": _usage(answered), **_cost(answered)}
+        output = {**judged.output, **entry, "user_sim_error": error, **answered_calls()}
         if error["value"] == "unknown":
             checks = [r for r in rows if r["id"] in core.CHECKS]
             output["flag"] = FLAG_NONE_DECIDED if checks and all(r["verdict"] == "error" for r in checks) \
@@ -437,18 +435,6 @@ class UserSimJudge(RubricsVerifierTaskStep):
             f"({', '.join(error['because'])}), so the run doesn't count; run it again") if error["fails_task"] else None
         return Verification(criteria=rows, score=0.0 if any(r.get("result") is False for r in rows) else 1.0,
                             output=output, raise_after=slipped)
-
-    def _find_run(self, context: TaskStepContext) -> tuple[str, str]:
-        """The kind of run ``run_step_id`` left and its step id: always_on when it left an always_on record, else a
-        chat (a chat whose user sim never read leaves a response and no reads, and is skipped)."""
-        records = context.metadata.get(ALWAYS_ON_KEY) or {}
-        reads = context.metadata.get(READS_KEY) or {}
-        if self.run_step_id in records:
-            return ALWAYS_ON, self.run_step_id
-        if self.run_step_id in reads or _prompt_response(context, self.run_step_id) is not None:
-            return CHAT, self.run_step_id
-        raise StepContextError(f"user_sim_judge '{self.id}': step '{self.run_step_id}' left no run to judge "
-                               f"(always_on records: {sorted(records)}; prompt_agent user sim reads: {sorted(reads)})")
 
     # ---- rubrics_verifier's hooks, on the run's own copy ---------------------------------------------------------
     def _this(self) -> _ThisRun:
@@ -633,11 +619,12 @@ class Graders:
 
 
 def grading_of(run: TaskStep, steps: list[TaskStep]) -> Graders:
-    """The task's graders of ``run``: each rubrics_verifier (an always_on_agent_verifier among them, never a user sim
-    judge) that grades ``run``'s prompt, or names none, and each env_outcome_verifier, whose checks are in its script,
-    unread until it runs."""
+    """The task's graders of ``run``: each rubrics_verifier (an always_on_agent_verifier among them) whose score can be
+    the task's reward (never a user sim judge, nor a grade that is recorded only, as user_interaction_grading's) that
+    grades ``run``'s prompt, or names none, and each env_outcome_verifier, whose checks are in its script, unread until
+    it runs."""
     prompt = getattr(run, "prompt_id", None)
-    graders = [s for s in steps if isinstance(s, RubricsVerifierTaskStep) and not isinstance(s, UserSimJudge)
+    graders = [s for s in steps if isinstance(s, RubricsVerifierTaskStep) and getattr(s, "can_be_reward", True)
                and (prompt is None or s.prompt_id in (None, prompt))]
     return Graders(criteria_steps=tuple(graders),
                    end_state_steps=tuple(s.id for s in steps if s.type == END_STATE_TYPE))
@@ -660,13 +647,10 @@ def _seeded(grading: Optional[core.Grading], seed: dict) -> Optional[core.Gradin
     """``grading`` with the run's seed in its criteria, as the graders' own copies have it."""
     if grading is None or not seed:
         return grading
+    from agent_env.task.task import substitute_seed  # here: the task module imports the steps
 
-    def fill(text: str) -> str:
-        for key, value in seed.items():
-            text = text.replace(f"<{key}>", str(value))
-        return text
-
-    return dataclasses.replace(grading, criteria=tuple((cid, fill(text)) for cid, text in grading.criteria))
+    return dataclasses.replace(grading, criteria=tuple((cid, substitute_seed(text, seed))
+                                                       for cid, text in grading.criteria))
 
 
 def _grading_entry(grading: Optional[core.Grading]) -> dict:
@@ -681,6 +665,69 @@ def _grading_entry(grading: Optional[core.Grading]) -> dict:
 
 def _prompt_response(context: TaskStepContext, step_id: str) -> Optional[PromptResponse]:
     return next((p for p in reversed(context.prompt_responses) if p.step_id == step_id), None)
+
+
+# ---- the run, for any step that reads it ----------------------------------------------------------------------------
+@dataclass(frozen=True)
+class FoundRun:
+    """A run the built-in user sim played, as a step that reads it finds it (``find_run``): its ``kind`` (``ALWAYS_ON``
+    or ``CHAT``), its step's id, that step's always_on ``record`` (None for a chat) and prompt ``response`` (None when
+    it left none), and why it isn't read, when it isn't (``skipped``)."""
+    kind: str
+    step_id: str
+    record: Optional[dict]
+    response: Optional[PromptResponse]
+    skipped: Optional[str]
+
+    async def read(self, context: TaskStepContext) -> tuple[core.UserSimRun, dict]:
+        """The run as this judge reads it, and what an entry records of it: ``user_sim`` (its name) and
+        ``instructions``."""
+        return await asyncio.to_thread(_read_run, self.kind, self.step_id, self.record, context)
+
+
+def find_run(context: TaskStepContext, run_step_id: str, who: str, does: str = "judge") -> FoundRun:
+    """The run step ``run_step_id`` left: always_on when it left an always_on record, else a chat (a chat whose user sim
+    never read leaves a response and no reads). It isn't read when it ended in an error (the always_on record's or the
+    prompt response's ``error_type``), but for an always_on run that ended on its agent's own failure, which is read as
+    any run is; or when it's a chat whose user sim never read. A step that left no run raises, naming ``who`` and what
+    it ``does`` with one."""
+    records = context.metadata.get(ALWAYS_ON_KEY) or {}
+    reads = context.metadata.get(READS_KEY) or {}
+    response = _prompt_response(context, run_step_id)
+    if run_step_id in records:
+        kind = ALWAYS_ON
+    elif run_step_id in reads or response is not None:
+        kind = CHAT
+    else:
+        raise StepContextError(f"{who}: step '{run_step_id}' left no run to {does} (always_on records: "
+                               f"{sorted(records)}; prompt_agent user sim reads: {sorted(reads)})")
+    record = records[run_step_id] if kind == ALWAYS_ON else None
+    error_type = (record or {}).get("error_type") or (response.error_type if response else None)
+    if error_type and not ended_on_agent_failure(context.metadata, run_step_id):
+        skipped = f"the run ended with error_type={error_type}"
+    elif kind == CHAT and not reads.get(run_step_id):
+        skipped = "the user sim never read: the run has no user_sim_reads"
+    else:
+        skipped = None
+    return FoundRun(kind, run_step_id, record, response, skipped)
+
+
+def user_sim_errors(context: TaskStepContext, run_step_id: str) -> dict[str, dict]:
+    """What each user sim judge of the run ``run_step_id`` found, by its entry's key: the entry's ``user_sim_error``,
+    with ``skipped`` (why) when the judge didn't judge the run. A step that grades the assistant on that run reads it,
+    to grade only a run whose user sim a judge checked and found didn't slip."""
+    return {key: {**(e.get("user_sim_error") or {}), **({"skipped": e["skipped"]} if e.get("skipped") else {})}
+            for key, e in (context.metadata.get(VERIFICATIONS_KEY) or {}).items()
+            if isinstance(e, dict) and e.get("format") == JudgeOutputFormat.USER_SIM_CHECKS.value
+            and e.get("run_step_id") == run_step_id}
+
+
+def answered_calls() -> dict[str, Any]:
+    """``calls``, ``usage`` and ``cost`` of this run's answered judge calls (``judge_usage.calls``), as a judge of the
+    user sim's run keeps them in its entry: how many, their token counts summed (``_usage``) and their cost
+    (``_cost``)."""
+    answered = [call for call in judge_usage.calls() if call["outcome"] == "answered"]
+    return {"calls": len(answered), "usage": _usage(answered), **_cost(answered)}
 
 
 # ---- the run as the judge reads it ----------------------------------------------------------------------------------
@@ -716,10 +763,27 @@ def _reply_limit_note(turns: list[core.Turn], max_replies: Any) -> list[str]:
             f"its {max_replies} and it was never asked again (its instructions don't mention the limit)"]
 
 
-def _load(url: str) -> dict:
+def load_stored(url: str) -> dict:
+    """A JSON object a step stored, read back from the object store: a run's record or a user sim read, here; a
+    rating's ask, for user_interaction_grading."""
     from agent_env.config import get_config
 
     return json.loads(get_config().get_object_store_at(url).get(url))
+
+
+def scripted_user_lines(record: Optional[dict]) -> list[str]:
+    """What an always_on task sent for the user at set times (its ``scripted_user_line`` events, such as a closing "any
+    update?"), from the step's stored timeline, else its tail; none when neither is kept. A judge of the assistant reads
+    them so it never takes one for the user chasing."""
+    if not record:
+        return []
+    timeline = record.get("timeline_tail") or []
+    if record.get("object_url"):
+        try:
+            timeline = load_stored(record["object_url"])["timeline"]
+        except Exception as e:  # the tail is what's left; the judge still sees every check-in
+            logger.warning(f"scripted_user_lines: could not read {record['object_url']}: {type(e).__name__}: {e}")
+    return [e["text"] for e in timeline if e.get("event") == "scripted_user_line" and (e.get("text") or "").strip()]
 
 
 def _always_on_reads(record: dict) -> tuple[list[dict], list[str], int]:
@@ -727,7 +791,7 @@ def _always_on_reads(record: dict) -> tuple[list[dict], list[str], int]:
     many of the run's reads the tail dropped (by the record's ``counts.user_sim_reads``)."""
     if record.get("object_url"):
         try:
-            timeline = _load(record["object_url"])["timeline"]
+            timeline = load_stored(record["object_url"])["timeline"]
             return _with_delivery(timeline, timeline), [], 0
         except Exception as e:
             note = (f"the run's stored record could not be read ({type(e).__name__}); only its last events, without "
@@ -764,7 +828,7 @@ def _chat_reads(summaries: list[dict]) -> tuple[list[dict], list[str]]:
         full = None
         if summary.get("object_url"):
             try:
-                full = _load(summary["object_url"])
+                full = load_stored(summary["object_url"])
             except Exception as e:
                 logger.warning(f"user_sim_judge: could not read {summary['object_url']}: {type(e).__name__}: {e}")
         if full is None:

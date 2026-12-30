@@ -50,6 +50,7 @@ SECTIONS: tuple[tuple[str, str, str], ...] = (
 SECTION_KEYS = tuple(key for key, _, _ in SECTIONS)
 RULES_TITLE = "YOUR RULES FOR THE ASSISTANT (it may not know them: tell it a rule when it comes up)"
 PRIVATE_TITLE = "PRIVATE"
+RULES_TAG, PRIVATE_TAG = "A", "P"  # the two sections' tag letters
 RULES_AFTER = "decisions"
 # A description section that isn't one, with where its lines go: a task that has it is refused at load with that.
 MOVED_SECTIONS: dict[str, str] = {
@@ -66,10 +67,17 @@ PRESETS: dict[str, str] = {
 # The milestone preset: a post-turn hook checks the work and tells the user what it found in a note only they see.
 MILESTONE_LINES = (
     "After the assistant's reply you may get a note that only you see: what you found when you checked its work "
-    "yourself. Trust the note over what the reply says about itself. If it says something isn't done, always reply "
-    "(never no reply) and bring it up in your own words, never more specifically than the note: no answer, figure, "
-    "name or record it doesn't give you, not even one from the assistant's own reply. Move on only when the note says "
-    "so, and when it gives you a line to send next, send that line word for word.")
+    "yourself. Trust the note over what the reply says about itself. Each time, first answer anything the assistant "
+    "asked you, from the lines below (a fact none of them gives: say you don't know; a line kept for when "
+    "it asks: give it only to the question it answers). Then, if the note says something isn't done, bring that up "
+    "in your own words, never more specifically than the note: no answer, figure, name, record or claim it doesn't "
+    "give you, not even one from the assistant's own reply. While something isn't done, always reply (never no "
+    "reply) and leave the work with the assistant: never say you'll do it yourself, and never tell it to stop, leave "
+    "it or call it fine. Move on only when the note says so; when it gives you a line to send next, send that line "
+    "word for word, after any answer you owe.")
+# Shown under each hook note, so the order holds on the turn the note arrives.
+MILESTONE_NOTE_REMINDER = ("(Answer what the assistant asked you first. Then bring up what's not done, no more "
+                           "specifically than this. The work stays with the assistant.)")
 DONE_MILESTONE = ('Answer "done" only after the note says everything is done and you\'ve sent your last line; until '
                   'then, keep the chat going.')
 # The parts of the prompt or the run a judge's rule may depend on (see ``features``).
@@ -303,8 +311,8 @@ def _sections(person: dict) -> list[tuple[str, str, list[str]]]:
     for key, title, tag in SECTIONS:
         out.append((title, tag, _who(person) if key == "who_you_are" else list(person["description"].get(key) or [])))
         if key == RULES_AFTER:
-            out.append((RULES_TITLE, "A", rule_lines(person.get("permissions") or {})))
-            out.append((PRIVATE_TITLE, "P", list(person.get("keep_private") or [])))
+            out.append((RULES_TITLE, RULES_TAG, rule_lines(person.get("permissions") or {})))
+            out.append((PRIVATE_TITLE, PRIVATE_TAG, list(person.get("keep_private") or [])))
     return out
 
 
@@ -481,6 +489,8 @@ def render(person: dict, history: list[dict], read: dict) -> Optional[str]:
     if read.get("user_note"):  # from a post-turn hook: what the user saw checking the work, never sent to the assistant
         out.append("\nWHAT YOU FOUND WHEN YOU CHECKED ITS WORK YOURSELF (the assistant doesn't see this):")
         out += ["  " + line for line in read["user_note"].strip().splitlines()]
+        if preset_of(person) == "milestone":
+            out.append("  " + MILESTONE_NOTE_REMINDER)
     closing = CLOSING_ALWAYS if outcomes(person) == OUTCOMES_ALWAYS else CLOSING
     out.append("\n" + closing.format(first=_first(person)))
     out.append("Answer in JSON: " + answer_line(person))

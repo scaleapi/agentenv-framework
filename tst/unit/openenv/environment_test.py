@@ -12,8 +12,11 @@ from agentenv_protocol.a2a_agent import proxy as proxy_module
 from openenv.core.env_server.mcp_types import CallToolAction, ListToolsAction, ToolErrorType
 
 import agent_env.task.episode.run as episode_run
+from agent_env.config import get_config
+from agent_env.eval.instance_store import EVAL_INSTANCES_COLLECTION, EVAL_SLOTS_COLLECTION
 from agent_env.openenv.reward import _score_at
 from agent_env.openenv.environment import ENDED, NOT_RESET, TIMEOUT_METADATA, AgentEnvEnvironment, Served, ServedTask
+from agent_env.store import Filter
 from agent_env.task import EpisodeError, EpisodeSpec, Task
 from tst.unit.task.episode.run_test import ALICE, ITEMS, REPLIES, TURN, _gate, _until
 
@@ -169,6 +172,18 @@ async def test_an_episode_resets_to_its_turn_steps_through_the_envs_tools_and_is
 
 
 @pytest.mark.asyncio
+async def test_an_episode_openenv_serves_creates_no_eval_instance(teardowns, tools):
+    """Serving plays episodes, never evals: a session's episode records its run, and no eval instance or slot."""
+    env = _env(ITEMS, ALICE, TURN, REPLIES)
+    await env.reset_async(split="all", index=0)
+    ended = await _call(env, "end_turn", response="Added a crate.")
+    assert (ended.done, ended.reward) == (True, 1.0)
+    docs = get_config().get_document_store()
+    assert Task.get_instance(env.state.episode_id).status == "completed"
+    assert (docs.count(EVAL_INSTANCES_COLLECTION, Filter()), docs.count(EVAL_SLOTS_COLLECTION, Filter())) == (0, 0)
+
+
+@pytest.mark.asyncio
 async def test_a_step_from_a_worker_thread_runs_on_the_episodes_loop_as_openenvs_playground_steps(teardowns, tools):
     env = _env(ITEMS, ALICE, TURN, REPLIES)
     with pytest.raises(RuntimeError, match=NOT_RESET):
@@ -245,9 +260,12 @@ async def test_a_deploy_that_fails_ends_the_episode_at_reset_in_an_error_observa
 
 @pytest.mark.asyncio
 async def test_a_run_that_fails_mid_turn_ends_the_episode_at_the_next_step(teardowns, tools):
-    env = _env(ITEMS, ALICE, {**TURN, "timeout_seconds": 1}, REPLIES)
-    await env.reset_async()
-    async with asyncio.timeout(5):
+    """The turn's deadline starts when the prompt is sent, before the reset has opened the turn, a few milliseconds
+    later when idle; 3 s leaves a loaded runner room, where 1 s ran out during the reset."""
+    env = _env(ITEMS, ALICE, {**TURN, "timeout_seconds": 3}, REPLIES)
+    reset = await env.reset_async()
+    assert not reset.done, reset.metadata
+    async with asyncio.timeout(10):
         while not env._episode.finished:
             await asyncio.sleep(0.01)
 
@@ -255,7 +273,7 @@ async def test_a_run_that_fails_mid_turn_ends_the_episode_at_the_next_step(teard
 
     assert (step.done, step.reward, step.metadata["status"]) == (True, None, "error")
     assert step.metadata["error"].startswith("TimeoutError: A2A task ")
-    assert step.metadata["error"].endswith(" did not complete within 1s")
+    assert step.metadata["error"].endswith(" did not complete within 3s")
     assert (await _call(env, "add_item")).metadata["error"] == ENDED
 
 

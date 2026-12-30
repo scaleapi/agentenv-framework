@@ -26,6 +26,7 @@ from .profile import (
     PROFILE_KEY,
     PROFILE_VERSION,
     RAW_ARGUMENTS,
+    REASONING_JOIN,
     RESULT_STATUSES,
     SCHEMA_VERSION,
     SUMMARY_WRITERS,
@@ -243,11 +244,15 @@ class _Trajectory:
 
 class Document:
     """One A2A context's ATIF document, built a task at a time. Not thread-safe: records are fed one at a time.
-    ``trajectory_id`` names this document among the ones a context's record may span."""
+    ``trajectory_id`` names this document among the ones a context's record may span. ``compare_as`` is how a reader
+    is served a value, its copy's scrub, and is used for nothing but comparing a task's final response with its last
+    message, so a turn context served scrubbed, replayed with the raw records, adds the closing step the live run did.
+    The document itself is never scrubbed here."""
 
     def __init__(self, spec: AdapterSpec, sink: Callable[[str, bytes], None] | None = None, *,
-                 trajectory_id: str | None = None) -> None:
+                 trajectory_id: str | None = None, compare_as: Callable[[Any], Any] | None = None) -> None:
         self.spec = spec
+        self._compare_as = compare_as or (lambda value: value)
         self.media: dict[str, bytes] = {}
         self._sink = sink
         self._trajectory_id = _str(trajectory_id, "trajectory_id")
@@ -309,7 +314,7 @@ class Document:
         task_data, task_error = _task_data(data), _task_error(error)
         if parts:
             last = next((s for s in reversed(root.steps) if s.task == self._task and s.source == "agent"), None)
-            if last is None or _message(last.parts) != _message(parts):
+            if last is None or self._compare_as(_message(last.parts)) != self._compare_as(_message(parts)):
                 step = self._start(root, "agent", None)
                 step.parts, step.media, step.llm_call_count = parts, media, 0
                 step.time = ended
@@ -730,7 +735,7 @@ def _step_json(step: _Step, linked: set[str]) -> str:
     out["message"] = _message(step.parts)
     texts = [block["text"] for block in step.reasoning if block.get("text")]
     if agentic and texts and step.llm_call_count != 0:
-        out["reasoning_content"] = _JOIN.join(texts)
+        out["reasoning_content"] = REASONING_JOIN.join(texts)
     if agentic and step.calls:
         calls = []
         for call in step.calls:

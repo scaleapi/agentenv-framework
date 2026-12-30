@@ -44,9 +44,10 @@ import {
   renderJudgeOutputFormatVerifier,
 } from '../lib/verifier-visualizers';
 import {
+  barDownloadFileCount,
   buildBarDownloads,
   shouldCollapseBarDownloads,
-  type BarDownload,
+  type BarDownloadFile,
 } from '../lib/bar-downloads';
 import { collectedZipFiles, isAbsoluteArtifactPath } from '../lib/collected-zip-files';
 
@@ -82,8 +83,11 @@ import {
   parseOtelTrajectory,
 } from '../lib/parse-trajectory';
 import {
+  type TrajectorySection,
   type TrajectoryUrlKeys,
   perTurnTrajectoryUrls,
+  sectionTurnLabel,
+  trajectorySections,
   trajectoryUrl,
 } from '../lib/trajectory-url';
 
@@ -111,6 +115,43 @@ interface TrajectoryState {
   promptText?: string;
   trajectory?: ParsedTrajectory;
   error?: string;
+}
+
+/** The tab bar's download buttons' look; each adds its own padding and corners. */
+const BAR_BUTTON_CLASS =
+  'flex items-center text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors';
+
+/** One file in a tab-bar download menu. */
+function BarDownloadMenuItem({
+  file,
+  onDownload,
+}: {
+  file: BarDownloadFile;
+  onDownload: (file: BarDownloadFile) => void;
+}) {
+  return (
+    <DropdownMenu.Item onSelect={() => onDownload(file)} title={file.title}>
+      <Download size={12} />
+      {file.label}
+    </DropdownMenu.Item>
+  );
+}
+
+/** A turn picker's turns, scrolling on an inner element for the reason the collapsed bar's menu gives. */
+function TurnPickerItems({
+  turns,
+  onDownload,
+}: {
+  turns: BarDownloadFile[];
+  onDownload: (file: BarDownloadFile) => void;
+}) {
+  return (
+    <div role="none" className="max-h-80 overflow-y-auto">
+      {turns.map(turn => (
+        <BarDownloadMenuItem key={turn.key} file={turn} onDownload={onDownload} />
+      ))}
+    </div>
+  );
 }
 
 export interface TaskStepRef {
@@ -152,13 +193,13 @@ export function TaskInstanceViewer({
     {
       label: string;
       state: TrajectoryState;
-      // Join keys for the per-turn trigger strip. stepId is the RUN-TIME step id (the ledger's key), not
-      // the resolved label id, which can diverge. Undefined for combined-only entries (no strip).
+      // Join key for the per-turn trigger strips. stepId is the RUN-TIME step id (the ledger's key), not
+      // the resolved label id, which can diverge.
       stepId?: string;
-      turnIndex?: number;
-      // The user message authored after this turn (next turn's prompt) —
-      // the strip quotes it as the user-sim / trigger-injected reply.
-      nextTurnPromptText?: string;
+      // One trigger strip per turn that stored this trajectory: several when turns share one atif/1
+      // document, none for a combined-only entry. nextTurnPromptText is the user message authored after
+      // that turn (the next turn's prompt), which the strip quotes as the user-sim / trigger-injected reply.
+      strips: { turnIndex: number; nextTurnPromptText?: string }[];
     }[]
   >([]);
   const [copiedContext, setCopiedContext] = useState(false);
@@ -244,28 +285,24 @@ export function TaskInstanceViewer({
     const promptResponses = (context.prompt_responses ??
       []) as PromptResponseData[];
 
-    // Fan-out: each PromptResponse becomes 1+ entries — one per non-null turn URI for multi-turn, else one.
+    // Fan-out: each PromptResponse becomes one entry per distinct trajectory (`trajectorySections`): one per
+    // turn that stored its own, skipping turns that stored none; one for turns that share a document, which
+    // holds each of those turns' strips; and the response's url when its per-turn list lacks it.
     type FlatPR = PromptResponseData & {
       _entryObjectUrl: string;
-      _turnIndex?: number;
-      _totalTurns?: number;
+      _section: TrajectorySection;
+      _sectionCount: number;
     };
     const flat: FlatPR[] = [];
     for (const pr of promptResponses) {
-      const perTurn = perTurnTrajectoryUrls(pr);
-      const url = trajectoryUrl(pr);
-      if (perTurn && perTurn.length > 0) {
-        perTurn.forEach((uri, turnIdx) => {
-          if (!uri) return; // skip turns whose trajectory upload failed
-          flat.push({
-            ...pr,
-            _entryObjectUrl: uri,
-            _turnIndex: turnIdx,
-            _totalTurns: perTurn.length,
-          });
+      const sections = trajectorySections(pr);
+      for (const section of sections) {
+        flat.push({
+          ...pr,
+          _entryObjectUrl: section.url,
+          _section: section,
+          _sectionCount: sections.length,
         });
-      } else if (url) {
-        flat.push({ ...pr, _entryObjectUrl: url });
       }
     }
 
@@ -280,13 +317,12 @@ export function TaskInstanceViewer({
       }
     });
 
-    const ordered = [...flat].sort((a, b) => {
-      const ai = stepIdxByPrompt[a.prompt_id] ?? Number.MAX_SAFE_INTEGER;
-      const bi = stepIdxByPrompt[b.prompt_id] ?? Number.MAX_SAFE_INTEGER;
-      if (ai !== bi) return ai - bi;
-      // Same step → preserve turn order
-      return (a._turnIndex ?? 0) - (b._turnIndex ?? 0);
-    });
+    // Same step → `flat`'s order (the sort is stable): its responses in order, each in turn order.
+    const ordered = [...flat].sort(
+      (a, b) =>
+        (stepIdxByPrompt[a.prompt_id] ?? Number.MAX_SAFE_INTEGER) -
+        (stepIdxByPrompt[b.prompt_id] ?? Number.MAX_SAFE_INTEGER),
+    );
 
     setTrajectories(prev => {
       // Index prior loaded/loading state by objectUrl so a re-fire (e.g. taskSteps arriving late) doesn't undo
@@ -299,50 +335,41 @@ export function TaskInstanceViewer({
         const carryover = prevByUri.get(pr._entryObjectUrl);
         const initialStatus: TrajectoryState['status'] =
           carryover?.status ?? (ordered.length === 1 ? 'loading' : 'idle');
-        const turnSuffix =
-          pr._turnIndex !== undefined && (pr._totalTurns ?? 0) > 1
-            ? ` · Turn ${pr._turnIndex + 1}/${pr._totalTurns}`
-            : '';
+        const { turnIndexes } = pr._section;
+        // Which turn, as the bar names it: an always_on run's by its wake, a nudge as a nudge.
+        const turnName = sectionTurnLabel(pr._section, pr._sectionCount);
+        const turnSuffix = turnName ? ` · ${turnName}` : '';
         const stepLabel = resolvedStepId ?? `Prompt ${i + 1}`;
         const modelSuffix = pr.model ? ` (${pr.model})` : '';
-        // Multi-turn: the per-turn prompt is the text sent that turn (initial on turn 1, reply on turn 2+);
-        // fall back to prompt_text (single-turn) — a null turn-0 entry also means prompt_text. Text parts only.
-        const perTurnParts =
-          pr._turnIndex !== undefined
-            ? pr.source_agent_per_turn_prompt_parts?.[pr._turnIndex]
-            : undefined;
-        const perTurnPromptText = perTurnParts
-          ? perTurnParts
-              .filter(p => p.kind === 'text' && typeof p.text === 'string')
-              .map(p => p.text!)
-              .join('\n')
-          : undefined;
+        const textOf = (turnIndex: number) =>
+          pr.source_agent_per_turn_prompt_parts?.[turnIndex]
+            ?.filter(p => p.kind === 'text' && typeof p.text === 'string')
+            .map(p => p.text!)
+            .join('\n');
+        // Multi-turn: the per-turn prompt is the text sent that turn (initial on turn 1, reply on turn 2+), the
+        // first turn's for a document several turns share; fall back to prompt_text (single-turn) — a null
+        // turn-0 entry also means prompt_text. Text parts only.
+        const promptTurn = turnIndexes[0];
+        const perTurnPromptText =
+          promptTurn !== undefined ? textOf(promptTurn) : undefined;
         const promptText =
           perTurnPromptText !== undefined
             ? perTurnPromptText
-            : pr._turnIndex === undefined || pr._turnIndex === 0
+            : promptTurn === undefined || promptTurn === 0
             ? pr.prompt_text
             : undefined;
-        // The reply authored AFTER this turn (user-sim or trigger-injected)
-        // is the NEXT turn's prompt — surfaced by the trigger strip.
-        const nextTurnParts =
-          pr._turnIndex !== undefined
-            ? pr.source_agent_per_turn_prompt_parts?.[pr._turnIndex + 1]
-            : undefined;
-        const nextTurnPromptText = nextTurnParts
-          ? nextTurnParts
-              .filter(p => p.kind === 'text' && typeof p.text === 'string')
-              .map(p => p.text!)
-              .join('\n')
-          : undefined;
         return {
           label:
             ordered.length > 1
               ? `${stepLabel}${turnSuffix}${modelSuffix}`
               : `Trajectory${turnSuffix}${modelSuffix}`,
           stepId: pr.step_id ?? resolvedStepId ?? undefined,
-          turnIndex: pr._turnIndex,
-          nextTurnPromptText,
+          // The reply authored AFTER a turn (user-sim or trigger-injected) is the NEXT turn's prompt —
+          // surfaced by that turn's trigger strip.
+          strips: turnIndexes.map(turnIndex => ({
+            turnIndex,
+            nextTurnPromptText: textOf(turnIndex + 1),
+          })),
           state: {
             status: initialStatus,
             objectUrl: pr._entryObjectUrl,
@@ -612,8 +639,10 @@ export function TaskInstanceViewer({
     [promptResponses],
   );
   const collapseBarDownloads = shouldCollapseBarDownloads(barDownloads.length);
+  // Files, not entries: an entry with a turn picker holds several.
+  const barDownloadFiles = barDownloadFileCount(barDownloads);
   const runBarDownload = useCallback(
-    (download: BarDownload) => {
+    (download: BarDownloadFile) => {
       void handleDownloadTrajectory(download.objectUrl);
     },
     [handleDownloadTrajectory],
@@ -837,11 +866,11 @@ export function TaskInstanceViewer({
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger>
                   <button
-                    title={`Download any of ${barDownloads.length} files`}
-                    className="flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
+                    title={`Download any of ${barDownloadFiles} files`}
+                    className={`${BAR_BUTTON_CLASS} gap-1 px-2 py-1 rounded`}
                   >
                     <Download size={12} />
-                    Download Trajectories ({barDownloads.length})
+                    Download Trajectories ({barDownloadFiles})
                     <ChevronDown size={12} />
                   </button>
                 </DropdownMenu.Trigger>
@@ -853,31 +882,76 @@ export function TaskInstanceViewer({
                       the menu's a11y tree; Radix tracks items by context, not
                       DOM parentage, so keyboard navigation is unaffected. */}
                   <div role="none" className="max-h-80 overflow-y-auto">
-                    {barDownloads.map(item => (
-                      <DropdownMenu.Item
-                        key={item.key}
-                        onSelect={() => runBarDownload(item)}
-                        title={item.title}
-                      >
-                        <Download size={12} />
-                        {item.label}
-                      </DropdownMenu.Item>
-                    ))}
+                    {barDownloads.map(item =>
+                      item.turnPicker ? (
+                        // A response of several turns is one row, its turns in a submenu.
+                        <DropdownMenu.Sub key={item.key}>
+                          <DropdownMenu.SubTrigger title={item.turnPicker.title}>
+                            <Download size={12} />
+                            {item.turnPicker.label}
+                          </DropdownMenu.SubTrigger>
+                          <DropdownMenu.SubContent>
+                            <TurnPickerItems
+                              turns={item.turnPicker.turns}
+                              onDownload={runBarDownload}
+                            />
+                          </DropdownMenu.SubContent>
+                        </DropdownMenu.Sub>
+                      ) : (
+                        <BarDownloadMenuItem
+                          key={item.key}
+                          file={item}
+                          onDownload={runBarDownload}
+                        />
+                      ),
+                    )}
                   </div>
                 </DropdownMenu.Content>
               </DropdownMenu.Root>
             ) : (
-              barDownloads.map(item => (
-                <button
-                  key={item.key}
-                  onClick={() => runBarDownload(item)}
-                  title={item.title}
-                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--accent)] transition-colors"
-                >
-                  <Download size={12} />
-                  {item.label}
-                </button>
-              ))
+              barDownloads.map(item =>
+                item.turnPicker ? (
+                  // A response of several turns: its button downloads the last available trajectory, the chevron picks
+                  // any turn.
+                  <div key={item.key} className="flex items-center">
+                    <button
+                      onClick={() => runBarDownload(item)}
+                      title={item.title}
+                      className={`${BAR_BUTTON_CLASS} gap-1 pl-2 pr-1 py-1 rounded-l`}
+                    >
+                      <Download size={12} />
+                      {item.label}
+                    </button>
+                    <DropdownMenu.Root>
+                      <DropdownMenu.Trigger>
+                        <button
+                          title={item.turnPicker.title}
+                          aria-label={item.turnPicker.title}
+                          className={`${BAR_BUTTON_CLASS} px-1 py-1 rounded-r`}
+                        >
+                          <ChevronDown size={12} />
+                        </button>
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Content sideOffset={4} align="end">
+                        <TurnPickerItems
+                          turns={item.turnPicker.turns}
+                          onDownload={runBarDownload}
+                        />
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Root>
+                  </div>
+                ) : (
+                  <button
+                    key={item.key}
+                    onClick={() => runBarDownload(item)}
+                    title={item.title}
+                    className={`${BAR_BUTTON_CLASS} gap-1 px-2 py-1 rounded`}
+                  >
+                    <Download size={12} />
+                    {item.label}
+                  </button>
+                ),
+              )
             )}
           </div>
         </div>
@@ -974,13 +1048,16 @@ export function TaskInstanceViewer({
                         </div>
                       </details>
                     )}
-                    <TriggerTurnStrip
-                      runtime={triggerRuntime}
-                      stepId={t.stepId}
-                      turnIndex={t.turnIndex}
-                      authored={authoredTriggers}
-                      nextPromptText={t.nextTurnPromptText}
-                    />
+                    {t.strips.map(strip => (
+                      <TriggerTurnStrip
+                        key={strip.turnIndex}
+                        runtime={triggerRuntime}
+                        stepId={t.stepId}
+                        turnIndex={strip.turnIndex}
+                        authored={authoredTriggers}
+                        nextPromptText={strip.nextTurnPromptText}
+                      />
+                    ))}
                   </div>
                 ))}
               </div>

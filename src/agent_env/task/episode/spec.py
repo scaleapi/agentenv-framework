@@ -38,7 +38,8 @@ class EpisodeSpec:
             raise EpisodeError(f"task {task.id!r} can't run as an episode: " + "; ".join(found))
         sandboxed = {name: works_in_sandbox(seeded, name) for name in outside}
         steps = [_in_episode(step, as_run, sandboxed, turn_timeout) for step, as_run in zip(task.steps, seeded)]
-        copy = Task(id=task.id, version=task.version, steps=steps, headline_verifiers=task.headline_verifiers)
+        copy = Task(id=task.id, version=task.version, steps=steps, headline_verifiers=task.headline_verifiers,
+                    implied_retries=False)
         return cls(copy=copy, trainer_agents=tuple(outside), seed=seed)
 
     @property

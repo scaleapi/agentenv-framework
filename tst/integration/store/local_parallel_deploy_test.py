@@ -12,7 +12,6 @@ import contextlib
 import fcntl
 import json
 import socket
-import subprocess
 import tempfile
 import time
 import uuid
@@ -32,6 +31,7 @@ from agent_env.task_step.task_steps.deploy_env import DeployEnvTaskStep
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util import local_sandboxes
 from tst.task import journal_invariants as journal
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration, pytest.mark.int_test_slow]
 
@@ -48,7 +48,7 @@ def _free_port() -> int:
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 def _wait_ready(url: str, codes: tuple[int, ...], timeout: int = 60) -> bool:

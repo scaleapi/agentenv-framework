@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.multi_env import MultiEnv
 from agent_env.providers.env_providers import EnvironmentGatewayProvider
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
@@ -195,3 +196,13 @@ async def test_a_snapshot_restore_clears_resume_state():
          patch("agent_env.env.store.update_env_instance_environment_universe", MagicMock()):
         await env.load_environment_universe_artifact(_universe(ALL))
     store.clear_loaded_environments.assert_called_once_with("inst-1")
+
+
+@pytest.mark.asyncio
+async def test_a_retry_loads_again_a_service_the_topology_keeps_out_of_the_database():
+    env = _env()
+    env.mcp_server_envs = [MCPServerEnv(id=f"mcp-{name}", version=1, docker_image_artifact=MagicMock(image_name=name),
+                                        environment_name=name) for name in ("a", "b")]
+    env.topology = {"segments": {"env": ["b", "@db"], "dev": ["a", "b"]}}
+    loaded, _ = await _load(env, _universe(ALL), recorded=["a", "b"], changelog_empty=True)
+    assert sorted(loaded) == ["a", "gmail"]

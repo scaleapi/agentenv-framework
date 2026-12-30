@@ -27,11 +27,13 @@ from agent_env.providers.sandbox_providers.sandbox import (
 if TYPE_CHECKING:
     from agent_env.artifact.artifacts.docker_image import DockerImageArtifact
     from agent_env.config.runtime import Config
+    from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize
 
 logger = logging.getLogger(__name__)
 
 SANDBOX_MODE_VM = "vm"
 SANDBOX_MODE_CONTAINER = "container"
+SHARED_BOX_DEFAULT_TIMEOUT_S = 2 * 3600
 
 
 class SandboxProviderTypeError(ConfigError):
@@ -96,6 +98,24 @@ class SandboxProvider(ABC):
         image holding ``computer.DISK_FILE``, for it, its ``env`` in the disk's NoCloud seed; such a sandbox has no exec
         channel."""
         raise NotImplementedError(f"{type(self).__name__} does not support create_vm")
+
+    async def create_shared_box(
+        self,
+        box_id: str,
+        size: "SharedBoxSize",
+        *,
+        timeout: int = SHARED_BOX_DEFAULT_TIMEOUT_S,
+        exposed_ports: Optional[list[int]] = None,
+        setup_for_gateway: bool = True,
+        attribution: Optional[Attribution] = None,
+        network_policy: Optional[NetworkPolicy] = None,
+    ) -> VmSandbox:
+        """A VM for ``size``'s slots of several tasks, shared box ``box_id``, which no single task's terminate ends."""
+        raise NotImplementedError(f"{type(self).__name__} does not support shared boxes")
+
+    async def get_shared_box(self, sandbox_id: str, box_id: str) -> VmSandbox:
+        """The handle of shared box ``box_id``, the sandbox ``sandbox_id``, reattached."""
+        raise NotImplementedError(f"{type(self).__name__} does not support shared boxes")
 
     async def create_container(
         self,
@@ -414,6 +434,19 @@ def _default_sandbox_spec() -> str:
 
 def _agent_sandbox_spec() -> str:
     return _sandbox_config().get("agent_default", _DEFAULT_AGENT_SANDBOX_SPEC)
+
+
+def sandbox_defaults() -> dict[str, str]:
+    """The provider specs the config asks for, for env and agent sandboxes alike (``default``) and for agents
+    (``agent_default``): what a deploy that names none, with no override, runs on, a fallback chain's links in order,
+    written as ``build_sandbox_provider`` reads them (``spec_links``), so specs that build the same chain are equal."""
+    return {name: ",".join(spec_links(str(spec)))
+            for name, spec in (("default", _default_sandbox_spec()), ("agent_default", _agent_sandbox_spec()))}
+
+
+def spec_links(spec: str) -> list[str]:
+    """The provider names a sandbox spec names, a fallback chain's in the order it tries them."""
+    return [name.strip() for name in spec.split(",") if name.strip()]
 
 
 def _build_registry(source: Config | None = None) -> dict[str, dict]:
@@ -745,7 +778,7 @@ def build_sandbox_provider(spec: str) -> SandboxProvider:
     """Build a provider (or a comma-separated fallback chain) from backend names,
     resolved through the open registry (built-ins + config.toml [sandbox.providers])."""
     registry = _get_sandbox_registry()
-    names = [s.strip() for s in spec.split(",") if s.strip()]
+    names = spec_links(spec)
     if not names:
         raise ValueError("sandbox spec must include at least one backend")
     for n in names:

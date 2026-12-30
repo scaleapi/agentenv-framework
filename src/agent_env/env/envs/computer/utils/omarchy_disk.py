@@ -9,12 +9,10 @@ units of the graphical session, which start through ``with-seed``, so each boot'
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import shlex
 import shutil
 import time
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -29,7 +27,7 @@ from agent_env.env.envs.computer.utils import thin_disk
 from agent_env.env.envs.computer.utils.install import Install
 from agent_env.env.envs.computer.utils.thin_disk import Base, Registry
 from agent_env.providers.sandbox_providers.local_docker.disk import launcher
-from agent_env.store.local_state import holding_locks
+from agent_env.env.envs.computer.utils.pinned import fetched
 
 _DISK = Path(__file__).resolve().parents[4] / "computers" / "disk"
 #: What a base is made with: its recipe, run as root in its builder, and the seed's reader, the Linux disk's own.
@@ -93,21 +91,7 @@ def source(disk_source: DiskSource, say: Callable[[str], None]) -> Path:
     """The image ``disk_source`` names in this machine's cache, fetched first when it isn't there and refused when it
     doesn't come with its sha256."""
     path = source_path(disk_source.sha256)
-    with holding_locks([f"omarchy-source:{path}"]):
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            say(NOTICE.format(url=disk_source.url, path=path))
-            partial, digest = path.with_suffix(".part"), hashlib.sha256()
-            with urllib.request.urlopen(disk_source.url, timeout=60) as response, partial.open("wb") as out:
-                while chunk := response.read(1 << 20):
-                    digest.update(chunk)
-                    out.write(chunk)
-            if digest.hexdigest() != disk_source.sha256:
-                partial.unlink()
-                raise RuntimeError(f"omarchy: {disk_source.url} came with sha256 {digest.hexdigest()}, not "
-                                   f"{disk_source.sha256}")
-            partial.rename(path)
-    return path
+    return fetched(disk_source.url, disk_source.sha256, path, say, NOTICE.format(url=disk_source.url, path=path))
 
 
 def base(key: str, image: Callable[[], Path], user: str, distribution: str, version: str,

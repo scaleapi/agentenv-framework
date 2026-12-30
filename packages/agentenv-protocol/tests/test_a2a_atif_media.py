@@ -300,13 +300,13 @@ def test_a_media_call_takes_only_media_paths() -> None:
             assert refused.status_code == 400, (path, refused.text)
 
 
-def test_only_an_agent_that_can_build_atif_offers_media_and_prescribe() -> None:
+def test_only_an_agent_that_can_build_atif_offers_media_prescribe_and_convert() -> None:
     def methods(agent: AgentEnvAgent) -> set[str]:
         card = TestClient(agent.create_app()).get("/.well-known/agent-card.json").json()
         [trajectory] = [ext for ext in card["capabilities"]["extensions"] if ext["uri"] == TRAJECTORY_V1.uri]
         return set(trajectory["params"]["methods"])
 
-    assert methods(_shooting()) == {"get", "media", "prescribe"}
+    assert methods(_shooting()) == {"get", "media", "prescribe", "convert"}
     assert methods(_shooting(atif=False)) == {"get"}
 
 

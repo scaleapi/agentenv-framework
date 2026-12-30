@@ -1,0 +1,192 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-prime-agent-synthetic-coding",
+ "agent": {
+  "name": "Prime Agent",
+  "version": "1.0.0",
+  "model_name": "PrimeIntellect/INTELLECT-4"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-21T07:59:59.600Z",
+   "source": "user",
+   "message": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-coding",
+     "task_id": "task-synthetic-coding-0",
+     "message_id": "msg-synthetic-coding-0",
+     "turn": 0
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-21T08:00:00.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "Writing and running hello.py.",
+   "reasoning_content": "I'll write the script and run it in one cell.",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_0",
+     "function_name": "python_repl",
+     "arguments": {
+      "code": "from pathlib import Path\nPath('hello.py').write_text('print(sum(range(1, 101)))\\n')\nprint(bash('python3 hello.py'))"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_0",
+      "content": "5050\n"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 4210,
+    "cached_tokens": 0,
+    "completion_tokens": 96,
+    "cost_usd": 0.0004594,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-21T08:00:02.500Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "5050",
+   "reasoning_content": "It printed 5050.",
+   "metrics": {
+    "prompt_tokens": 4330,
+    "cached_tokens": 4096,
+    "completion_tokens": 18,
+    "cost_usd": 7.156e-05,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  },
+  {
+   "step_id": 4,
+   "timestamp": "2026-12-21T08:00:59.600Z",
+   "source": "user",
+   "message": "Now change it to sum 1 to 1000, run it again, and reply with only the number.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-prime-agent-synthetic-coding",
+     "task_id": "task-synthetic-coding-1",
+     "message_id": "msg-synthetic-coding-1",
+     "turn": 1
+    }
+   }
+  },
+  {
+   "step_id": 5,
+   "timestamp": "2026-12-21T08:01:00.100Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "",
+   "tool_calls": [
+    {
+     "tool_call_id": "call_0#2",
+     "function_name": "python_repl",
+     "arguments": {
+      "code": "Path('hello.py').write_text('print(sum(range(1, 1001)))\\n')\nprint(bash('python3 hello.py'))"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "call_0#2",
+      "content": "500500\n"
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 4420,
+    "cached_tokens": 4224,
+    "completion_tokens": 61,
+    "cost_usd": 8.624000000000001e-05,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1
+  },
+  {
+   "step_id": 6,
+   "timestamp": "2026-12-21T08:01:02.000Z",
+   "source": "agent",
+   "model_name": "PrimeIntellect/INTELLECT-4",
+   "reasoning_effort": "high",
+   "message": "500500",
+   "metrics": {
+    "prompt_tokens": 4510,
+    "cached_tokens": 4352,
+    "completion_tokens": 9,
+    "cost_usd": 6.292e-05,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0,
+      "cost_source": "harness"
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 17470,
+  "total_completion_tokens": 184,
+  "total_cached_tokens": 12672,
+  "total_cost_usd": 0.00068012,
+  "total_steps": 6,
+  "extra": {
+   "agentenv": {
+    "cost_source": "harness",
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "prime-agent-json/1",
+   "adapter": {
+    "name": "prime-agent-json-atif",
+    "version": "0.1.0"
+   }
+  }
+ }
+}

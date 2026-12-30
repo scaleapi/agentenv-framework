@@ -54,13 +54,15 @@ class Record:
                 if result.get("status") in BUILT and not stale(result)}
 
     def computer(self, ref: dict | None) -> None:
-        """Record the env's computer, with the images it was written over, the disks' and the VM bundles' apart, and the
-        shared memory its apps need."""
+        """Record the env's computer, with the images it was written over, the disks', the VM bundles' and the
+        emulators' apart, and the shared memory its apps need."""
         if ref is not None:
             with self.lock:
                 disks, bundles, shm_mb = self.built("disk"), self.built("vm_bundle"), self.env.shm_mb()
+                emulators = self.built("emulator")
                 self.env.merge_metadata({"computer": {**ref, "images": self.built(), **({"disks": disks} if disks else {}),
                                                       **({"vm_bundles": bundles} if bundles else {}),
+                                                      **({"emulators": emulators} if emulators else {}),
                                                       **({"shm_mb": shm_mb} if shm_mb else {})}})
 
     def _merge(self, results: dict[tuple[str, str], dict]) -> None:

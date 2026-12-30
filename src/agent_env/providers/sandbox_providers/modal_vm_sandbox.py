@@ -24,25 +24,41 @@ afresh in the same sandbox. ``[sandbox.providers.modal_vm]`` takes ``region``, w
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import time
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, ClassVar, Optional
 
 import modal
 
 from agent_env.providers.sandbox_providers.modal_sandbox import (
+    _MODAL_TAG_KEY,
+    SHARED_BOX_TAG,
+    SHARED_BOXES_ENV,
+    UNREAD,
+    WALLS_TAG,
+    WALLS_VERSION,
+    SharedBox,
+    SharedBoxMismatch,
+    SharedBoxTerminateRefused,
     _ModalProcessAdapter,
     _attribution_tags,
     _ended_output,
+    _is_shared_box,
     _last_lines,
     _log_sandbox_started,
+    _read_tags,
     _resolve_app_base_name,
     _terminate_by_id,
+    _terminate_handle,
     _tunnel_url,
     _modal_network_kwargs,
+    shared_boxes_enabled,
 )
 from agent_env.artifact.artifacts.computer import DISK_BASE_FILE, DISK_FILE, DISK_GUEST_FILE
 from agent_env.attribution import Attribution
@@ -51,9 +67,17 @@ from agent_env.env.published_images import LAUNCHER_IMAGE, published_digest
 from agent_env.providers.sandbox_providers.disk_launcher import LAUNCH, RESET, launcher_variables, reset_input
 from agent_env.providers.sandbox_providers.local_docker.disk import exported_disk
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, Sandbox, VmSandbox, push_object_over_stdin
-from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_VM, SandboxProvider
+from agent_env.providers.sandbox_providers.sandbox_provider import (
+    SANDBOX_MODE_VM,
+    SHARED_BOX_DEFAULT_TIMEOUT_S,
+    SandboxNotFoundError,
+    SandboxProvider,
+)
+from agent_env.providers.sandbox_providers.shared_box_walls import apply_walls_firewall
+from agent_env.providers.sandbox_providers.slot_limits import SharedBoxSize, check_box_caps, slot_limits_script
 
 if TYPE_CHECKING:
+    from agent_env.providers.sandbox_providers.shared_box_selftest import ProbeResult
     from agent_env.store.object_store import ObjectStore
 
 logger = logging.getLogger(__name__)
@@ -78,6 +102,33 @@ _VM_IMAGE = (
         "chmod +x /usr/local/lib/docker/cli-plugins/docker-compose",
     )
 )
+
+# A shared box's image: the VM image, plus gVisor's runsc from a pinned release, its tarball checked against a SHA-512
+# pinned here, the one gVisor publishes beside it, and a dockerd config that runs every container under runsc, in a
+# user namespace, with no-new-privileges. The userland proxy is off, so a published port is reached only by DNAT
+# through FORWARD, where the walls see it. Docker's own address pools include 172.16/12, where Modal's VM resolver is,
+# so its networks come from 10.251/16 instead, outside the slot range.
+_GVISOR_RELEASE = "20261116.0"
+_GVISOR_TARBALL_SHA512 = ("c87d792d5842efb70c38ee822124cfe0821a547715e7abcf3f2b14997cd02784"
+                          "edaa0b91e238ec5c27a25a1b9e00bf98113398eb62a0778d8d20d4e222f8b0e0")
+_SHARED_BOX_DOCKERD_CONFIG = {
+    "default-runtime": "runsc",
+    "runtimes": {"runsc": {"path": "/usr/local/bin/runsc", "runtimeArgs": ["--overlay2=none"]}},
+    "userns-remap": "default",
+    "no-new-privileges": True,
+    "userland-proxy": False,
+    "default-address-pools": [{"base": "10.251.0.0/16", "size": 24}],
+}
+_SHARED_BOX_BUILD = (
+    f"curl -fsSL https://storage.googleapis.com/gvisor/releases/release/{_GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+    " -o /tmp/gvisor.tar.bz2"
+    f" && echo '{_GVISOR_TARBALL_SHA512}  /tmp/gvisor.tar.bz2' | sha512sum -c -"
+    " && tar -xjf /tmp/gvisor.tar.bz2 -C /usr/local/bin && rm /tmp/gvisor.tar.bz2"
+    " && /usr/local/bin/runsc --version",
+    f"mkdir -p /etc/docker && printf '%s\\n' {shlex.quote(json.dumps(_SHARED_BOX_DOCKERD_CONFIG))}"
+    " > /etc/docker/daemon.json",
+)
+_SHARED_BOX_IMAGE = _VM_IMAGE.apt_install("bzip2").run_commands(*_SHARED_BOX_BUILD)
 
 # The sandbox MAIN process. Two decoupled parts, both for robustness:
 #  1. A best-effort log forwarder run as a *child* of this process — NOT a separate `exec`.
@@ -121,6 +172,9 @@ _KEEPALIVE_CMD = ("sh", "-c", _MAIN_SCRIPT)
 #: launcher's image: where a disk's own image holds them, as the launcher reads the guest file beside the disk. It
 #: expands the disk and the base onto the sandbox's disk.
 _MOUNTED_DISK, _MOUNTED_BASE, _MOUNTED_GUEST = f"/{DISK_FILE}.zst", f"/{DISK_BASE_FILE}.zst", f"/{DISK_GUEST_FILE}"
+#: Where an android disk's layers are mounted, each as ``<name>.tar.zst``: beside its guest file, where launch-android
+#: expands them.
+_MOUNTED_FOLDER = str(PurePosixPath(_MOUNTED_GUEST).parent)
 #: The platform of a disk's image in the image store, a Windows disk's too: its guest file names the OS it boots.
 _DISK_IMAGE_PLATFORM = "linux/amd64"
 #: The memory a disk's sandbox has beyond its VM's: QEMU's own, and the sandbox's.
@@ -128,6 +182,29 @@ _DISK_HOST_MEMORY_MB = 2048
 #: How long a disk's sandbox stays up with no connection open and no command running, when the config sets no
 #: ``idle_timeout``: a running QEMU isn't activity, so without one a computer nobody uses lasts its whole timeout.
 _DISK_IDLE_TIMEOUT_S = 30 * 60
+
+
+#: The most bytes of arguments an exec sends as argv (Modal's cap is 64 KiB); a longer one goes over stdin.
+_MAX_EXEC_ARG_BYTES = 48 * 1024
+#: The size of each write of that argv to stdin.
+_STDIN_WRITE_BYTES = 32 * 1024
+#: Reads a NUL-separated argv from stdin and runs it, with no input of its own. Linux caps one argument at 128 KiB
+#: (MAX_ARG_STRLEN), so a shell's ``-c`` script goes into a file that the shell reads, removes and evals, keeping its $0
+#: and $@. Another program's ``-c`` (python3, say) is left as it is.
+#: The argv sits between two copies of a token, so a stream cut short fails instead of running.
+_FROM_STDIN = (
+    'mapfile -d "" -t _ae_argv && [ "${#_ae_argv[@]}" -ge 3 ] && [ "${_ae_argv[0]}" = "${_ae_argv[-1]}" ] || '
+    '{ echo "agent-env: the argv on stdin was cut short" >&2; exit 1; }; '
+    '_ae_argv=("${_ae_argv[@]:1:${#_ae_argv[@]}-2}"); '
+    'if [ "${#_ae_argv[@]}" -ge 3 ] && [ "${_ae_argv[1]}" = -c ] && [ "${_ae_argv[2]:0:1}" != - ] && '
+    'case "${_ae_argv[0]##*/}" in bash|sh) true;; *) false;; esac; then '
+    '_ae_file=$(mktemp) || exit 1; trap \'rm -f -- "$_ae_file"\' EXIT; '
+    'printf %s "${_ae_argv[2]}" > "$_ae_file" || exit 1; '
+    r"""_ae_argv[2]="_ae_s=\$(cat -- ${_ae_file@Q} || echo 'exit 1'; echo x); rm -f -- ${_ae_file@Q}; """
+    r"""eval \"unset _ae_s; \${_ae_s%x}\""; fi; """
+    'shopt -s execfail; exec "${_ae_argv[@]}" </dev/null; _ae_rc=$?; '  # bash 5.1 skips the EXIT trap after a failed exec
+    '[ -z "${_ae_file-}" ] || rm -f -- "$_ae_file"; exit "$_ae_rc"'
+)
 
 
 class ModalVmSandbox(VmSandbox):
@@ -144,8 +221,11 @@ class ModalVmSandbox(VmSandbox):
     _WFT_CHUNK_BYTES = 32 * 1024
 
     def __init__(self, sb: modal.Sandbox, tunnel_urls: dict[int, str],
-                 network_policy: NetworkPolicy | None = None):
+                 network_policy: NetworkPolicy | None = None, shared_box_id: SharedBox = UNREAD,
+                 walls: Optional[str] = None):
         self._sb = sb
+        self.shared_box_id = shared_box_id
+        self._walls = walls
         self.sandbox_id = sb.object_id
         self.tunnel_urls = tunnel_urls
         self.vnc_url = None
@@ -154,8 +234,17 @@ class ModalVmSandbox(VmSandbox):
         self._download_slots = asyncio.Semaphore(max(1, _dl_setting("PARALLEL_FILES", _DL_PARALLEL_FILES)))
         self._ended: Optional[tuple[list[str], list[str]]] = None
 
+    @property
+    def walls_verified(self) -> bool:
+        """Whether this is a shared box whose walls passed the self-test of the current WALLS_VERSION, as this handle
+        read it: a handle from ``get_sandbox`` never says so, only one from ``create_shared_box`` or ``get_shared_box``."""
+        return isinstance(self.shared_box_id, str) and self._walls == WALLS_VERSION
+
     async def terminate(self) -> None:
-        await self._sb.terminate.aio()
+        await _terminate_handle(self)
+
+    async def is_shared_box(self) -> bool:
+        return await _is_shared_box(self)
 
     async def exit_status(self) -> Optional[int]:
         return await self._sb.poll.aio()
@@ -172,7 +261,21 @@ class ModalVmSandbox(VmSandbox):
         # helpers prefix commands with "sudo" (sandbox.py). Strip it, exactly like
         # LocalSandbox.exec does, so those helpers work unchanged.
         cmd = [c for c in command if c != "sudo"]
-        process = await self._sb.exec.aio(*cmd, text=False)
+        if sum(len(c.encode()) + 1 for c in cmd) <= _MAX_EXEC_ARG_BYTES:
+            process = await self._sb.exec.aio(*cmd, text=False)
+            return _ModalProcessAdapter(process)
+        # Past Modal's exec limit (a parallel load of many signed image URLs, say), the argv goes over stdin and the
+        # sandbox reads it back, as kosa8 does through a file.
+        if any("\0" in c for c in cmd):
+            raise ValueError("embedded null byte")  # over stdin it would split one argument in two
+        process = await self._sb.exec.aio("bash", "-c", _FROM_STDIN, text=False)
+        token = secrets.token_hex(16)
+        argv = b"".join(c.encode() + b"\0" for c in (token, *cmd, token))
+        for i in range(0, len(argv), _STDIN_WRITE_BYTES):
+            process.stdin.write(argv[i:i + _STDIN_WRITE_BYTES])
+            await process.stdin.drain.aio()
+        process.stdin.write_eof()
+        await process.stdin.drain.aio()
         return _ModalProcessAdapter(process)
 
     async def _exec_with_stdin(self, script: str, stdin: AsyncIterator[bytes]) -> tuple[int, str, str]:
@@ -194,15 +297,18 @@ class ModalVmSandbox(VmSandbox):
         """Make the VM ready for the gateway deploy.
 
         Unlike a containerdisk image that auto-starts dockerd via systemd, a Modal VM
-        sandbox does not start dockerd on its own, so we start it here. No iptables step:
-        ports are exposed via Modal `encrypted_ports` at create time, and Modal has no
-        host INPUT chain to open (contrast VmSandbox.setup_vm_for_gateway).
+        sandbox does not start dockerd on its own, so we start it here. No iptables step to open
+        ports: they are exposed via Modal `encrypted_ports` at create time, and Modal has no
+        host INPUT chain to open (contrast VmSandbox.setup_vm_for_gateway). A shared box then
+        gets the firewall that walls its slots apart, which needs dockerd's DOCKER-USER chain.
 
         The container-log forwarder is NOT started here — it runs as a child of the
         sandbox main process (see `_MAIN_SCRIPT`) so Modal can't reap it the way it reaps
         a transient `exec`'d process when the exec call returns.
         """
         await self._ensure_dockerd_running()
+        if isinstance(self.shared_box_id, str):
+            await apply_walls_firewall(self)
 
     async def wait_for_vm(self) -> None:
         # For a Modal VM, "ready" means the Docker daemon is reachable.
@@ -320,8 +426,8 @@ class ModalVmSandboxProvider(SandboxProvider):
     @classmethod
     def disk_image_platforms(cls) -> frozenset[str]:
         """Modal's VM sandboxes are amd64, and run QEMU with KVM under nested virtualization: a Linux disk, or a Windows
-        one, thin on its base."""
-        return frozenset({"linux/amd64", "windows/amd64"})
+        one, thin on its base; or the Android emulator, from an android disk's layers."""
+        return frozenset({"linux/amd64", "windows/amd64", "android/amd64"})
 
     def __init__(self, app_name: Optional[str] = None, environment_name: Optional[str] = None,
                  region: Optional[str] = None, idle_timeout: Optional[int] = None):
@@ -385,8 +491,13 @@ class ModalVmSandboxProvider(SandboxProvider):
                                        setup_for_gateway=setup_for_gateway, idle_timeout=self._idle_timeout,
                                        runtime="vm")
         exported = await asyncio.to_thread(exported_disk, image, _DISK_IMAGE_PLATFORM)
-        variables = {**launcher_variables(ports, env or {}, cpu, memory), "VM_DISK": _MOUNTED_DISK}
-        launcher = (await _launcher()).add_local_file(exported.disk, _MOUNTED_DISK, copy=False)
+        variables = launcher_variables(ports, env or {}, cpu, memory)
+        launcher = await _launcher()
+        if exported.disk is not None:
+            launcher = launcher.add_local_file(exported.disk, _MOUNTED_DISK, copy=False)
+            variables["VM_DISK"] = _MOUNTED_DISK
+        for name, layer in exported.layers.items():
+            launcher = launcher.add_local_file(layer, f"{_MOUNTED_FOLDER}/{name}.tar.zst", copy=False)
         if exported.base is not None:
             launcher = launcher.add_local_file(exported.base, _MOUNTED_BASE, copy=False)
             variables["VM_BASE"] = _MOUNTED_BASE
@@ -399,8 +510,62 @@ class ModalVmSandboxProvider(SandboxProvider):
             experimental_options={"enable_nested_virt": True}, secrets=[modal.Secret.from_dict(variables)],
             idle_timeout=self._idle_timeout or _DISK_IDLE_TIMEOUT_S)
 
+    async def create_shared_box(
+        self,
+        box_id: str,
+        size: SharedBoxSize,
+        *,
+        timeout: int = SHARED_BOX_DEFAULT_TIMEOUT_S,
+        exposed_ports: Optional[list[int]] = None,
+        setup_for_gateway: bool = True,
+        attribution: Optional[Attribution] = None,
+        network_policy: Optional[NetworkPolicy] = None,
+    ) -> ModalVmSandbox:
+        """A VM running Docker with every container under gVisor, tagged as shared box ``box_id`` at create, since a
+        later ``set_tags`` would replace its attribution tags. It asks Modal for ``size``'s requests and may grow to its
+        limits. Set up for a gateway, it gives each slot its capped cgroup (``slot_limits``) and walls between its
+        slots, and returns only once ``verify_walls`` has verified them; a box whose caps or walls fail is ended through
+        ``terminate_shared_box`` and its error raised. Its handle's terminate, and ``terminate_sandbox``, refuse to end
+        it: only ``terminate_shared_box`` does. One set up for a gateway under a network policy that restricts egress is
+        refused before it's created: the self-test pulls its probe image and the door's packages on the box, which an
+        allowlist would block. Refused unless ``SHARED_BOXES_ENV`` is set."""
+        if not shared_boxes_enabled():
+            raise RuntimeError(f"shared boxes are off: set {SHARED_BOXES_ENV}=1 on every process that may end or "
+                               f"reattach to one before creating shared box {box_id}")
+        if not _MODAL_TAG_KEY.fullmatch(box_id):
+            raise ValueError(f"shared box id {box_id!r} can't be a Modal tag: use 1-63 of a-z A-Z 0-9 . _ -")
+        if setup_for_gateway and network_policy is not None and network_policy.restricts_egress:
+            raise ValueError(f"shared box {box_id} can't restrict egress ({network_policy.mode.value}): its walls' "
+                             f"self-test needs the probe image's registry and PyPI")
+        box = await self._created(_KEEPALIVE_CMD, _SHARED_BOX_IMAGE, cpu=size.cpu_request,
+                                  memory=size.memory_request_mb, limits=(size.cpu_limit, size.memory_limit_mb),
+                                  timeout=timeout, ports=list(exposed_ports or []), attribution=attribution,
+                                  network_policy=network_policy, setup_for_gateway=setup_for_gateway,
+                                  idle_timeout=self._idle_timeout, runtime="vm", shared_box_id=box_id)
+        if setup_for_gateway:
+            try:
+                await box.exec_script(slot_limits_script(size))
+                await check_box_caps(box, size)
+                await verify_walls(box)
+            except BaseException:
+                try:
+                    await self.terminate_shared_box(box.sandbox_id, box_id)
+                except Exception as e:
+                    logger.warning(f"Failed to end shared box {box_id} ({box.sandbox_id}) after its walls weren't "
+                                   f"verified: {type(e).__name__}: {e}")
+                raise
+        return box
+
+    async def terminate_shared_box(self, sandbox_id: str, box_id: str) -> None:
+        """End shared box ``box_id``, the sandbox ``sandbox_id``, and every slot on it. A sandbox tagged as another box,
+        or as none, raises SharedBoxTerminateRefused, and one whose tags can't be read raises; neither is terminated."""
+        await _terminate_by_id(await self._get_client(), sandbox_id, ending_box=box_id)
+
     async def reset_vm(self, sandbox: Sandbox, *, image: str, env: dict[str, str]) -> None:
-        """The launcher in the sandbox booting its disk afresh with ``env``, at the same URLs."""
+        """The launcher in the sandbox booting its disk afresh with ``env``, at the same URLs. Refused for a shared box,
+        whose reboot would end every slot on it."""
+        if isinstance(getattr(sandbox, "shared_box_id", None), str):
+            raise SharedBoxTerminateRefused(sandbox.sandbox_id, sandbox.shared_box_id)
         code, _, stderr = await sandbox._exec_with_stdin(shlex.join(RESET), _chunks(reset_input(env)))
         if code:
             raise RuntimeError(f"the launcher in Modal sandbox {sandbox.sandbox_id} didn't boot its disk afresh "
@@ -408,20 +573,24 @@ class ModalVmSandboxProvider(SandboxProvider):
 
     async def _created(self, command: tuple[str, ...], image: modal.Image, *, cpu: float, memory: int, timeout: int,
                        ports: list[int], attribution: Optional[Attribution], network_policy: Optional[NetworkPolicy],
-                       setup_for_gateway: bool, idle_timeout: Optional[int], **create) -> ModalVmSandbox:
+                       setup_for_gateway: bool, idle_timeout: Optional[int], shared_box_id: Optional[str] = None,
+                       limits: Optional[tuple[float, int]] = None, **create) -> ModalVmSandbox:
         """A sandbox of ``image`` running ``command``, in the configured region, its ports' tunnels up, ended once idle
-        ``idle_timeout`` seconds when given, set up for a gateway when ``setup_for_gateway``; one that fails before
-        it's returned is terminated."""
+        ``idle_timeout`` seconds when given, set up for a gateway when ``setup_for_gateway``, tagged as shared box
+        ``shared_box_id`` when given; one that fails before it's returned is terminated. ``cpu`` and ``memory`` are
+        what it asks for; given ``limits``, its CPU and memory limits, it may grow from them up to those."""
         attribution = dict(attribution or {})
         app_tags = _attribution_tags({})
         sandbox_tags = _attribution_tags(attribution)
+        if shared_box_id is not None:
+            sandbox_tags[SHARED_BOX_TAG] = shared_box_id
         app_name = self._app_name
         app = await self._get_app(app_name, app_tags)
         client = await self._get_client()
         effective = self.effective_network_policy(network_policy)
         logger.info(
             f"Creating Modal VM sandbox (app={app_name}, tags={app_tags}, sandbox_tags={sandbox_tags}, ports={ports}, "
-            f"cpu={cpu}, memory={memory}MB, timeout={timeout}s, idle_timeout={idle_timeout}, region={self._region}, "
+            f"cpu={cpu}, memory={memory}MB, limits={limits}, timeout={timeout}s, idle_timeout={idle_timeout}, region={self._region}, "
             f"policy={effective.mode.value})"
         )
 
@@ -431,7 +600,9 @@ class ModalVmSandboxProvider(SandboxProvider):
         try:
             sb = await modal.Sandbox.create.aio(
                 *command,
-                app=app, image=image, cpu=cpu, memory=memory, timeout=timeout,
+                app=app, image=image, timeout=timeout,
+                cpu=cpu if limits is None else (cpu, limits[0]),
+                memory=memory if limits is None else (memory, limits[1]),
                 encrypted_ports=ports, client=client,
                 tags=sandbox_tags or None,
                 **({"region": self._region} if self._region else {}),
@@ -449,7 +620,7 @@ class ModalVmSandboxProvider(SandboxProvider):
             for p in ports:
                 if p not in tunnel_urls:
                     raise RuntimeError(f"No Modal tunnel for exposed port {p}; got {sorted(tunnel_urls)}")
-            sandbox = ModalVmSandbox(sb, tunnel_urls, network_policy=effective)
+            sandbox = ModalVmSandbox(sb, tunnel_urls, network_policy=effective, shared_box_id=shared_box_id)
             logger.info(f"Modal VM sandbox created: {sb.object_id} (tunnels={tunnel_urls})")
             await _log_sandbox_started(
                 sb, app_name=app_name, sandbox_tags=sandbox_tags,
@@ -491,13 +662,54 @@ class ModalVmSandboxProvider(SandboxProvider):
     async def get_sandbox(self, sandbox_id: str) -> ModalVmSandbox:
         client = await self._get_client()
         sb = await modal.Sandbox.from_id.aio(sandbox_id, client=client)
-        tunnels = await sb.tunnels.aio()
-        tunnel_urls = {p: _tunnel_url(t) for p, t in tunnels.items()}
         # dockerd is already running on a live sandbox; do not re-run setup here.
-        return ModalVmSandbox(sb, tunnel_urls)
+        return ModalVmSandbox(sb, await _tunnel_urls(sb))
+
+    async def get_shared_box(self, sandbox_id: str, box_id: str) -> ModalVmSandbox:
+        """The handle of shared box ``box_id``, the sandbox ``sandbox_id``, which knows from one read of its tags that it
+        is that box and whether its walls are verified. One tagged as another box, or as none, raises SharedBoxMismatch;
+        one that has exited, or that Modal no longer has, raises SandboxNotFoundError; tags that can't be read raise."""
+        try:
+            sb = await modal.Sandbox.from_id.aio(sandbox_id, client=await self._get_client())
+            tags = await _read_tags(sb)
+        except modal.exception.NotFoundError as e:
+            raise SandboxNotFoundError(f"shared box {box_id} (Modal sandbox {sandbox_id}) is gone") from e
+        if (exit_code := await sb.poll.aio()) is not None:
+            raise SandboxNotFoundError(f"shared box {box_id} (Modal sandbox {sandbox_id}) exited with {exit_code}")
+        if tags.get(SHARED_BOX_TAG) != box_id:
+            raise SharedBoxMismatch(sandbox_id, tags.get(SHARED_BOX_TAG), box_id)
+        return ModalVmSandbox(sb, await _tunnel_urls(sb), shared_box_id=box_id, walls=tags.get(WALLS_TAG))
 
     async def terminate_sandbox(self, sandbox_id: str) -> None:
         await _terminate_by_id(await self._get_client(), sandbox_id)
+
+
+async def _tunnel_urls(sb: modal.Sandbox) -> dict[int, str]:
+    return {p: _tunnel_url(t) for p, t in (await sb.tunnels.aio()).items()}
+
+
+async def verify_walls(box: ModalVmSandbox) -> list[ProbeResult]:
+    """Run every probe of shared box ``box``'s walls, a new box whose dockerd is up and whose walls are applied, and
+    once all have passed and their probe slots are gone, tag the box as verified: the only way the tag is written.
+    Returns each probe's result; raises WallsNotVerified, tagging nothing, at the first probe that fails."""
+    # Imported here: the probes tear their slots down with the gateway provider, which imports this module.
+    from agent_env.providers.sandbox_providers.shared_box_selftest import run_walls_probes
+
+    results = await run_walls_probes(box, dockerd_config=_SHARED_BOX_DOCKERD_CONFIG)
+    await _mark_walls_verified(box)
+    return results
+
+
+async def _mark_walls_verified(box: ModalVmSandbox) -> None:
+    """Tag shared box ``box`` as having walls that passed the current WALLS_VERSION's self-test, keeping its other tags,
+    as ``set_tags`` replaces them all. The one writer of WALLS_TAG, for the self-test to call once its probes pass."""
+    if not isinstance(box.shared_box_id, str):
+        raise ValueError(f"Modal sandbox {box.sandbox_id} is no shared box this handle knows of; its walls aren't marked")
+    tags = await _read_tags(box._sb)
+    if tags.get(SHARED_BOX_TAG) != box.shared_box_id:
+        raise SharedBoxMismatch(box.sandbox_id, tags.get(SHARED_BOX_TAG), box.shared_box_id)
+    await box._sb.set_tags.aio({**tags, WALLS_TAG: WALLS_VERSION})
+    box._walls = WALLS_VERSION
 
 
 async def _launcher() -> modal.Image:

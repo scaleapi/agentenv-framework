@@ -43,7 +43,7 @@ def test_the_extensions_are_the_agents_and_the_attribution_probe(ag):
     assert _methods(ag.card) == {
         "urn:agentenv:agent-config/v1": ["get", "set"],
         "urn:agentenv:mcp-config/v1": ["add", "list"],
-        "urn:agentenv:trajectory/v1": ["get", "media", "prescribe"],
+        "urn:agentenv:trajectory/v1": ["convert", "get", "media", "prescribe"],
         "urn:agentenv:attribution-probe/v1": ["probe"],
         "urn:agentenv:install/v1": [],
         "urn:agentenv:peer-agents/v1": ["list", "set"],

@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import logging
 import shlex
-import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,9 +16,13 @@ from agent_env.env import published_images
 from agent_env.env.bootstrap import PUBLISHED_IMAGES
 from agent_env.env.published_images import published_pinned
 from agent_env.store.image_store.registry_api import read_manifest
-from agent_env.utils.docker.build import build_image
+from agent_env.utils.docker.build import DockerBuildError, build_image
+from tst.util.docker_cli import docker_cli
 
 logger = logging.getLogger(__name__)
+# A fixture build that fails is built once more after this pause: its base layers and packages come from registries and
+# PyPI, which now and then answer 429 or not in time, and a real error fails the second build too.
+BUILD_RETRY_PAUSE_S = 30
 
 _PUBLISHED_IMAGES = {(image.dockerfile, image.dockerfile.parent): image for image in PUBLISHED_IMAGES}
 
@@ -26,7 +30,8 @@ _PUBLISHED_IMAGES = {(image.dockerfile, image.dockerfile.parent): image for imag
 def pull_published_else_build(name: str, dockerfile: Path, context: Path, tag: str,
                               platform: str = "linux/amd64") -> None:
     """``tag``, pulled for ``platform`` when the registry serves the published image of these sources, whose tag is a
-    digest of them, so a change to them is built; also built when the lookup or pull fails. A failed build raises."""
+    digest of them, so a change to them is built; also built when the lookup or pull fails. A build that fails twice,
+    `BUILD_RETRY_PAUSE_S` apart, raises."""
     published = _PUBLISHED_IMAGES.get((dockerfile, context))
     try:
         if pinned := published and _platform_image(published_pinned(published), platform):
@@ -37,7 +42,12 @@ def pull_published_else_build(name: str, dockerfile: Path, context: Path, tag: s
     except (RuntimeError, ValueError) as e:
         logger.warning(f"Pulling {name}'s published image failed, so it's built: {e}")
     logger.info(f"Building {name} Docker image...")
-    build_image(dockerfile, context, tag, platform=platform)
+    try:
+        build_image(dockerfile, context, tag, platform=platform)
+    except DockerBuildError as e:
+        logger.warning(f"Building {name} failed, so it's built once more in {BUILD_RETRY_PAUSE_S} s: {e}")
+        time.sleep(BUILD_RETRY_PAUSE_S)
+        build_image(dockerfile, context, tag, platform=platform)
 
 
 def hold_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,6 +85,6 @@ def _platform_image(pinned: str | None, platform: str) -> str | None:
 
 
 def _docker(*args: str) -> None:
-    result = subprocess.run(["docker", *args], capture_output=True, text=True)
+    result = docker_cli(*args)
     if result.returncode != 0:
         raise RuntimeError(f"{shlex.join(['docker', *args])} failed: {result.stderr}")

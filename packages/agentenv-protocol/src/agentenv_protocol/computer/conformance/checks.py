@@ -84,7 +84,8 @@ MARK_REACH, MARK_REACH_LEAST = 40, 8
 #: mark's dot and of a pointer at the click, real or drawn, which points from there down and right.
 CELL_INSIDE = 0.36
 #: How many times a check whose effect a busy desk can miss is tried before it fails: a desk starved through a drag
-#: sees its motion as one event, and keys sent while the click that focuses a box waits go wherever focus was.
+#: sees its motion as one event, keys sent while the click that focuses a box waits go wherever focus was, typed text
+#: can land after the probe stops looking, and a click can repaint after a short recording ends.
 BUSY_DESK_ATTEMPTS = 2
 RECORD_FPS = 5
 #: How many starts per slot of ``max_concurrent`` the limit check tries before it gives up on a computer whose other
@@ -872,11 +873,11 @@ class Probe:
             await self.act("computer_type", {"text": "d"})
             return await self.settled(lambda s: s["name"] == "ABCd", lambda s: s["name"])
 
-        await self.check("P6", "Unicode and mixed-case text arrives whole", unicode)
+        await self.check("P6", "Unicode and mixed-case text arrives whole", unicode, attempts=BUSY_DESK_ATTEMPTS)
         await self.check("P6", "typed text arrives as key events", events)
         await self.check("P6", "a chord selects all, and Backspace clears it", chord, attempts=BUSY_DESK_ATTEMPTS)
         await self.check("P6", "a repeated key presses that many times", repeat)
-        await self.check("P6", "tabs and newlines arrive as typed", whitespace)
+        await self.check("P6", "tabs and newlines arrive as typed", whitespace, attempts=BUSY_DESK_ATTEMPTS)
         await self.check("P6", "typing leaves the clipboard as it was", clipboard)
         if self.driver.declares(COMPUTER_KEYBOARD):
             await self.check("P6", "a key held by computer_keyboard_down stays down while text is typed", held,
@@ -1124,20 +1125,25 @@ class Probe:
             started = await self.driver.invoke(COMPUTER_RECORDING, "start", {
                 "request_id": f"{PROBE_ROLE}-annotated-{uuid.uuid4().hex[:8]}", "fps": fps, "annotate": {}})
             made.append(started["recording_id"])
-            await asyncio.sleep(ANNOTATE_LEAD_S)
-            frame, scale, img = await self._base()
-            size = self.layout["cell"]
-            x, y = self._at("grid", scale, size + size / 2, 6 * size + size / 2)
-            inside = (x - math.floor(size * CELL_INSIDE * scale), y - math.floor(size * CELL_INSIDE * scale))
-            was = img.getpixel(inside)
-            await self.act("computer_click", {"x": x, "y": y, "frame_id": frame})
-            await asyncio.sleep(ANNOTATE_TAIL_S)
+            try:
+                await asyncio.sleep(ANNOTATE_LEAD_S)
+                frame, scale, img = await self._base()
+                size = self.layout["cell"]
+                x, y = self._at("grid", scale, size + size / 2, 6 * size + size / 2)
+                inside = (x - math.floor(size * CELL_INSIDE * scale), y - math.floor(size * CELL_INSIDE * scale))
+                was = img.getpixel(inside)
+                await self.act("computer_click", {"x": x, "y": y, "frame_id": frame})
+                await asyncio.sleep(ANNOTATE_TAIL_S)
+            except BaseException:  # a try that raises ends its recording, so the next try can start one
+                with contextlib.suppress(Exception):
+                    await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": started["recording_id"]})
+                raise
             wire = await self.driver.invoke(COMPUTER_RECORDING, "end", {"recording_id": started["recording_id"]})
             return await self._annotated_click(wire, img.size, (x, y), inside, was)
 
         try:
             await self.check("X", "an annotated recording draws a click where it landed, from the frame its effect "
-                                  "shows on", annotated, COMPUTER_RECORDING)
+                                  "shows on", annotated, COMPUTER_RECORDING, attempts=BUSY_DESK_ATTEMPTS)
         finally:
             await self._remove_recordings(made)
 

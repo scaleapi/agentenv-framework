@@ -172,8 +172,7 @@ class ApplyServerConfigStep(TaskStep):
         expanded: list[tuple[ConfigDirective, Optional[BackingServer], bool]] = []
         for d in self.directives:
             if d.service != self._BROADCAST:
-                named = [s for s in servers if s.environment_name == d.service]
-                expanded.append((d, next((s for s in named if s.mcp), named[0] if named else None), False))
+                expanded.append((d, legacy_protocol.named_server(servers, d.service), False))
                 continue
             for server in servers:
                 expanded.append((ConfigDirective(service=server.environment_name, uri=d.uri, args=d.args), server, not server.mcp))

@@ -22,8 +22,15 @@ different roles or system prompts running at once share none:
 The CLI's model calls go to a proxy in the agent, `/litellm-gemini/<run>/...`, which adds `[model.headers]`
 (`LITELLM_EXTRA_HEADERS`), then the run's `project_id` and `task_id` as `x-litellm-customer-id` and `x-litellm-tags`
 (the run's tags join an `x-litellm-tags` that `[model.headers]` names, whose own keys, such as `taskId`, win),
-and forwards to `$LITELLM_BASE_URL/gemini/...`, with TLS checks on. A model named with a provider prefix, such as `vertex_ai/global/gemini-3.1-pro-preview`, is handed to the
+and forwards to `$LITELLM_BASE_URL/gemini/...`, with TLS checks on, streaming each successful answer back as it
+arrives: the CLI gives up on a call that sends nothing for 300 s, so an answer held until whole failed any call the
+model took longer than that over. A non-streaming `generateContent` call still sends nothing until its answer is whole,
+and so does the `/v1/chat/completions` bridge below. A model named with a provider prefix, such as `vertex_ai/global/gemini-3.1-pro-preview`, is handed to the
 CLI by its last segment, and the proxy translates its generate calls to `/v1/chat/completions` and back.
+
+When Google refuses a passthrough call with 400 `INVALID_THOUGHT_SIGNATURE` ("Corrupted thought signature", which
+the CLI ends the turn on), the proxy sends it once more with every thought signature in its history replaced by
+Google's documented stand-in `skip_thought_signature_validator`: the model loses its earlier reasoning, not the turn.
 
 A task's usage is what that proxy forwarded: every generate call the CLI made through its base URL (the main loop's,
 its subagents', its router, loop and next-speaker checks, compression, web tools and answered retries), each recorded in

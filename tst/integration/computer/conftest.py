@@ -44,6 +44,7 @@ from tst.integration.env.envs.server_env_local_test import _put_items_image
 from tst.integration.store.local_parallel_deploy_test import _seed_bootstrap_envs
 from tst.util import package_cache
 from tst.util.published_image import pull_published_else_build
+from tst.util.docker_cli import docker_cli
 
 BASE = Path(agent_env.__file__).parent / "computers" / "artifacts" / "ubuntu-24.04"
 CUA_DRIVER = Path(__file__).parent / "cua-driver"
@@ -56,6 +57,17 @@ CLOCK_DESKTOP = Path(__file__).parent / "clock-desktop"
 #: Playwright and Puppeteer, which connect to a cdp address from Node.
 CDP_CLIENTS = Path(__file__).parent / "cdp_clients"
 CHROMIUM_ALONE = "@local/agentenv-framework/browsers/chromium"
+COMPOSE_TIMEOUT_S = 2400
+
+
+def pytest_collection_modifyitems(items):
+    """Each test here without a timeout of its own gets ``COMPOSE_TIMEOUT_S``, twice the slow tier's: its setup may
+    compose its computer from source, when a change to a base's sources (utils/faketime_clock's included) leaves no
+    published or shared image under its key."""
+    here = Path(__file__).parent
+    for item in items:
+        if item.path.is_relative_to(here) and item.get_closest_marker("timeout") is None:
+            item.add_marker(pytest.mark.timeout(COMPOSE_TIMEOUT_S))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -208,17 +220,9 @@ def _no_app_alone_but(target: str | None):
     return composing
 
 
-#: How many characters of docker's stderr a failed call's error carries: the last, where docker says what failed.
-DOCKER_ERROR_CHARS = 2000
-
-
 def docker(*args: str) -> subprocess.CompletedProcess:
     """``docker`` with ``args``; a failure carries docker's own error, which the exception alone doesn't show."""
-    try:
-        return subprocess.run(["docker", *args], check=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        e.add_note(f"docker's stderr: {e.stderr.decode(errors='replace')[-DOCKER_ERROR_CHARS:]}")
-        raise
+    return docker_cli(*args, check=True, text=False)
 
 
 @pytest.fixture

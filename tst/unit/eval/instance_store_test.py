@@ -380,7 +380,7 @@ def test_every_field_of_every_record_survives_a_round_trip():
     at = "2026-11-27T10:00:00.000000+00:00"
     attempt = Attempt(run_id="run-1", instance_id="tasks/a-abcd1234", state=SlotState.GRADED, result={"r": "passed"})
     source = EvalSource(kind=SourceKind.BUNDLE, eval_id=LOCAL_EVAL, eval_version=2)
-    settings = EvalSettings(k=3)
+    settings = EvalSettings(k=3, max_concurrency=8, grade="check", min_passing_score=0.5)
     runner = RunnerDeclarations(type="hub", runs_outlive_submitter=True, retries_infra=True)
     driver = Driver(holder="host:1:ab", seen_at=at, take_id="take-1")
     read, unread = LockedRead("env", "office", 2, pinned=True, alias=True), UnreadRef("artifact", "snap", "written")
@@ -388,7 +388,8 @@ def test_every_field_of_every_record_survives_a_round_trip():
                     unread=[unread], undeclared_steps=["custom"])
     role = RoleModel(model="m", source="run", endpoint_host="models.example")
     intent = IntentLock(roles={"solver": role}, overrides={"judge_model": "j"}, result_rules_version=1,
-                        packages={"agentenv-framework": "1.0"}, lock_version=2)
+                        packages={"agentenv-framework": "1.0"}, lock_version=2,
+                        scoring={"grade": "check", "min_passing_score": 0.5})
     samples = [
         source, settings, runner, driver, attempt, read, unread, lock, role, intent,
         Slot(eval_instance_id="evals/a-3", task_id="tasks/a", task_version=4, replica=2, attempts=[attempt],

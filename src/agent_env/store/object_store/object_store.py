@@ -45,6 +45,14 @@ class UploadPolicy:
 
 
 @dataclass(frozen=True)
+class UploadedPart:
+    """One part an unfinished multipart upload holds."""
+    number: int
+    size: int
+    etag: str
+
+
+@dataclass(frozen=True)
 class ObjectMetadata:
     """Metadata of a stored object. ``content_encoding`` is how the stored bytes are encoded (such
     as ``gzip``); reads return the bytes as stored, so ``size`` counts the encoded bytes. ``etag`` is
@@ -161,10 +169,43 @@ class ObjectStore(ABC):
         or None if the backend can't produce one (e.g. local filesystem)."""
         return None
 
+    def signed_fetch_url(self, url: str, *, task_instance_id: str | None = None) -> str | None:
+        """A short-lived URL to GET in place of ``url``, a URL of any scheme that a task names; None, or a raise,
+        to fetch ``url`` as written. Whoever writes a task or starts a run chooses ``url``, so sign only what every
+        task author may read. ``store/object_store/AGENTS.md`` holds the rest of what an implementation must keep."""
+        return None
+
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         """A URL a remote party can PUT (upload) this object to directly,
         or None if the backend can't produce one (e.g. local filesystem)."""
         return None
+
+    def start_multipart_upload(
+        self, object_url: str, content_type: str = DEFAULT_CONTENT_TYPE
+    ) -> str | None:
+        """Begin a write-once multipart upload to ``object_url`` whose parts a remote party sends
+        through ``signed_upload_part_url``; return its upload id, or None if the backend can't
+        presign parts. Raises ObjectAlreadyExistsError if the object exists."""
+        return None
+
+    def signed_upload_part_url(
+        self, object_url: str, upload_id: str, part_number: int, expires_in: int = 3600
+    ) -> str:
+        """A URL a remote party can PUT part ``part_number`` (from 1) of an upload to; its
+        response's ETag header is what ``complete_multipart_upload`` takes."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
+    def uploaded_parts(self, object_url: str, upload_id: str) -> list[UploadedPart]:
+        """The parts an unfinished upload holds, by number, for a caller the uploader reports no ETags to."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
+    def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
+        """Assemble the parts, ``etags[i]`` being part ``i + 1``'s, and return the object_url."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
+    def abort_multipart_upload(self, object_url: str, upload_id: str) -> None:
+        """Discard an unfinished upload and the parts already sent."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
 
     def shared_credentials_env(self) -> dict[str, str]:
         """Environment variables handing credentials to the agents and env services agent-env

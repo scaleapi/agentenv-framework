@@ -85,18 +85,19 @@ def staging(socket_enabled):
 
 class Upstream:
     """LiteLLM behind the proxy: records each request and its client's options, and answers
-    with ``response`` (an exception is raised instead)."""
+    with ``response`` (an exception is raised instead); a list answers each request with its next item."""
 
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.client_options: list[dict] = []
-        self.response: httpx.Response | Exception = httpx.Response(200, json={"ok": True})
+        self.response: httpx.Response | Exception | list = httpx.Response(200, json={"ok": True})
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if isinstance(self.response, Exception):
-            raise self.response
-        return self.response
+        response = self.response.pop(0) if isinstance(self.response, list) else self.response
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 @pytest.fixture

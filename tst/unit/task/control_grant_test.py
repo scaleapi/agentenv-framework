@@ -70,5 +70,5 @@ async def test_a_step_calls_each_deployed_env_with_its_own_token_and_the_grant_e
     await task.run(context=TaskStepContext(deployed_envs=[_deployed("mail", MAIL)]))
 
     assert _Calls.seen == [[{}, {}, {}, {"X-Own": "1"}],
-                           [{"Authorization": "Bearer s3cret"}, {}, {}, {"X-Own": "1"}]]
+                           [protocol_v1.control_headers("s3cret"), {}, {}, {"X-Own": "1"}]]
     assert protocol_v1.request_headers(f"{DESK}/agentenv") == {}

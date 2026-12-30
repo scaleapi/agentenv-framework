@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import json
+import math
 import logging
 import shlex
 import shutil
@@ -43,6 +44,7 @@ from agent_env.artifact.artifacts.file_artifact_universe import FileArtifactUniv
 from agent_env.config import get_config
 from agent_env.entity.export import Unwritable, checked_path
 from agent_env.env.envs.computer.utils import (
+    android_emulator,
     boot,
     builder,
     clashes,
@@ -64,6 +66,8 @@ from agent_env.store.image_store.image_contents import image_config, labels
 from agent_env.store.image_store.oci_registry_credentials import names_registry
 from agent_env.store.image_store.image_store import ImageStore
 from agent_env.store.image_store.registry_api import copy_image, pin_digest, pin_if_served, write_index
+from agent_env.providers.sandbox_providers.local_docker.disk import launcher
+from agent_env.env.envs.computer.utils.pinned import fetched as pinned_fetched
 from agent_env.store.local_state import holding_locks
 from agent_env.utils.docker.build import DockerBuildError
 
@@ -152,12 +156,15 @@ def compose(env: ComputerEnv, pairs: list[tuple[str, str]] | None = None,
                     for form, arch in pairs if form == "disk" and built_from is not None}
         futures |= {pool.submit(_composed_vm_bundle, env, base, driver, arch, provider, progress): ("vm_bundle", arch)
                     for form, arch in pairs if form == "vm_bundle"}
+        futures |= {pool.submit(_composed_emulator, env, base, driver, arch, provider, progress): ("emulator", arch)
+                    for form, arch in pairs if form == "emulator"}
         for future in as_completed(futures):
             form, arch = futures[future]
             results[form, arch] = result = future.result()
             progress.ended(f"{form}/{arch}", result)
             record.finished(form, arch, result)
-    record.computer(_computer(env, base, record.built(), record.built("disk"), record.built("vm_bundle")))
+    record.computer(_computer(env, base, record.built(), record.built("disk"), record.built("vm_bundle"),
+                              record.built("emulator")))
     return results
 
 
@@ -166,7 +173,8 @@ def current(env: ComputerEnv) -> bool:
     leaves it not."""
     computer, record = env.metadata.get("computer"), Record(env)
     return computer is not None and computer.get("images") == record.built() and computer.get(
-        "disks", {}) == record.built("disk") and computer.get("vm_bundles", {}) == record.built("vm_bundle")
+        "disks", {}) == record.built("disk") and computer.get("vm_bundles", {}) == record.built("vm_bundle") and computer.get(
+        "emulators", {}) == record.built("emulator")
 
 
 def pending(env: ComputerEnv, sandbox_provider: SandboxProvider | None = None,
@@ -303,6 +311,103 @@ def held_or_composed_here(env: ComputerEnv, arch: str, link: SandboxProvider,
                            f"{result.get('reason')}")
 
 
+def _composed_emulator(env: ComputerEnv, base: ComputerArtifact, driver: ComputerDriverEnv, arch: str,
+                       provider: SandboxProvider, progress: _Progress) -> dict:
+    """The Android emulator of ``arch``: its keys computed from what it's made of, without booting; one of its key held
+    by the env's image store or the computer image mirror, reused, from any machine; else composed on this one, which
+    needs KVM."""
+    with (_attempting(env, "emulator", arch) as attempt,
+          tempfile.TemporaryDirectory(prefix="agentenv-compose-") as work):
+        emulator = base.forms.emulator
+        base_key = _key(recipe=_digest(android_emulator.RECIPE), sdk=emulator.sdk.model_dump(),
+                        form="android-base", format=FORMAT)
+        context = Path(work) / "build" / "context"
+        context.mkdir(parents=True)
+        protocol = _stage_protocol(context)
+        layer = _stage_driver(context, driver, base, {})
+        for app in env.composed_apps():
+            _stage_app(context, app, base, {})
+        settings = _build_settings_with_defaults(env, base)
+        downloads = [download for download in layer.install.downloads or [] if download.arch in (None, arch)]
+        cpus, memory_mb = boot.DISK_SIZES["android"]
+        # A driver whose requirements pin the protocol, as a release's do, gets that one, never this checkout's too.
+        checkout = protocol and _pinned_protocol(context / layer.folder, layer.install) is None
+        venv_protocol = context / "protocol" if checkout else None
+        inputs = _android_inputs(context / layer.folder, layer.install.python, venv_protocol, base_key, arch)
+        key = attempt.key = _key(base=base_key, context=_digest(context), build_settings=settings,
+                                 install=layer.install.model_dump(mode="json"),
+                                 emulator=emulator.model_dump(exclude={"sdk"}),
+                                 prepare=builder.sha256_of(android_emulator.PREPARE),
+                                 signing=builder.sha256_of(android_emulator.SIGNING),
+                                 lock=inputs,
+                                 size=[cpus, memory_mb], layout=android_emulator.LAYOUT_VERSION, form="emulator",
+                                 arch=arch, format=FORMAT)
+        _, _, pinned = _stored(env, key)
+        if pinned is not None:
+            result = {"status": "unverified", "key": key, "image": pinned, "reused": True, "built_at": now()}
+            return _probed(env, driver, "emulator", arch, result, provider, progress)
+        if not boot.native_links(provider, arch, "emulator", env.stored_id, "android"):
+            raise builder.Unbuildable(f"no link of {' or '.join(type(link).__name__ for link in provider.links)} boots "
+                                      f"android/{arch} emulators, so it can't be composed here: compose it on a Linux "
+                                      "machine with KVM, with the local sandbox provider")
+        pair, launcher_image = f"emulator/{arch}", launcher()
+        registry = thin_disk.Registry(_image_store(env), REPOSITORY)
+
+        def say(line: str) -> None:
+            progress.say(f"{pair}: {line}")
+
+        attempt.stage = "base"
+        base_tag, base_folder = base_key.removeprefix("sha256:"), None
+        with holding_locks([f"android-base:{base_tag}"], lambda: progress.at(
+                pair, "waiting", "waiting for the compose of the same base under way on this machine")):
+            if (base_image := registry.served(base_tag)) is None:
+                progress.at(pair, "composing", "laying out the SDK, the emulator's libraries and the driver's Python")
+                android_emulator.check_stable(emulator.sdk, say)
+                base_root = Path(work) / "base"
+                base_folder = android_emulator.base_layer(emulator.sdk, base.os.api, base_root, launcher_image, say)
+                base_image = registry.push(android_emulator.built(
+                    base_root, android_emulator.BASE_DOCKERFILE, f"agentenv-android-base:{base_tag[:16]}",
+                    {KEY_LABEL: base_key}), base_tag)
+        attempt.stage = "build"
+        progress.at(pair, "composing", "composing the device and the driver beside it")
+        registry.pull(base_image)
+        root, name, install = Path(work) / "composed", f"driver-{gate.driver_folder(driver)}", layer.install
+        config = android_emulator.avd_config(emulator.device, base.os.api,
+                                             android_emulator.image_tag(emulator.sdk.system_image.url),
+                                             settings.get("resolution"), settings.get("density"))
+        android_emulator.composed_layer(root, config, {
+            name: (context / layer.folder, [service.command for service in install.services])})
+        url, sha256 = android_emulator.python()
+        python_folder = android_emulator.unpack_python(
+            pinned_fetched(url, sha256, android_emulator.python_path(sha256), say), Path(work) / "python")
+        android_emulator.downloaded(root / "composed" / "beside" / name, downloads, say)
+        wheels = None
+        if inputs is not None:
+            lock = _android_lock(env, inputs, context / layer.folder, layer.install.python, venv_protocol, arch, pair,
+                                 progress)
+            packages.stage_wheels(lock, Path(work), env.stored_id)
+            wheels = Path(work) / packages.staged_wheels(Path(layer.folder).name)
+        android_emulator.install_packages(root / "composed" / "beside" / name, wheels, python_folder, launcher_image)
+        attempt.stage = "prepare"
+        progress.at(pair, "composing", "booting the device once to ready it, its settings applied and its apps in"
+                    + (", and to save the snapshot deploys boot from" if emulator.snapshot else ""))
+        if base_folder is None:
+            base_folder = android_emulator.exported_base(base_image, Path(work) / "base")
+        android_emulator.prepared(
+            root / "composed" / "avd", base_folder,
+            [context / layer.folder / apk.path for apk in install.apks or []], Path(work) / "apks", launcher_image,
+            signing=android_emulator.signing_tools(say), gpu=emulator.gpu, cpus=math.ceil(cpus), memory_mb=memory_mb, animations=settings.get("animations"),
+            locale=settings.get("locale"), snapshot=android_emulator.SNAPSHOT if emulator.snapshot else None)
+        attempt.stage = "push"
+        image = registry.push(android_emulator.built(
+            root, android_emulator.composed_dockerfile(base_image), f"agentenv-android:{key[7:23]}", {KEY_LABEL: key}),
+            key.removeprefix("sha256:"))
+        result = {"status": "unverified", "key": key, "image": image, "reused": False,
+                  "builder": "LocalSandboxProvider", "built_at": now()}
+        return _probed(env, driver, "emulator", arch, result, provider, progress)
+    return attempt.result
+
+
 def _composed_vm_bundle(env: ComputerEnv, base: ComputerArtifact, driver: ComputerDriverEnv, arch: str,
                         provider: SandboxProvider, progress: _Progress, held: str | None = None) -> dict:
     """The VM bundle of ``arch`` composed on the first link of ``provider`` that boots macOS VM bundles: its base's
@@ -336,11 +441,7 @@ def _composed_vm_bundle(env: ComputerEnv, base: ComputerArtifact, driver: Comput
             packages.stage_wheels(lock, build, env.stored_id)
             parts = [replace(part, wheels=tuple(wheel.file for wheel in lock.wheels.get(part.folder, [])))
                      for part in parts]
-        # A VM bundle's base bakes none in, as a Linux base's image does its defaults, so each value is the env's or the
-        # setting's default.
-        values = env.computer_values()
-        settings = {name: values.get(name, setting.default) for name, setting in base.config.items()
-                    if setting.phase == "build"}
+        settings = _build_settings_with_defaults(env, base)
         script = macos_vm_bundle.write(build, base, parts, link.ssh_password, settings)
         key = attempt.key = _key(base=base.forms.vm_bundle.image, provision=script, context=_digest(context),
                                  agents=_digest(build / "agents"), prepare=_digest(macos_vm_bundle.PREPARE),
@@ -368,6 +469,42 @@ def _composed_vm_bundle(env: ComputerEnv, base: ComputerArtifact, driver: Comput
             return probed
     return attempt.result
 
+def _build_settings_with_defaults(env: ComputerEnv, base: ComputerArtifact) -> dict[str, Any]:
+    """The base's build-phase settings, the env's value or else the default: a disk or VM bundle base bakes none in,
+    as a Linux base's image does its defaults."""
+    values = env.computer_values()
+    return {name: values.get(name, setting.default) for name, setting in base.config.items()
+            if setting.phase == "build"}
+
+
+def _require_disk_link(env: ComputerEnv, provider: SandboxProvider, arch: str, os_type: str) -> None:
+    """Refuse a disk compose that no link of ``provider`` can boot, before any work."""
+    if not boot.native_links(provider, arch, "disk", env.stored_id, os_type):
+        raise builder.Unbuildable(f"no link of {' or '.join(type(link).__name__ for link in provider.links)} boots "
+                                  f"{os_type}/{arch} disks, so it can't be composed here: compose it on a Linux "
+                                  "machine with KVM, with the local sandbox provider")
+
+
+def _reuse_or_compose_disk(env: ComputerEnv, driver: ComputerDriverEnv, arch: str, provider: SandboxProvider,
+                           progress: _Progress, *, guest: thin_disk.Guest, lock: str, key: str, made: thin_disk.Base,
+                           build: Path, registry: thin_disk.Registry, say: Callable[[str], None],
+                           labels: dict[str, str] | None = None, extra: dict[str, Any] | None = None) -> dict:
+    """The thin disk of ``key`` on ``made``: the store's, reused, else composed on this machine's Docker and pushed
+    under it, with ``labels``; then probed at full (gate 3), its result carrying ``extra``. It holds a lock of its key,
+    so a second compose of one key on this machine waits for the first, then reuses it."""
+    pair, extra = f"disk/{arch}", extra or {}
+    with holding_locks([f"{lock}:{key}"], lambda: progress.at(
+            pair, "waiting", "waiting for the compose of the same disk under way on this machine")):
+        if (pinned := registry.served(thin_disk.disk_names(guest, key).tag)) is not None:
+            progress.at(pair, "reusing", "reusing the disk of the same key, composed earlier")
+            result = {"status": "unverified", "key": key, "image": pinned, "reused": True, **extra, "built_at": now()}
+        else:
+            progress.at(pair, "composing", "composing on this machine's Docker")
+            pinned = thin_disk.compose(guest, made, build, key, {KEY_LABEL: key, **(labels or {})}, say, registry)
+            result = {"status": "unverified", "key": key, "image": pinned, "reused": False,
+                      "builder": "LocalSandboxProvider", **extra, "built_at": now()}
+        return _probed(env, driver, "disk", arch, result, provider, progress)
+
 
 def _composed_windows_disk(env: ComputerEnv, base: ComputerArtifact, driver: ComputerDriverEnv, arch: str,
                            provider: SandboxProvider, progress: _Progress) -> dict:
@@ -379,10 +516,7 @@ def _composed_windows_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
     pair = f"disk/{arch}"
     with (_attempting(env, "disk", arch) as attempt,
           tempfile.TemporaryDirectory(prefix="agentenv-compose-") as work):
-        if not boot.native_links(provider, arch, "disk", env.stored_id, "windows"):
-            raise builder.Unbuildable(f"no link of {' or '.join(type(link).__name__ for link in provider.links)} boots "
-                                      f"windows/{arch} disks, so it can't be composed here: compose it on a Linux machine "
-                                      "with KVM, with the local sandbox provider")
+        _require_disk_link(env, provider, arch, "windows")
         build = Path(work) / "build"
         context = build / "context"
         context.mkdir(parents=True)
@@ -401,9 +535,7 @@ def _composed_windows_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
             commands = [server, *(windows_disk.argv(service.command, prefix) for service in staged.install.services)]
             parts.append(_windows_part(staged, prefix, dict(zip(gate.programs(app, platform_of(base.os)), commands)),
                                        {"ENVIRONMENT_NAME": app.environment_name}, protocol, context))
-        values = env.computer_values()
-        settings = {name: values.get(name, setting.default) for name, setting in base.config.items()
-                    if setting.phase == "build"}
+        settings = _build_settings_with_defaults(env, base)
 
         def say(line: str) -> None:
             progress.say(f"{pair}: {line}")
@@ -420,20 +552,42 @@ def _composed_windows_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
         key = attempt.key = _key(base=made.image, base_expires=expires, provision=script, context=_digest(context),
                                  build_settings=settings, form="disk", arch=arch, format=FORMAT)
         attempt.stage = "build"
-        with holding_locks([f"windows-disk:{key}"], lambda: progress.at(
-                pair, "waiting", "waiting for the compose of the same disk under way on this machine")):
-            if (pinned := registry.served(thin_disk.disk_names(windows_disk.GUEST, key).tag)) is not None:
-                progress.at(pair, "reusing", "reusing the disk of the same key, composed earlier")
-                result = {"status": "unverified", "key": key, "image": pinned, "reused": True, "expires": expires,
-                          "built_at": now()}
-            else:
-                progress.at(pair, "composing", "composing on this machine's Docker")
-                pinned = thin_disk.compose(windows_disk.GUEST, made, build, key,
-                                           {KEY_LABEL: key, windows_disk.EXPIRES_LABEL: expires}, say, registry)
-                result = {"status": "unverified", "key": key, "image": pinned, "reused": False,
-                          "builder": "LocalSandboxProvider", "expires": expires, "built_at": now()}
-            return _probed(env, driver, "disk", arch, result, provider, progress)
+        return _reuse_or_compose_disk(env, driver, arch, provider, progress, guest=windows_disk.GUEST,
+                                      lock="windows-disk", key=key, made=made, build=build, registry=registry, say=say,
+                                      labels={windows_disk.EXPIRES_LABEL: expires}, extra={"expires": expires})
     return attempt.result
+
+
+def _android_inputs(folder: Path, requirements: str | None, protocol: Path | None, base_key: str,
+                    arch: str) -> str | None:
+    """The digest of what the Android driver's venv is resolved from, its requirements in the staged layer ``folder``
+    and the protocol's source ``protocol`` when a checkout's is installed, which keys its image: known without
+    resolving, so an image a store or mirror holds is found on a machine that couldn't resolve it. None when the venv
+    adds nothing."""
+    venv = {} if requirements is None and protocol is None else {
+        folder.name: builder.sha256_of(folder / requirements) if requirements else None}
+    return packages.vm_bundle_inputs(shlex.join(android_emulator.RESOLVE), android_emulator.python()[1], venv,
+                                     protocol, base_key, arch, os_type="android")
+
+
+def _android_lock(env: ComputerEnv, inputs: str, folder: Path, requirements: str | None, protocol: Path | None,
+                  arch: str, pair: str, progress: _Progress) -> packages.Lock:
+    """The lock of the Android driver's venv of ``inputs`` (``_android_inputs``): the one stored for them, or one
+    resolved first, its wheels built in the launcher's container by the CPython the venv runs on. One resolve of given
+    inputs runs on a machine at once; another waits, then takes its lock."""
+    with holding_locks([f"android-resolve:{inputs}"], lambda: progress.at(
+            pair, "waiting", "waiting for the resolve of the same wheels under way on this machine")):
+        if (lock := packages.stored(inputs, env.stored_id)) is not None:
+            return lock
+        progress.at(pair, "resolving", "resolving the driver's Python packages")
+        url, sha256 = android_emulator.python()
+        with tempfile.TemporaryDirectory(prefix="agentenv-resolve-") as work:
+            python_folder = android_emulator.unpack_python(pinned_fetched(
+                url, sha256, android_emulator.python_path(sha256), lambda line: progress.say(f"{pair}: {line}")),
+                Path(work) / "python")
+            wheels = Path(work) / "wheels"
+            android_emulator.resolve_wheels(folder, requirements, protocol, python_folder, launcher(), wheels)
+            return packages.store_resolved(inputs, arch, {folder.name: wheels}, env.stored_id)
 
 
 def _vm_bundle_lock(env: ComputerEnv, base: ComputerArtifact, link: SandboxProvider, parts: list[macos_vm_bundle.Part],
@@ -523,10 +677,7 @@ def _composed_omarchy_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
     pair = f"disk/{arch}"
     with (_attempting(env, "disk", arch) as attempt,
           tempfile.TemporaryDirectory(prefix="agentenv-compose-") as work):
-        if not boot.native_links(provider, arch, "disk", env.stored_id, base.os.type):
-            raise builder.Unbuildable(f"no link of {' or '.join(type(link).__name__ for link in provider.links)} boots "
-                                      f"linux/{arch} disks, so it can't be composed here: compose it on a Linux machine "
-                                      "with KVM, with the local sandbox provider")
+        _require_disk_link(env, provider, arch, base.os.type)
         build = Path(work) / "build"
         context = build / "context"
         context.mkdir(parents=True)
@@ -547,9 +698,7 @@ def _composed_omarchy_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
                            **({PLATFORM_ENV: staged.platform} if staged.platform else {})}
             parts.append(_omarchy_part(staged, prefix, dict(zip(gate.programs(app, platform_of(base.os)), commands)),
                                        environment, protocol, context))
-        values = env.computer_values()
-        settings = {name: values.get(name, setting.default) for name, setting in base.config.items()
-                    if setting.phase == "build"}
+        settings = _build_settings_with_defaults(env, base)
 
         def say(line: str) -> None:
             progress.say(f"{pair}: {line}")
@@ -566,17 +715,8 @@ def _composed_omarchy_disk(env: ComputerEnv, base: ComputerArtifact, driver: Com
         key = attempt.key = _key(base=made.image, provision=script, context=_digest(context), build_settings=settings,
                                  form="disk", arch=arch, format=FORMAT)
         attempt.stage = "build"
-        with holding_locks([f"omarchy-disk:{key}"], lambda: progress.at(
-                pair, "waiting", "waiting for the compose of the same disk under way on this machine")):
-            if (pinned := registry.served(thin_disk.disk_names(omarchy_disk.GUEST, key).tag)) is not None:
-                progress.at(pair, "reusing", "reusing the disk of the same key, composed earlier")
-                result = {"status": "unverified", "key": key, "image": pinned, "reused": True, "built_at": now()}
-            else:
-                progress.at(pair, "composing", "composing on this machine's Docker")
-                pinned = thin_disk.compose(omarchy_disk.GUEST, made, build, key, {KEY_LABEL: key}, say, registry)
-                result = {"status": "unverified", "key": key, "image": pinned, "reused": False,
-                          "builder": "LocalSandboxProvider", "built_at": now()}
-            return _probed(env, driver, "disk", arch, result, provider, progress)
+        return _reuse_or_compose_disk(env, driver, arch, provider, progress, guest=omarchy_disk.GUEST,
+                                      lock="omarchy-disk", key=key, made=made, build=build, registry=registry, say=say)
     return attempt.result
 
 
@@ -1143,11 +1283,12 @@ def _pinned_protocol(folder: Path, install: Install) -> str | None:
 
 
 def _computer(env: ComputerEnv, base: ComputerArtifact, built: dict[str, str], disks: dict[str, str],
-              bundles: dict[str, str]) -> dict | None:
+              bundles: dict[str, str], emulators: dict[str, str]) -> dict | None:
     """Write the env's computer over the images ``built``, by arch, joined into one index in the env's image store, signed
     in to it: its arches those, its OS and session the base's, its settings the base's with the env's values as their
     defaults; with a disk form over ``disks`` when there's one for each of those arches; for a base that's a disk alone,
-    Windows or Omarchy, over its disks alone; for a macOS base, over its VM bundles alone. None when nothing built."""
+    Windows or Omarchy, over its disks alone; for a macOS base, over its VM bundles alone; for an Android base, over
+    its emulator images alone. None when nothing built."""
     config = {name: setting.model_dump() for name, setting in base.config.items()}
     for name, value in env.computer_values().items():
         config[name]["default"] = value
@@ -1162,6 +1303,11 @@ def _computer(env: ComputerEnv, base: ComputerArtifact, built: dict[str, str], d
         arches = [arch for arch in base.arch if arch in bundles]
         forms = {"vm_bundle": {**base.forms.vm_bundle.model_dump(), "image": bundles[arches[0]]}}
         return _written(env, base, arches, config, forms)
+    if base.forms.emulator is not None:
+        if not emulators:
+            return None
+        return _written(env, base, [arch for arch in base.arch if arch in emulators], config,
+                        {"emulator": base.forms.emulator.model_dump()})
     if not built:
         return None
     arches = [arch for arch in base.arch if arch in built]

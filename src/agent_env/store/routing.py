@@ -61,6 +61,7 @@ from agent_env.store.object_store.object_store import (
     HttpGetGrant,
     HttpPutGrant,
     ObjectMetadata,
+    UploadedPart,
     UploadPolicy,
 )
 
@@ -667,8 +668,26 @@ class LocalRunObjectStore(ObjectStore):
     def signed_get_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         return self._at(object_url).signed_get_url(object_url, expires_in)
 
+    def signed_fetch_url(self, url: str, *, task_instance_id: str | None = None) -> str | None:
+        return self.configured.signed_fetch_url(url, task_instance_id=task_instance_id)
+
     def signed_put_url(self, object_url: str, expires_in: int = 3600) -> str | None:
         return self._writing(object_url).signed_put_url(object_url, expires_in)
+
+    def start_multipart_upload(self, object_url: str, content_type: str = DEFAULT_CONTENT_TYPE) -> str | None:
+        return self._writing(object_url).start_multipart_upload(object_url, content_type)
+
+    def signed_upload_part_url(self, object_url: str, upload_id: str, part_number: int, expires_in: int = 3600) -> str:
+        return self._writing(object_url).signed_upload_part_url(object_url, upload_id, part_number, expires_in)
+
+    def uploaded_parts(self, object_url: str, upload_id: str) -> list[UploadedPart]:
+        return self._writing(object_url).uploaded_parts(object_url, upload_id)
+
+    def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
+        return self._writing(object_url).complete_multipart_upload(object_url, upload_id, etags)
+
+    def abort_multipart_upload(self, object_url: str, upload_id: str) -> None:
+        self._writing(object_url).abort_multipart_upload(object_url, upload_id)
 
     def shared_credentials_env(self) -> dict[str, str]:
         """None: a local run's objects reach its sandboxes through grants, staging or pushed bytes, so the

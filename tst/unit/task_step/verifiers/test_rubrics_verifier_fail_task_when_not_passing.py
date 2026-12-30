@@ -81,6 +81,21 @@ async def test_a_penalized_negative_row_is_not_passing(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_prompt_agent_turn_that_failed_for_an_infrastructure_reason_still_scores_0_unjudged(monkeypatch):
+    """Only an always_on run's infrastructure failure is left ungraded (always_on_agent_verifier); any other prompt's
+    is scored as any failed prompt is."""
+    v = _verifier(fail_task_when_not_passing=False)
+    _judge(monkeypatch, v, {"world": True, "replies": True})
+    ctx = _context(error_type="infra_error", error_code="psi.gateway")
+
+    await v.execute(ctx)
+
+    entry = ctx.metadata["verifications"]["validity"]
+    assert entry["score"] == 0 and [r["id"] for r in entry["results"]] == ["prompt_error"]
+    assert entry.get("skipped") is None
+
+
+@pytest.mark.asyncio
 async def test_a_run_the_judge_could_not_grade_is_not_passing(monkeypatch):
     v = _verifier()
     _judge(monkeypatch, v, {"world": True, "replies": True})

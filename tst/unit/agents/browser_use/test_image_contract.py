@@ -39,4 +39,4 @@ def test_the_protocol_floor_is_the_one_the_atif_adapter_is_tested_against():
     requirements = [line for line in (AGENT_DIR / "requirements.txt").read_text().splitlines()
                     if line and not line.startswith("#")]
 
-    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.670"]
+    assert requirements == ["agentenv-framework-protocol[agent]>=0.1.709"]

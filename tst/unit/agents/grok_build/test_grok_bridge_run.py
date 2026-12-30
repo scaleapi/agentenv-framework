@@ -88,6 +88,15 @@ def _run(**kwargs):
     return result, reported
 
 
+def test_a_custom_effort_menu_in_model_settings_decides_the_efforts_the_command_asks_for(cli):
+    queue, started = cli
+    queue += [lambda s: FakeCLI(_lines({"type": "text", "data": "hi"}, USAGE, _end(s)))]
+    _run(session_id="sess-1", model="claude-opus-5-5", effort="max",
+         model_settings={"reasoning_efforts": [{"value": "high", "default": True}]})
+    cmd = started[0]["cmd"]
+    assert cmd[cmd.index("--reasoning-effort") + 1] == "high"
+
+
 def test_a_first_turn_creates_its_session_under_the_id_it_was_given_and_a_later_one_resumes_it(cli):
     queue, started = cli
     queue += [lambda s: FakeCLI(_lines({"type": "text", "data": "hi"}, USAGE, _end(s))),

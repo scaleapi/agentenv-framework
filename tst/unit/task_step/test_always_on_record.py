@@ -9,6 +9,8 @@ import pytest
 
 from agent_env.config import get_config
 from agent_env.task_step.task_steps import always_on as ao
+from agent_env.task_step.task_steps import always_on_prompts
+from agent_env.task_step.task_steps.always_on_prompts import was_cut, whole_prompts
 from tst.unit.task_step.always_on_harness import Rig
 
 pytestmark = pytest.mark.usefixtures("local_stores")
@@ -119,7 +121,7 @@ async def test_when_storing_fails_the_kept_events_are_small_at_any_depth(monkeyp
 
 @pytest.mark.asyncio
 async def test_the_prompt_response_keeps_each_wake_s_parts_cut_to_size(monkeypatch, tmp_path):
-    monkeypatch.setattr(ao, "TURN_TEXT_TOTAL_CHARS", 9000)
+    monkeypatch.setattr(always_on_prompts, "TURN_TEXT_TOTAL_CHARS", 9000)
     rig = Rig(monkeypatch, tmp_path)
     await rig.arm()
     for day in (10, 11, 12):
@@ -129,9 +131,35 @@ async def test_the_prompt_response_keeps_each_wake_s_parts_cut_to_size(monkeypat
     kept = ctx.prompt_responses[0].source_agent_per_turn_prompt_parts
     assert len(kept) == 4
     alert = next(p["text"] for p in kept[1] if p["text"].startswith("[Tue Nov 10"))
-    assert len(alert) == ao.TURN_TEXT_CHARS + len("… (cut)") and alert.endswith("… (cut)")
+    assert len(alert) == always_on_prompts.TURN_TEXT_CHARS + len("… (cut)") and alert.endswith("… (cut)")
     assert kept[3][-1]["text"] == "(cut: the run's stored timeline has this wake's full text)"
     assert "y" * 10_000 in rig.events(ctx, "wake")[1]["parts_text"]  # the timeline keeps it whole
+
+
+@pytest.mark.asyncio
+async def test_each_cut_turn_s_whole_prompt_a_nudge_s_too_is_had_again_from_the_stored_timeline(monkeypatch, tmp_path):
+    monkeypatch.setattr(always_on_prompts, "TURN_TEXT_TOTAL_CHARS", 9000)
+
+    def agent(n, texts, rig):  # the last wake's closing text, sent to no one, earns it a nudge, past the total
+        return "That's all for today." if n == 4 else (rig.quiet(), "")[1]
+
+    rig = Rig(monkeypatch, tmp_path, agent=agent)
+    await rig.arm()
+    for day in (10, 11, 12):
+        rig.triggers(rig.notify_at(f"news-{day}", f"2026-11-{day}T14:00:00Z", f"day {day}\n" + "y" * 6_000 + "\nend",
+                                   channel="Gmail"))
+    ctx = await rig.run(rig.step(wake_reminder=True))
+
+    kept = ctx.prompt_responses[0].source_agent_per_turn_prompt_parts
+    nudges = [index for index, parts in enumerate(rig.parts)
+              if any((p.get("metadata") or {}).get("agentenv", {}).get("source") == "nudge" for p in parts)]
+    whole = whole_prompts(kept, rig.stored(ctx)["timeline"])
+    assert len(kept) == len(rig.parts) == 5 and nudges == [4] and kept[4] == [always_on_prompts.CUT_NOTE]
+    assert sorted(whole) == [index for index, parts in enumerate(kept) if was_cut(parts)] == [1, 2, 3, 4]
+    for index, found in whole.items():
+        assert found.reason is None and not found.joined
+        assert [(p["kind"], p.get("text")) for p in found.parts] == [(p["kind"], p.get("text")) for p in rig.parts[index]]
+    assert whole[1].parts == rig.parts[1]  # a turn cut part by part keeps every part as it was sent
 
 
 @pytest.mark.asyncio

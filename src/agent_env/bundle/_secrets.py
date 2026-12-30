@@ -1,4 +1,5 @@
-"""Secrets a bundle import leaves out: env vars that name or hold one, and credentials anywhere else in a value."""
+"""Secrets a bundle import leaves out: env vars and model headers that name or hold one, and credentials anywhere else
+in a value."""
 
 from __future__ import annotations
 
@@ -8,8 +9,9 @@ from typing import Any
 from agent_env.config.describe import is_secret_key
 from agent_env.config.loader import ENV_REF_PREFIX, SECRET_REF_PREFIX
 
-# The fields that map environment variable names to values, where a credential is most often set.
-_ENV_VAR_MAPS = ("env_vars", "default_env_vars")
+# The fields that map names to values, environment variables or a model endpoint's headers, where a credential is most
+# often set.
+_SETTING_MAPS = ("env_vars", "default_env_vars", "model_headers")
 # Each credential a value can hold, how to find it and what masks it: a URL's user info when it holds a password or is
 # long enough to be a token rather than a user name such as git, then values in the shape their issuers give them.
 _CREDENTIALS = (
@@ -28,12 +30,13 @@ _CREDENTIALS = (
 
 
 def scrub(value: Any, path: str = "") -> list[tuple[str, str]]:
-    """Drop secret env vars from ``value`` and mask credentials elsewhere in it, in place; each one's path and why."""
+    """Drop secret env vars and model headers from ``value`` and mask credentials elsewhere in it, in place; each one's
+    path and why."""
     removed = []
     items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
     for key, item in list(items):
         at = f"{path}.{key}" if path and isinstance(key, str) else f"{path}[{key}]" if path else str(key)
-        if isinstance(value, dict) and key in _ENV_VAR_MAPS and isinstance(item, dict):
+        if isinstance(value, dict) and key in _SETTING_MAPS and isinstance(item, dict):
             for name, setting in list(item.items()):
                 secret = is_secret_key(name)
                 found = _masked(setting)[1] if isinstance(setting, str) and not secret else []
@@ -62,20 +65,21 @@ def _masked(text: str) -> tuple[str, list[str]]:
 
 
 def credentials_in(value: Any, path: str = "") -> list[tuple[str, str]]:
-    """Each secret ``value`` holds that a store would keep as written, by its path, and why: an env var whose name looks
-    like a secret's set to anything, any value holding a credential ``scrub`` masks, and an env var set to an ``env:``
-    or ``secret:`` reference, which nothing resolves in a step's env vars, so the run would get the reference itself."""
+    """Each secret ``value`` holds that a store would keep as written, by its path, and why: an env var or model header
+    whose name looks like a secret's set to anything, any value holding a credential ``scrub`` masks, and an env var or
+    model header set to an ``env:`` or ``secret:`` reference, which nothing resolves there, so the run would get the
+    reference itself."""
     found = []
     items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
     for key, item in items:
         at = f"{path}.{key}" if path and isinstance(key, str) else f"{path}[{key}]" if isinstance(key, int) else key
-        if isinstance(value, dict) and key in _ENV_VAR_MAPS and isinstance(item, dict):
+        if isinstance(value, dict) and key in _SETTING_MAPS and isinstance(item, dict):
             for name, setting in item.items():
                 if not isinstance(setting, str) or not setting:
                     continue
                 if setting.startswith((ENV_REF_PREFIX, SECRET_REF_PREFIX)):
-                    found.append((f"{at}.{name}", "it's a reference, and nothing resolves one in a step's env vars, so "
-                                                  "the run would get the reference itself"))
+                    found.append((f"{at}.{name}", "it's a reference, and nothing resolves one in a step's env vars or "
+                                                  "model headers, so the run would get the reference itself"))
                 elif is_secret_key(name):
                     found.append((f"{at}.{name}", "its name looks like a secret's and it's set, which a shared store "
                                                   "shows to anyone who reads it"))

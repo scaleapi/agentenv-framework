@@ -167,7 +167,7 @@
    "native_format": "opencode-events/1",
    "adapter": {
     "name": "opencode-events-atif",
-    "version": "0.1.0"
+    "version": "0.1.1"
    }
   }
  }

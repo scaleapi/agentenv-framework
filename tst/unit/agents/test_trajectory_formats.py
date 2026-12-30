@@ -9,12 +9,11 @@ import pytest
 from agentenv_protocol.a2a_agent import TRAJECTORY_V1
 
 import agent_env
+from tst.util.atif_recorded import SERVES_ATIF
 
 AGENTS_DIR = Path(agent_env.__file__).parent / "agents" / "agents"
+REPO = Path(__file__).resolve().parents[3]
 #: Each bundled agent's native format, and where its tests import the module holding its agent class.
-#: The agents with an ATIF adapter, whose cards offer atif/1 beside native.
-SERVES_ATIF = {"antigravity", "browser-use", "claude-code", "codex", "gemini", "grok-build", "hermes", "letta-code",
-               "muse-code", "opencode", "openhands", "pi", "pydantic-ai"}
 AGENTS = {
     "antigravity": ("antigravity-sdk/1", "tst.unit.agents.antigravity.agent", "a2a_server"),
     "browser-use": ("browser-use-messages/1", "tst.unit.agents.browser_use.agent", "a2a_server"),
@@ -28,6 +27,7 @@ AGENTS = {
     "opencode": ("opencode-events/1", "tst.unit.agents.opencode.agent", "a2a_server"),
     "openhands": ("openhands-events/v1", "tst.unit.agents.openhands.agent", "openhands_agent"),
     "pi": ("pi-json-events/v1", "tst.unit.agents.pi.agent", "pi_agent"),
+    "prime-agent": ("prime-agent-json/1", "tst.unit.agents.prime_agent.agent", "a2a_server"),
     "proxy": ("agentenv-proxy/v1", "tst.unit.agents.proxy.agent", "a2a_server"),
     "pydantic-ai": ("pydantic-ai-messages/v1", "tst.unit.agents.pydantic_ai.agent", "pydantic_ai_agent"),
 }
@@ -44,6 +44,15 @@ def _trajectory(module) -> object:
 def test_every_bundled_agent_is_listed():
     folders = sorted(path.parent.name for path in AGENTS_DIR.glob("*/requirements.txt"))
     assert folders == sorted(AGENTS)
+
+
+@pytest.mark.parametrize("agent", sorted(SERVES_ATIF))
+def test_an_agent_offering_atif_has_recorded_runs_to_convert_offline(agent):
+    """``tst/integration/agent/atif_offline_test.py`` converts each one's recorded runs through its image."""
+    package = agent.replace("-", "_")
+    assert agent in AGENTS
+    assert any((REPO / "tst" / "data" / f"{package}_atif").glob("*.expected.json"))
+    assert (REPO / "tst" / "unit" / "agents" / package / f"test_{package}_atif_recorded.py").is_file()
 
 
 @pytest.mark.parametrize("agent", sorted(AGENTS))

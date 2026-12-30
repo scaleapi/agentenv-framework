@@ -37,7 +37,7 @@ import contextlib
 import logging
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -383,6 +383,21 @@ class Config:
     def get_litellm_api_key(self) -> str:
         return self._model_config().resolve_api_key(secret_resolver=self._resolve_secret)
 
+    def get_sandbox_litellm_api_key(self, how: str) -> str:
+        """The configured key for an agent or a container that was given none of its own, refused with ``how`` to
+        give it one where ``[model] share_key_with_sandboxes`` is false."""
+        if not self._model_config().share_key_with_sandboxes:
+            raise ConfigError(model_config.key_not_shared(how))
+        return self.get_litellm_api_key()
+
+    def refuse_kept_model_key(self, values: Iterable[Any], who: str) -> None:
+        """Refuse, as ``who``, any of ``values`` that is the configured key where ``[model] share_key_with_sandboxes``
+        is false, at any depth of a mapping or a sequence among them: a run, a step or a setting that passes it, by
+        value or by reference, would put it in a sandbox all the same."""
+        kept = self._model_config().kept_keys(secret_resolver=self._resolve_secret)
+        if kept and not kept.isdisjoint(model_config.strings_in(list(values))):
+            raise ConfigError(f"{who}: {model_config.KEPT_KEY_GIVEN}")
+
     def get_modal_credentials(self) -> tuple[str, str]:
         token_id = os.getenv("MODAL_TOKEN_ID")
         token_secret = os.getenv("MODAL_TOKEN_SECRET")
@@ -514,6 +529,21 @@ class Config:
 
     def get_model_headers(self, base_url: str | None) -> dict[str, str]:
         return self._model_config().headers_for(base_url, secret_resolver=self._resolve_secret)
+
+    def get_sandbox_model_headers(self, base_url: str | None) -> dict[str, str]:
+        """``[model.headers]`` for a sandbox pointed at ``base_url``: none where ``[model] share_key_with_sandboxes``
+        is false, since a header may carry a credential as the key does."""
+        if not self._model_config().share_key_with_sandboxes:
+            return {}
+        return self.get_model_headers(base_url)
+
+    def without_kept_model_key(self, environment: Mapping[str, str]) -> dict[str, str]:
+        """``environment`` less each variable that holds the configured key where ``[model] share_key_with_sandboxes``
+        is false, for a command a sandbox provider runs with this process's environment. The secret store isn't
+        read, so a command that needs no key runs when the store can't be reached; a ``secret:`` key the local store
+        reads from a variable of this process is still dropped."""
+        kept = self._model_config().kept_keys_in_environment()
+        return {name: value for name, value in environment.items() if value not in kept}
 
     def is_model_endpoint(self, url: str | None) -> bool:
         return self._model_config().is_endpoint(url)

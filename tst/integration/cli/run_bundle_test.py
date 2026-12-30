@@ -40,6 +40,7 @@ from agent_env.store.routing import namespace_routing
 from agent_env.task import Task
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util.capabilities import skip_without_gnu_stat
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -105,7 +106,8 @@ def test_the_shipped_hello_runs_by_name_and_a_rerun_reuses_every_write(bundle, q
         assert instance.status == "completed"
         assert instance.context["metadata"]["verifications"]["hello"]["score"] == 1.0
         (result,) = instance.result
-        assert (result["result_rules_version"], result["result"], result["cause"]) == (0, "passed", None)
+        assert (result["result_rules_version"], result["result"], result["cause"]) == (1, "passed", "none")
+        assert result["flags"] == []
         assert result["scores"] == {"hello": 1.0}
         assert (result["grades"]["hello"]["score"], result["grades"]["hello"]["passed"]) == (1.0, True)
         assert "verifier_criteria" not in result["grades"]["hello"] and "result" not in instance.context["metadata"]
@@ -162,7 +164,7 @@ def test_a_bundle_runs_from_its_folder_and_a_rerun_writes_only_what_changed(bund
     (bundle / "artifacts/greeting/hello.txt").write_text("goodbye\n")
     third = _run(bundle)
     assert "artifacts/greeting: v2 (files changed: hello.txt)" in third
-    assert "tasks/hello.json v1: scored below 1 (hello: 0)" in third
+    assert "tasks/hello.json v1: below threshold (hello: 0, needs 1)" in third
     (instance_id,) = re.findall(r"instance (\S+)", third)
     with namespace_routing():
         results = Task.get_instance(instance_id).context["metadata"]["verifications"]["hello"]["results"]
@@ -203,7 +205,7 @@ def test_a_task_file_with_a_field_its_step_doesnt_read_is_refused_before_anythin
     output = _run(bundle)
 
     assert "tasks/hello.json: warning: 2 verifiers and no headline_verifiers" in output
-    assert "tasks/hello.json v1: passed" in output
+    assert "tasks/hello.json v1: graded, no single headline (hello: 1, again: 1)" in output
 
 
 def test_an_aggregate_naming_its_sources_by_step_id_weighs_and_gates_their_grades_in_a_run(bundle, quiet_logs):
@@ -328,7 +330,7 @@ def held_image():
     its digest, so a local sandbox starts a container of it pulling nothing: a pull from a public registry at the test's
     time failed whenever ECR Public refused the runner's anonymous pulls."""
     if not present(REGISTRY_IMAGE):
-        subprocess.run(["docker", "pull", "--quiet", REGISTRY_IMAGE], check=True, capture_output=True)
+        docker_cli("pull", "--quiet", REGISTRY_IMAGE, check=True, text=False)
     inspected = subprocess.run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", REGISTRY_IMAGE],
                                check=True, capture_output=True, text=True)
     return json.loads(inspected.stdout)[0]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import posixpath
@@ -18,9 +19,10 @@ from agent_env.store.base import NotFoundError
 from agent_env.store.routing import namespace_routing_enabled
 from agent_env.utils.paths import validate_relative_filename
 
-from .gateway import GatewayMode
+from .gateway import AGENT_ENV_ROLE_HEADER, AGENT_ENV_ROLE_TOKEN_HEADER, DEFAULT_ROLE, GatewayMode, role_token
+from .door_headers import door_headers, slot_token_headers
 from .gateway.console_session import LINK_DEFAULT_SECONDS, LINK_PARAM, ConsoleSession
-from .gateway.constants import WELL_KNOWN_PATH
+from .gateway.constants import EXT_TRIGGERS_URI, WELL_KNOWN_PATH
 from .store import get_env_store
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,11 @@ class DeployedEnv:
         """What a call to the env's framework-only routes sends: its control token, when it has one."""
         return protocol_v1.control_headers(self.control_token)
 
+    def role_headers(self, role: str) -> dict[str, str]:
+        """What a call to the env as ``role`` sends: the role, and with a role other than the default one its token
+        where the env requires role tokens."""
+        return {AGENT_ENV_ROLE_HEADER: role}
+
     @property
     def control_grants(self) -> dict[Optional[str], dict[str, str]]:
         """The addresses under the env's that take a control token, each with the headers that carry it
@@ -130,6 +137,10 @@ class DeployedEnv:
         """What a call to ``url`` sends of a control token: the headers of the longest of ``control_grants`` that
         ``url`` is or is under, as a step's grant gives them, and none anywhere else, an override's address say."""
         return protocol_v1.granted_headers(url, self.control_grants)
+
+    def door_headers_for(self, url: str) -> dict[str, str]:
+        """The slot door's header of what a call to ``url`` sends (``door_headers``); none for an env not in a slot."""
+        return door_headers(self.control_headers_for(url))
 
     def control_headers_or_grant(self, url: str) -> Optional[dict[str, str]]:
         """``control_headers_for(url)``, or None when the record gives ``url`` no token, which leaves the call to
@@ -185,6 +196,35 @@ class DeployedEnv:
             self.environment_url, card, uri, params, timeout, method=method,
             headers=self.control_headers_for(f"{self.environment_url.rstrip('/')}{op.get('endpoint') or ''}"))
 
+    @property
+    def lists_executor_calls(self) -> bool:
+        """Whether the gateway serving the env's triggers, ours or one outside our sandboxes, lists the calls it makes
+        to their executors (``executor_calls``), as its card says; one older than the list doesn't."""
+        return self.supports(EXT_TRIGGERS_URI, "usage")
+
+    async def executor_calls(self, *, wait_seconds: float = 0) -> Optional[ExecutorCalls]:
+        """The calls the gateway serving the env's triggers has made to their executors so far. With ``wait_seconds``, a list with calls
+        still being read, a late reply's included, is read again until none is, for at most that long, and the last
+        list read stands when a later read fails. None when the gateway doesn't list them or its list couldn't be read;
+        a failed read is logged, never raised."""
+        if not self.lists_executor_calls:
+            return None
+        until = asyncio.get_running_loop().time() + wait_seconds
+        try:
+            report = await self.invoke(EXT_TRIGGERS_URI, "usage", timeout=EXECUTOR_CALLS_READ_TIMEOUT_S)
+        except Exception as e:  # noqa: BLE001 - executor usage never fails a step or a teardown
+            logger.warning("env %s's executor calls weren't read: %s", self.env_id, e)
+            return None
+        while report.get("reading") and asyncio.get_running_loop().time() < until:
+            await asyncio.sleep(EXECUTOR_CALLS_POLL_S)
+            try:
+                report = await self.invoke(EXT_TRIGGERS_URI, "usage", timeout=EXECUTOR_CALLS_READ_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 - the last list read stands
+                logger.warning("env %s's executor calls weren't read again, so its last read stands: %s", self.env_id, e)
+                break
+        return ExecutorCalls(boot=str(report.get("boot")), version=int(report.get("version") or 0),
+                             calls=tuple(report.get("calls") or ()))
+
     async def readiness(self, timeout: float = READY_TIMEOUT_S) -> WebsiteReadiness:
         """Whether the env is ready, as the protocol determines a website env's health (``env_readiness``): every site
         its card, the stored one or, for a record without it, the card it serves now, advertises ``website/v1``'s
@@ -195,7 +235,8 @@ class DeployedEnv:
             raise EnvCapabilityUnsupported(WEBSITE_EXTENSION_URI, WEBSITE_READY_OP, self.env_id, self.instance_id)
         card = self.environment_card
         if card is None:
-            card = await protocol_v1.get_card(self.environment_url, timeout=timeout)
+            card = await protocol_v1.get_card(self.environment_url, timeout=timeout,
+                                              headers=self.door_headers_for(self.environment_url))
         return await env_readiness(self.environment_url, card, timeout=timeout, headers=self.control_headers)
 
     @classmethod
@@ -235,6 +276,23 @@ class DeployedSandboxEnv(DeployedEnv):
         }
 
 
+#: How long one read of a gateway's executor calls may take, in seconds.
+EXECUTOR_CALLS_READ_TIMEOUT_S = 15
+#: How often a wait for executor calls still being read reads the list again, in seconds.
+EXECUTOR_CALLS_POLL_S = 2
+
+
+@dataclass(frozen=True)
+class ExecutorCalls:
+    """The calls a gateway made to its triggers' executors (``GET /triggers/usage``): each call's executor ``role`` and
+    the ``usage`` its final message reported, as sent, None while it runs or when it reported none; under the gateway's
+    own ``boot`` id, which tells a restarted gateway's list apart, and a ``version`` every change to the list raises."""
+
+    boot: str
+    version: int
+    calls: tuple[dict, ...]
+
+
 @dataclass(kw_only=True)
 class DeployedGatewayEnv(DeployedSandboxEnv):
     """A deployed env fronted by a gateway: the gateway's URLs and mode, and the state store its deploy holds."""
@@ -242,6 +300,9 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     env_provider_type: Optional[str] = "gateway"
     gateway_url: str
     gateway_mode: str = GatewayMode.PERFORMANCE.value
+    # Whether the gateway serves a role other than the default one only to a request that presents the role's token
+    # (``role_headers``) or the control token.
+    require_role_tokens: bool = False
     # pgweb's and db-mcp's direct URLs, which only a record an older deploy wrote carries; nothing writes them now.
     # Kept for one release so a consumer can still read an env deployed before then. Remove in the release after.
     db_web_url: Optional[str] = None
@@ -261,15 +322,41 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
     # Where the gateway's stack lives when it is one slot of a VM other runs share (StackLayout.to_record); None for
     # the default stack, which has the VM to itself.
     stack_layout: Optional[dict] = None
+    # The token the door of a slot's stack takes on every request to its addresses; None for the default stack.
+    door_token: Optional[str] = None
+    # For a slot, the shared box it is on and the id of this deploy's claim on it ({"box_id", "claim"}), which tells
+    # this deploy apart from another its run makes into the same slot; None for the default stack.
+    slot_claim: Optional[dict] = None
+
+    @property
+    def control_headers(self) -> dict[str, str]:
+        """What a call to the env's framework-only routes sends: in a slot, the door's header too."""
+        return {**self._door_header, **super().control_headers}
+
+    @property
+    def _door_header(self) -> dict[str, str]:
+        return slot_token_headers(self.door_token)
+
+    def role_headers(self, role: str) -> dict[str, str]:
+        headers = super().role_headers(role)
+        if self.require_role_tokens and self.control_token and role != DEFAULT_ROLE:
+            headers[AGENT_ENV_ROLE_TOKEN_HEADER] = role_token(self.control_token, role)
+        return headers
 
     @property
     def control_grants(self) -> dict[Optional[str], dict[str, str]]:
         """The gateway's address with its control token, and under it each child's /svc route with the child's own,
-        which reaches the child through any gateway, one that would put a child's in place of its own or not."""
-        return {**super().control_grants,
-                **{f"{self.environment_url.rstrip('/')}/svc/{name}": protocol_v1.control_headers(token)
-                   for name, record in self.child_envs.items()
-                   if self.environment_url and (token := (record or {}).get("control_token"))}}
+        which reaches the child through any gateway, one that would put a child's in place of its own or not. In a slot,
+        each also takes the door's header, and so does the gateway's own address, pgweb's and db-mcp's ``/svc`` routes
+        under it among them."""
+        grants = {**super().control_grants,
+                  **{f"{self.environment_url.rstrip('/')}/svc/{name}": {**self._door_header,
+                                                                       **protocol_v1.control_headers(token)}
+                     for name, record in self.child_envs.items()
+                     if self.environment_url and (token := (record or {}).get("control_token"))}}
+        if self._door_header and self.gateway_url:
+            grants.setdefault(self.gateway_url.rstrip("/"), self.control_headers)
+        return grants
 
     @classmethod
     def _fields_from(cls, data: dict) -> dict:
@@ -278,6 +365,7 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
             "env_provider_type": data.get("env_provider_type") or "gateway",
             "gateway_url": data.get("gateway_url"),
             "gateway_mode": data.get("gateway_mode", GatewayMode.PERFORMANCE.value),
+            "require_role_tokens": bool(data.get("require_role_tokens")),
             "db_web_url": data.get("db_web_url"),
             "db_mcp_url": data.get("db_mcp_url"),
             "db_web_gateway_url": data.get("db_web_gateway_url"),
@@ -287,6 +375,8 @@ class DeployedGatewayEnv(DeployedSandboxEnv):
             "env_state_instance_ids": data.get("env_state_instance_ids") or [],
             "child_envs": data.get("child_envs") or {},
             "stack_layout": data.get("stack_layout"),
+            "door_token": data.get("door_token"),
+            "slot_claim": data.get("slot_claim"),
         }
 
     def pgweb_link(self, seconds: int = LINK_DEFAULT_SECONDS) -> Optional[str]:
@@ -632,4 +722,5 @@ def _record_class(data: dict) -> type[DeployedEnv]:
 
 # A record carrying any of these is a gateway's. Not gateway_mode: an older kernel writes its default into any record it round-trips.
 _GATEWAY_ONLY_FIELDS = ("gateway_url", "db_web_url", "db_mcp_url", "db_web_gateway_url", "db_mcp_gateway_url",
-                        "website_frontend_urls", "vnc_url", "env_state_instance_ids", "child_envs", "stack_layout")
+                        "website_frontend_urls", "vnc_url", "env_state_instance_ids", "child_envs", "stack_layout",
+                        "door_token", "slot_claim", "require_role_tokens")

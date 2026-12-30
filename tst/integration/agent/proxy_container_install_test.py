@@ -2,7 +2,8 @@
 brings its own Python and serves; its bash runs commands with bash, or with sh in a container that has only sh (Alpine,
 musl), and says which. The container installs this checkout's protocol, so the test covers the code beside it; its
 extension routes take the control token the install was handed, as install_agent hands it; and its card offers its
-native trajectory format, which its reads name, refusing any other."""
+native trajectory format, which its reads name, and atif/1, whose copy a run that prescribes it reads, refusing any
+other."""
 
 import os
 import shutil
@@ -18,6 +19,7 @@ from agentenv_protocol import CONTROL_TOKEN_ENV
 from agentenv_protocol.client import control_token_headers
 
 import agent_env
+from tst.util.docker_cli import docker_cli
 
 pytestmark = [pytest.mark.integration]
 
@@ -25,6 +27,7 @@ AGENT_DIR = Path(agent_env.__file__).parent / "agents" / "agents" / "proxy"
 PROTOCOL_DIR = Path(agent_env.__file__).parents[2] / "packages" / "agentenv-protocol"
 PORT = 8000
 NATIVE = "agentenv-proxy/v1"
+ATIF = "atif/1"
 TOKEN = "t" * 32
 CONTROL_TOKEN = "c" * 32
 
@@ -33,8 +36,8 @@ CONTROL_TOKEN = "c" * 32
 def container(request):
     image, shell = request.param
     name = f"proxy-{shell}-{uuid.uuid4().hex[:8]}"
-    started = subprocess.run(["docker", "run", "-d", "--name", name, "-p", f"127.0.0.1::{PORT}",
-                              f"mirror.gcr.io/library/{image}", "sleep", "infinity"], capture_output=True, text=True)
+    started = docker_cli("run", "-d", "--name", name, "-p", f"127.0.0.1::{PORT}",
+                              f"mirror.gcr.io/library/{image}", "sleep", "infinity")
     assert started.returncode == 0, started.stderr
     try:
         yield name, shell
@@ -62,11 +65,14 @@ def test_installed_into_a_container_the_proxy_serves_and_its_bash_runs_the_shell
         card = client.get("/.well-known/agent.json").json()
         assert httpx.post(f"{base_url}/ext/proxy/claim", json={"token": TOKEN}, timeout=30).status_code == 401
         assert client.post("/ext/proxy/claim", json={"token": TOKEN}).status_code == 200
+        assert client.post("/ext/trajectory/prescribe", json={"formats": [ATIF]}).status_code == 200
         task_id = _send(client, "go")
         tools = _proxy(client, "tools", task_id=task_id).json()["tools"]
         result = _done(client, task_id, {"kind": "bash", "command": "echo $0; echo out"})
         page = client.post("/ext/trajectory", json={"task_id": task_id, "after": 0, "format": NATIVE})
-        refused = client.post("/ext/trajectory", json={"task_id": task_id, "after": 0, "format": "atif/1"})
+        refused = client.post("/ext/trajectory", json={"task_id": task_id, "after": 0, "format": "other/1"})
+        _replied(client, task_id)
+        copy = client.post("/ext/trajectory", json={"task_id": task_id, "format": ATIF})
 
     assert [tool["name"] for tool in tools] == ["bash"]
     assert tools[0]["description"].startswith(
@@ -75,9 +81,13 @@ def test_installed_into_a_container_the_proxy_serves_and_its_bash_runs_the_shell
     assert (result["exit_code"], result["stdout"]) == (0, f"{shell}\nout\n")
     (trajectory,) = [e for e in card["capabilities"]["extensions"] if e["uri"] == "urn:agentenv:trajectory/v1"]
     assert {k: trajectory["params"][k] for k in ("formats", "native", "default")} == {
-        "formats": [NATIVE], "native": NATIVE, "default": NATIVE}
+        "formats": [NATIVE, ATIF], "native": NATIVE, "default": NATIVE}
     assert (page.status_code, page.json()["format"]) == (200, NATIVE)
     assert (refused.status_code, refused.json()["error"]["code"]) == (400, "format_not_offered")
+    assert (copy.status_code, copy.json()["format"]) == (200, ATIF), copy.text
+    [action] = [step for step in copy.json()["trajectory"]["steps"] if step.get("tool_calls")]
+    assert (action["llm_call_count"], action["tool_calls"][0]["function_name"]) == (0, "bash")
+    assert action["observation"]["results"][0]["content"] == f"{shell}\nout\n"
 
 
 def _published(container: str) -> str:
@@ -109,6 +119,15 @@ def _send(client: httpx.Client, text: str) -> str:
 
 def _proxy(client: httpx.Client, operation: str, **body: Any) -> httpx.Response:
     return client.post(f"/ext/proxy/{operation}", json={"token": TOKEN, **body})
+
+
+def _replied(client: httpx.Client, task_id: str) -> None:
+    assert _proxy(client, "reply", task_id=task_id, parts=[{"kind": "text", "text": "Done."}]).status_code == 200
+    deadline = time.monotonic() + 30
+    while client.post("/a2a", json={"jsonrpc": "2.0", "id": "1", "method": "tasks/get", "params": {"id": task_id}}
+                      ).json()["result"]["status"]["state"] != "completed":
+        assert time.monotonic() < deadline, "the turn never completed"
+        time.sleep(0.2)
 
 
 def _done(client: httpx.Client, task_id: str, action: dict[str, Any]) -> dict[str, Any]:

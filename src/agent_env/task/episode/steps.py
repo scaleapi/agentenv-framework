@@ -9,7 +9,7 @@ from agent_env.bundle.installed import write_installed
 from agent_env.task.episode.run import _episode_of
 from agent_env.task_step.context import TaskStepContext
 from agent_env.task_step.registry import get_task_step_registry
-from agent_env.task_step.task_step import TaskStep, attach_base_fields
+from agent_env.task_step.task_step import StepRole, TaskStep, attach_base_fields
 from agent_env.task_step.task_steps.deploy_agent import bound_deployment, live_mcp_url
 from agent_env.task_step.task_steps.install_agent import PROXY_PARAM
 
@@ -23,6 +23,7 @@ class _EpisodeAgentStep(TaskStep):
     then plays the proxy, which the agent's ``prompt_agent`` steps message as they would the agent."""
 
     type: ClassVar[str] = "episode_agent"
+    step_role = StepRole.AGENT_SETUP
     entity_refs = ()
 
     def __init__(
@@ -48,7 +49,8 @@ class _EpisodeAgentStep(TaskStep):
             mcp_urls = {}
             for env_id in getattr(self.step, "env_ids", None) or []:
                 deployed = bound_deployment(context, env_id, env_step_id=self.step.env_step_id, step_id=self.id)
-                mcp_urls[env_id] = deployed.mcp_url if deployed is not None else live_mcp_url(env_id)
+                mcp_urls[env_id] = ((deployed.mcp_url, deployed.door_headers_for(deployed.mcp_url or "")) if deployed is not None
+                                    else (live_mcp_url(env_id), {}))
             deployed = await episode._serve_in_process(agent, getattr(self.step, "role", None), mcp_urls)
             context.deployed_agents.append(deployed)
             if system_prompt := getattr(self.step, "system_prompt", None):

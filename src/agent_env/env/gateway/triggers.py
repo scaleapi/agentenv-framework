@@ -13,6 +13,7 @@ import logging
 import math
 import random
 import re
+import secrets
 import uuid
 from collections import deque
 from datetime import datetime, time, timedelta, timezone, tzinfo
@@ -42,7 +43,7 @@ _WHEN_TYPES = ("action", "state", "time", "website")
 _CTX_ROOTS = {"action": ("args", "result"), "website": ("args",)}
 # RFC 9110's safe methods: a request using one asks for no change, so it prompts no state re-evaluation.
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
-_ACTION_TYPES = ("nl", "tool", "permission", "notify")
+_ACTION_TYPES = ("nl", "tool", "permission", "notify", "server_config")
 _TERMINAL_A2A_STATES = ("completed", "failed", "canceled", "rejected")
 # Bounds the per-evaluation catch-up burst; the backlog drains on later evaluations.
 _MAX_CATCHUP = 1000
@@ -65,6 +66,8 @@ _VIRTUAL_RECHECK_S = 5.0
 _VIRTUAL_RESOLUTION_S = 1e-6
 # Seconds an executor call waits to connect, and for a task poll's answer.
 _EXECUTOR_HTTP_TIMEOUT_S = 30.0
+# How much longer a call past its time limit is still read, for the usage its reply reports, in seconds.
+_LATE_REPLY_S = 600.0
 # An allowlist, not a size bound: identifier/metadata keys only, since bodies and addresses are PII.
 _ECHO_KEYS = frozenset({
     "action", "createdTime", "fileName", "kind", "mimeType", "modifiedTime", "name", "role",
@@ -441,6 +444,15 @@ def _validate_check(check: Any, where: str) -> dict:
     return {"steps": steps}
 
 
+
+async def _task_status(client: httpx.AsyncClient, url: str, task_id: str) -> dict:
+    """An executor's A2A task's status, polled with ``tasks/get``."""
+    poll = await client.post(url, json={"jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "tasks/get",
+                                        "params": {"id": task_id}})
+    poll.raise_for_status()
+    return (poll.json().get("result") or {}).get("status") or {}
+
+
 class TriggerEngine:
     def __init__(self, gateway):
         self._gw = gateway
@@ -464,6 +476,14 @@ class TriggerEngine:
         # One turn at a time per executor conversation (its URL and context id): fires of one trigger running side by
         # side would otherwise resume the same session at once.
         self._executor_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        # Every call made to an executor, with the usage it reported (`usage`), under this engine's own id and a
+        # version every change to the list raises.
+        self._executor_usage: list[dict] = []
+        self._usage_boot = secrets.token_hex(6)
+        self._usage_version = 0
+        # Each call's exchange with its executor still being read, past its time limit included, which a `clear` leaves
+        # to finish.
+        self._exchanges: set[asyncio.Task] = set()
 
     def register(self, body: Any) -> dict:
         """Additively add each trigger by id (idempotent upsert; conflicting id or bad shape -> 400); watch_roles and
@@ -571,7 +591,8 @@ class TriggerEngine:
         return {"ok": True, "removed": removed}
 
     def clear(self) -> dict:
-        """Full reset — triggers, config, and the event log (setup/testing only; never mid-task)."""
+        """Full reset — triggers, config, and the event log (setup/testing only; never mid-task). The executor calls
+        made so far stay in ``usage``: they were spent."""
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
@@ -833,10 +854,12 @@ class TriggerEngine:
             raise TriggerError(f"{w}: 'as' is only valid on tool actions")
         if "executor" in action and atype != "nl":
             raise TriggerError(f"{w}: 'executor' is only valid on nl actions")
-        if "verify" in action and atype == "notify":
-            raise TriggerError(f"{w}: a notify action has nothing to verify")
+        if "verify" in action and atype in ("notify", "server_config"):
+            raise TriggerError(f"{w}: a {atype} action has nothing to verify")
         if "to" in action and atype != "notify":
             raise TriggerError(f"{w}: 'to' is only valid on notify actions")
+        if "tolerate_unadvertised" in action and atype != "server_config":
+            raise TriggerError(f"{w}: 'tolerate_unadvertised' is only valid on server_config actions")
         if action.get("delay") is None:
             action.pop("delay", None)
         else:
@@ -882,6 +905,17 @@ class TriggerEngine:
                 if _VAR_LOOSE_RE.search(acting):  # never run through _template, so a placeholder would be sent verbatim
                     raise TriggerError(f"{w}: 'as' is not templated; name the role literally")
                 action["as"] = acting  # forwarded as-is by _run_action, so stripped here like the header path strips
+        elif atype == "server_config":
+            for key in ("service", "uri"):
+                if not isinstance(action.get(key), str) or not action[key]:
+                    raise TriggerError(f"{w}: {key} must be a non-empty string")
+                if _VAR_LOOSE_RE.search(action[key]):
+                    raise TriggerError(f"{w}: {key} is not templated; name it literally")
+            if not isinstance(action.get("args", {}), dict):
+                raise TriggerError(f"{w}: args must be an object")
+            _validate_placeholders(action.get("args", {}), f"{w}.args", roots)
+            if not isinstance(action.get("tolerate_unadvertised", False), bool):
+                raise TriggerError(f"{w}: tolerate_unadvertised must be true or false")
         else:
             if action.get("action") not in ("enable", "disable"):
                 raise TriggerError(f"{w}: action must be 'enable' or 'disable'")
@@ -983,6 +1017,17 @@ class TriggerEngine:
             "events": events,
             "events_dropped": max(0, self._seq - len(events)),
         }
+
+    def usage(self) -> dict:
+        """Every call made to an executor so far (GET /triggers/usage), a call still waiting for its reply included:
+        each one's ``role``, the executor's, and the ``usage`` its final message reported, as it sent it, None while it
+        runs and when it reported none or no reply was read. ``boot`` is this engine's own id, so a reader that keeps
+        the calls by it tells a restarted gateway's apart, and ``version`` rises with every change to the list, so a
+        reader holding two copies keeps the later. ``reading`` is how many calls are still being read, a late one's
+        included, which a reader about to close the env can wait out."""
+        return {"boot": self._usage_boot, "version": self._usage_version,
+                "reading": sum(not exchange.done() for exchange in self._exchanges),
+                "calls": [dict(call) for call in self._executor_usage]}
 
     def on_tool_call(self, role: str, name: str, arguments: dict,
                      result: Any) -> tuple[list[asyncio.Task], float | None]:
@@ -1599,6 +1644,11 @@ class TriggerEngine:
                     # the text may carry what a person wrote, so the log keeps its size, not its words
                     detail = {"notify": action["channel"], "to": note["to"], "notification_id": note["id"],
                               "text_len": len(text)}
+            elif action["type"] == "server_config":
+                configured = await self._run_server_config(tid, index, action, ctx)
+                if configured is None:
+                    return False
+                detail = configured
             else:
                 done = await self._run_nl(tid, trig, index, action, ctx, fire=fire)
                 if done is None:
@@ -1618,6 +1668,26 @@ class TriggerEngine:
             self._emit("action_failed", tid, action_index=index, detail=(str(e) or type(e).__name__)[:300],
                        **_named_executor(action))
             return False
+
+    async def _run_server_config(self, tid: str, index: int, action: dict, ctx: dict) -> dict | None:
+        """Apply a server_config action through the gateway (``_configure_servers``) and record each server's outcome
+        in the env trajectory; its action_ok detail, or None when it failed on any server."""
+        target = {"service": action["service"], "uri": action["uri"]}
+        try:
+            args = _template(action.get("args", {}), {}, ctx)
+        except TemplateError as e:
+            args, servers, detail = None, [], str(e)[:300]
+        else:
+            servers = await self._gw._configure_servers(action["service"], action["uri"], args,
+                                                        tolerate=action.get("tolerate_unadvertised", False))
+            detail = "; ".join(f"{s['service']}: {s['detail']}" for s in servers if s["outcome"] == "failed")[:300]
+        await self._gw._log_event({"event_type": "server_config", "source": "trigger_engine", "trigger_id": tid,
+                                   "action_index": index, **target, "arguments": args and _echo_args(args),
+                                   "servers": servers, "ok": not detail, **({"detail": detail} if detail else {})})
+        if detail:
+            self._emit("action_failed", tid, action_index=index, servers=servers, **target, detail=detail)
+            return None
+        return {"server_config": action["uri"], "service": action["service"], "servers": servers}
 
     async def _run_verify(self, tid: str, index: int, verify: dict, ctx: dict | None = None,
                           role: str | None = None) -> bool:
@@ -1755,42 +1825,92 @@ class TriggerEngine:
             moved.cancel()
 
     async def _call_executor(self, executor: dict | None, instruction: str, context_id: str) -> str | None:
+        """The executor's reply to ``instruction``, None when it gave none in time. The call goes into ``usage`` as it
+        starts, with no usage while it runs, and takes the usage its final message reported when it ends, however it
+        ends: its exchange (``_exchange``) runs in a task of its own, which reads on past the time limit, or past a fire
+        that gave up on it, for up to ``_LATE_REPLY_S`` more, since a late reply is spent too."""
         if executor is None:
             return None
+        call: dict[str, Any] = {"role": executor["role"], "usage": None}
+        self._executor_usage.append(call)
+        self._usage_version += 1
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        exchange = asyncio.ensure_future(self._exchange(executor, instruction, context_id, call, answer))
+        self._exchanges.add(exchange)
+        exchange.add_done_callback(self._exchanges.discard)
+        return await answer
+
+    async def _exchange(self, executor: dict, instruction: str, context_id: str, call: dict,
+                        answer: asyncio.Future) -> None:
+        """Send ``instruction`` and read the executor's reply to its end for the usage its final message reports,
+        settling ``answer`` as the fire sees it: the reply; None for a task still working at the time limit;
+        ``ReadTimeout`` for a reply still held past it; or the error it failed with. Once ``answer`` is settled the read
+        goes on for the usage alone, until ``_LATE_REPLY_S`` past the fire's wait; a read that fails then leaves the
+        call's usage unknown."""
+        def settle(reply: str | None = None, error: Exception | None = None) -> None:
+            if answer.done():
+                return
+            if error is not None:
+                answer.set_exception(error)
+            else:
+                answer.set_result(reply)
+
+        loop = asyncio.get_running_loop()
         url = f"{executor['a2a_url']}/a2a"
-        deadline = asyncio.get_running_loop().time() + executor["timeout_seconds"]
-        async with httpx.AsyncClient(timeout=_EXECUTOR_HTTP_TIMEOUT_S) as client:
-            # An executor holds message/send open until its task ends, so the read waits as long as the executor may
-            # take, and a little longer, so a reply that completes just past the time limit is still read.
-            read_s = max(_EXECUTOR_HTTP_TIMEOUT_S, executor["timeout_seconds"]) + _EXECUTOR_HTTP_TIMEOUT_S
-            send = await client.post(url, timeout=httpx.Timeout(_EXECUTOR_HTTP_TIMEOUT_S, read=read_s), json={
-                "jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "message/send",
-                "params": {"message": {"role": "user", "messageId": uuid.uuid4().hex,
-                                       "contextId": context_id,
-                                       "parts": [{"kind": "text", "text": instruction}]}},
-            })
-            send.raise_for_status()
-            result = send.json().get("result") or {}
-            task_id = result.get("id")
-            if not task_id:
-                return None
-            status = result.get("status") or {}
-            # Polled until the time limit, then once more: a reply that completed in the last poll's gap is kept.
-            last = False
-            while status.get("state") not in _TERMINAL_A2A_STATES:
-                if last:
-                    return None
-                last = asyncio.get_running_loop().time() >= deadline
-                if not last:
-                    await asyncio.sleep(2)
-                poll = await client.post(url, json={"jsonrpc": "2.0", "id": str(uuid.uuid4()),
-                                                    "method": "tasks/get", "params": {"id": task_id}})
-                poll.raise_for_status()
-                status = ((poll.json().get("result") or {}).get("status") or {})
-            if status.get("state") != "completed":
-                return None
-            parts = (status.get("message") or {}).get("parts") or []
-            return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
+        deadline = loop.time() + executor["timeout_seconds"]
+        # An executor holds message/send open until its task ends, so the fire waits as long as the executor may take,
+        # and a little longer, so a reply that completes just past the time limit is still its reply.
+        read_s = max(_EXECUTOR_HTTP_TIMEOUT_S, executor["timeout_seconds"]) + _EXECUTOR_HTTP_TIMEOUT_S
+        until = loop.time() + read_s + _LATE_REPLY_S
+        try:
+            async with httpx.AsyncClient(timeout=_EXECUTOR_HTTP_TIMEOUT_S) as client:
+                held = loop.call_later(read_s, settle, None, httpx.ReadTimeout(""))
+                try:
+                    response = await client.post(
+                        url, timeout=httpx.Timeout(_EXECUTOR_HTTP_TIMEOUT_S, read=read_s + _LATE_REPLY_S), json={
+                            "jsonrpc": "2.0", "id": str(uuid.uuid4()), "method": "message/send",
+                            "params": {"message": {"role": "user", "messageId": uuid.uuid4().hex,
+                                                   "contextId": context_id,
+                                                   "parts": [{"kind": "text", "text": instruction}]}},
+                        })
+                finally:
+                    held.cancel()
+                response.raise_for_status()
+                result = response.json().get("result") or {}
+                task_id, status = result.get("id"), result.get("status") or {}
+                if not task_id:
+                    settle(None)
+                    return
+                # Polled until the time limit, then once more at once, so a reply that completed in the last poll's
+                # gap is the fire's; after that, for the usage alone.
+                while status.get("state") not in _TERMINAL_A2A_STATES:
+                    if loop.time() >= until:
+                        return
+                    last = not answer.done() and loop.time() >= deadline
+                    if not last:
+                        await asyncio.sleep(2)
+                    status = await _task_status(client, url, task_id)
+                    if last and status.get("state") not in _TERMINAL_A2A_STATES:
+                        settle(None)
+                settle(self._replied(status, call))
+        except Exception as e:  # noqa: BLE001 - the fire's error; once it has its answer, the usage stays unknown
+            settle(error=e)
+        finally:
+            if not answer.done():
+                answer.cancel()
+
+    def _replied(self, status: dict, call: dict) -> str | None:
+        """The text of an ended executor task's final message when it completed; the usage that message reported goes
+        on ``call``."""
+        parts = (status.get("message") or {}).get("parts") or []
+        reported = [p["data"]["usage"] for p in parts if p.get("kind") == "data"
+                    and isinstance(p.get("data"), dict) and p["data"].get("usage") is not None]
+        if reported:
+            call["usage"] = reported[-1]
+            self._usage_version += 1
+        if status.get("state") != "completed":
+            return None
+        return "\n".join(p.get("text", "") for p in parts if p.get("kind") == "text")
 
     def _cancel(self, tid: str, trig: dict, **cause) -> None:
         """Retire a deadline its `unless` call answered, and the time triggers anchored on it, which can no longer fire."""

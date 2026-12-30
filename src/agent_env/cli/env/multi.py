@@ -35,13 +35,18 @@ def multi():
                    "(default: the run's website_browser_env_id when there are websites)")
 @click.option("--no-browser", is_flag=True, default=False, help="Deploy no website browser, even with websites")
 @click.option("--metadata", "metadata_pairs", multiple=True, help="Metadata key=value pair (repeatable)")
+@click.option("--segment", "segments", multiple=True, metavar="NAME=ENTRY[,ENTRY...]",
+              help="A segment of its gateway's containers that reach each other, e.g. dev=shell,github (repeatable). "
+                   "An entry is a server's or a website's environment name, a group (@servers, @sites, @db, @browser), "
+                   "or either after a minus to leave it out. Naming 'env' or 'sites' replaces that built-in segment "
+                   "(default: env=@servers,@sites,@db and sites=@browser,@sites)")
 @click.option("--name", default=None, help="Name agents see this env's MCP server under, e.g. crm -> mcp__crm__<tool> (default: env + 4 random digits per deploy)")
 @env_provider_type_option("What deploys the env: 'gateway' (a gateway in front of its servers and websites, whatever their own "
                           "env_provider_type), or the type of an installed agent_env.env_providers plugin, which deploys them all", "multi")
 @click.option("--validate", "run_validation", is_flag=True, default=False, help="Validate the environment after registering it")
 def put(env_id: str, mcp_servers: tuple[str, ...], websites: tuple[str, ...], computers: tuple[str, ...],
-        browsers: tuple[str, ...], no_browser: bool, metadata_pairs: tuple[str, ...], name: str | None,
-        env_provider_type: str, run_validation: bool):
+        browsers: tuple[str, ...], no_browser: bool, metadata_pairs: tuple[str, ...], segments: tuple[str, ...],
+        name: str | None, env_provider_type: str, run_validation: bool):
     """Create a MultiEnv from MCPServerEnv, WebsiteEnv and ComputerEnv ids."""
 
     if not mcp_servers and not websites and not computers:
@@ -56,6 +61,14 @@ def put(env_id: str, mcp_servers: tuple[str, ...], websites: tuple[str, ...], co
     computer_envs = _fetch(computers, COMPUTER_ENV_TYPE, "ComputerEnv")
     browser_envs = [] if no_browser else _fetch(browsers, None, "website browser env") if browsers else None
 
+    named: dict[str, list[str]] = {}
+    for pair in segments:
+        segment, sep, entries = pair.partition("=")
+        if not sep or not segment or segment in named:
+            raise SystemExit(f"Invalid --segment '{pair}': expected NAME=ENTRY[,ENTRY...], each name once")
+        named[segment] = [entry.strip() for entry in entries.split(",") if entry.strip()]
+    topology = {"segments": named} if named else None
+
     user_metadata = {}
     for pair in metadata_pairs:
         if "=" not in pair:
@@ -68,7 +81,7 @@ def put(env_id: str, mcp_servers: tuple[str, ...], websites: tuple[str, ...], co
     try:
         refusal = MultiEnv(id=env_id, version=None, mcp_server_envs=mcp_server_envs, website_envs=website_envs, name=name,
                            env_provider_type=env_provider_type, computer_envs=computer_envs,
-                           browser_envs=browser_envs).save_refusal()
+                           browser_envs=browser_envs, topology=topology).save_refusal()
     except ValueError as e:
         refusal = str(e)
     if refusal:
@@ -77,7 +90,7 @@ def put(env_id: str, mcp_servers: tuple[str, ...], websites: tuple[str, ...], co
     click.echo("Creating MultiEnv...")
     multi_env = MultiEnv.put(id=env_id, mcp_server_envs=mcp_server_envs, website_envs=website_envs, metadata=metadata if metadata else None, name=name,
                              env_provider_type=env_provider_type, computer_envs=computer_envs,
-                             browser_envs=browser_envs)
+                             browser_envs=browser_envs, topology=topology)
     click.echo(f"Created MultiEnv: id={multi_env.id} version={multi_env.version} env_provider_type={multi_env.env_provider_type}")
     if run_validation:
         click.echo("\nValidating environment...")

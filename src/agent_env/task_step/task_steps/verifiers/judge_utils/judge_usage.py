@@ -61,12 +61,12 @@ class JudgeUsage(StepUsage):
         self._deferred: list[tuple[dict[str, Any], AgentInput]] = []
 
     def call(self, role: ModelRole, usage: Optional[Usage], *, model: Optional[str], endpoint_host: Optional[str],
-             reported_by: ReportedBy = ReportedBy.HARNESS, cost: Optional[Mapping[str, Any]] = None,
-             sent: Sent = None) -> None:
+             reported_by: ReportedBy = ReportedBy.HARNESS, one_call: bool = False,
+             cost: Optional[Mapping[str, Any]] = None, sent: Sent = None) -> None:
         """The base's, and the answered call in the record: ``cost``, the cost keys the call itself carried (a direct
         call's, from ``model_call``), else its price from LiteLLM's map; ``sent``, what it was sent (``input``, or
         ``agent_input``, stored when the run settles)."""
-        super().call(role, usage, model=model, endpoint_host=endpoint_host, reported_by=reported_by)
+        super().call(role, usage, model=model, endpoint_host=endpoint_host, reported_by=reported_by, one_call=one_call)
         self._record("answered", usage, model, endpoint_host, reported_by, cost=cost, sent=sent)
 
     def cut_off_call(self, role: ModelRole, *, model: Optional[str], endpoint_host: Optional[str],

@@ -60,6 +60,22 @@ def _shell_then_answer(body: dict) -> fake_openai.Text | fake_openai.ToolCall:
         else fake_openai.Text("title")
 
 
+def test_the_answer_is_the_last_responses_text_not_what_the_model_said_before_its_tool_call(turn):
+    def respond(body):
+        if _tool_results(body):
+            return fake_openai.Text("hello")
+        names = [tool["function"]["name"] for tool in body.get("tools") or []]
+        return fake_openai.ToolCall("bash", {"command": "echo hello", "description": "Say hello"},
+                                    text="Let me run it.") if "bash" in names else fake_openai.Text("title")
+
+    with fake_openai.FakeOpenAI(respond=respond) as endpoint:
+        result = turn(endpoint, "Run `echo hello` in your shell and reply with only what it printed.")
+
+    assert (result.error, result.tool_call_count, result.response) == (None, 1, "hello")
+    assert any("Let me run it." in json.dumps(event) for event in result.trajectory), (
+        f"OpenCode {VERSION} didn't print the model's words before its tool call")
+
+
 @pytest.mark.parametrize("kind", ["midstream", "drop"])
 def test_a_stream_the_endpoint_breaks_is_resumed_in_the_session_with_the_work_before_it(turn, kind):
     with fake_openai.FakeOpenAI(respond=_shell_then_answer) as endpoint:

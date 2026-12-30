@@ -15,6 +15,7 @@ import pytest
 from agent_env.store import LocalRegistryImageStore
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.store import image_conformance
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -31,10 +32,7 @@ def _free_port() -> int:
 def registry_host():
     port = _free_port()
     name = f"imagestore-conf-registry-{uuid.uuid4().hex[:8]}"
-    start = subprocess.run(
-        ["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:5000", REGISTRY_IMAGE],
-        capture_output=True, text=True,
-    )
+    start = docker_cli("run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:5000", REGISTRY_IMAGE)
     if start.returncode != 0:
         pytest.skip(f"could not start local registry:2: {start.stderr.strip()}")
     host = f"localhost:{port}"

@@ -1,0 +1,9 @@
+No single headline (1 of 12 tasks have one): each grade over the tasks that record it; --grade leads with one.
+  grade     tasks      mean   95% CI      pass rate   95% CI
+  correct   12 of 12   0.62   0.48–0.77   0.62        0.48–0.77
+  style     11 of 11   0.70   0.59–0.80   0.36        0.10–0.63
+
+Runs: 24 slots · 24 graded
+Coverage: 12 of 12 tasks graded
+Without a headline:
+  qa-01, qa-02, qa-03, qa-04, qa-05 and 6 more: records a score at each of correct, style; name its headline in headline_verifiers

@@ -156,6 +156,33 @@ def test_a_secret_the_agent_registers_is_redacted_in_every_atif_read_and_kept_in
     assert native_read == [{"type": "say", "text": f"the key is {SECRET}"}]
 
 
+@atif_adapter(native_format=NATIVE, version="2", input_includes_cache=False)
+class Quotes(Adapter):
+    """Refuses every record, quoting it."""
+
+    @native(type="say")
+    def say(self, record: dict[str, Any], turn: Any) -> None:
+        raise ValueError(f"can't take {record['text']!r}")
+
+
+def test_a_stopped_copys_error_quoting_a_secret_leaves_it_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    trajectory = enable(TRAJECTORY_V1, live=True, native=NATIVE, atif=Quotes)
+
+    @a2a_agent(identity=AgentIdentity(name="quotes", description="test", version="1"), extensions=(trajectory,))
+    class Quoting(AgentEnvAgent):
+        async def run(self, request: TaskRequest) -> TaskResult:
+            self.register_secret(SECRET)
+            request.trajectory.append({"type": "say", "text": request.parts[0].text})
+            return TaskResult.text("done")
+
+    with _serving(Quoting()) as client:
+        task_id = _turn(client, f"the key is {SECRET}")
+        refused = client.post("/ext/trajectory", json={"task_id": task_id, "format": FORMAT})
+    assert refused.status_code == 409
+    message = refused.json()["error"]["message"]
+    assert SECRET not in message and f"can't take 'the key is [redacted:{len(SECRET)}]'" in message
+
+
 def _model_key(monkeypatch: pytest.MonkeyPatch, client: Callable[[], TestClient]) -> tuple[TestClient, str]:
     monkeypatch.setenv("LITELLM_API_KEY", "sk-model-key-0123456789")
     return client(), "sk-model-key-0123456789"

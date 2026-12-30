@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import tarfile
 import tempfile
 import time
@@ -60,6 +61,7 @@ from agentenv_protocol.a2a_agent import (
     enable,
     extension,
 )
+from agentenv_protocol.a2a_agent.peer_agents import PEER_MCP_SERVER_NAME
 from agentenv_protocol.transfers import ReadObject, TransferError, Uploaded, download, upload
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -251,6 +253,8 @@ class CodexConfig(AgentConfig):
     max_turns: int | None = None
     # Which of the CLI's own tools it may use. With any selection, the MCP tools agent-env gives it stay.
     builtin_tools: codex_config.CodexTools | None = None
+    # Whether a turn gets the SDK's peer_agents MCP tools, to message the task's other agents.
+    peer_tools: bool = True
     # False: the CLI's own web search is off whatever builtin_tools selects.
     web_tools: bool = True
 
@@ -311,6 +315,26 @@ class _LimitedWriter:
 
     def tell(self):
         return self.written
+
+
+# What Codex keeps of a thread in CODEX_HOME's stores beside its rollout, which a snapshot doesn't carry: a save
+# refuses while any of them holds rows, rather than leave a resumed thread without them. The thread index and its
+# history projection are rebuilt from the rollout, so they aren't among them.
+_UNCARRIED_STORES = {"goals_*.sqlite": ("thread_goals", "thread_goal_continuation_deferrals"),
+                     "memories_*.sqlite": ("stage1_outputs", "jobs"),
+                     "queue_*.sqlite": ("queued_items", "queued_thread_revisions")}
+
+
+def _uncarried_state(codex_home: Path) -> list[str]:
+    """The tables of Codex's stores beside the rollout that hold rows (``_UNCARRIED_STORES``)."""
+    held = []
+    for pattern, tables in _UNCARRIED_STORES.items():
+        for path in sorted(codex_home.glob(pattern)):
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+                present = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                held += [f"{path.name}:{table}" for table in tables if table in present
+                         and db.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]]
+    return held
 
 
 def _build_workspace_archive(path: Path) -> None:
@@ -737,6 +761,10 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                     if event.get("type") == "thread.started" and event.get("thread_id"):
                         self.set_session_ref_for_context(context_id, event["thread_id"])
 
+                # peer_tools False turns the SDK's peer_agents server off for this turn's CLI run alone: config.toml,
+                # which concurrent turns share, keeps its entry, so a turn that wants it can't hand it back to this one.
+                mcp_servers = {name: server for name, server in request.mcp_servers.items()
+                               if cfg.peer_tools or name != PEER_MCP_SERVER_NAME}
                 try:
                     await codex_config.write_mcp_servers(request.mcp_servers)
                     # The catalog read a selection may need counts against the turn's time limit.
@@ -763,8 +791,10 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                             event_callback=_record_event,
                             aux_callback=request.trajectory.aux if _builds_atif(request) else None,
                             max_turns=cfg.max_turns,
-                            mcp_urls=[info["url"] for info in request.mcp_servers.values()],
-                            config_overrides=[*codex_config.role_overrides(request.mcp_servers, cfg.role),
+                            mcp_urls=[info["url"] for info in mcp_servers.values()],
+                            config_overrides=[*codex_config.role_overrides(mcp_servers, cfg.role),
+                                              *codex_config.disabled_server_overrides(
+                                                  request.mcp_servers.keys() - mcp_servers.keys()),
                                               *codex_config.builtin_tools_overrides(
                                                   cfg.builtin_tools, web_tools=cfg.web_tools),
                                               *catalog],
@@ -926,6 +956,10 @@ class CodexAgent(DurableSessionRefs, AgentEnvAgent):
                     status_code=409,
                     detail="another context is mid-turn; retry after it completes",
                 )
+            held = await asyncio.to_thread(_uncarried_state, SESSIONS_DIR.parent)
+            if held:
+                raise HTTPException(status_code=409, detail=(
+                    f"Codex holds state a snapshot doesn't carry ({held}); a resumed thread would go on without it"))
             rollout_path = find_rollout_path(thread_id)
             if rollout_path is None:
                 raise HTTPException(

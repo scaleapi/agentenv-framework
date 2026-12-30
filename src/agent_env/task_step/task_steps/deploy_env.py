@@ -6,7 +6,7 @@ import copy
 import inspect
 import logging
 from collections.abc import Mapping
-from typing import Any, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 from agent_env.config import get_config
 from agent_env.env.gateway import GatewayMode
@@ -14,14 +14,19 @@ from agent_env.env.store import update_env_instance_metadata
 from agent_env.task_step.context import StepContextError, TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.entity.scopes import FieldScope
-from agent_env.task_step.task_step import TaskStep, TaskStepDependency
+from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
 from agent_env.attribution import deploy_attribution
+
+if TYPE_CHECKING:
+    from agent_env.env.env import Env
+    from agent_env.providers.env_providers.shared_box_slot import SharedBoxSlot
 
 logger = logging.getLogger(__name__)
 
 
 class DeployEnvTaskStep(TaskStep):
     type: ClassVar[str] = "deploy_env"
+    step_role = StepRole.ENVIRONMENT
     entity_refs = (
         EntityRef.env("env_id", version_field="env_version"),
         EntityRef.artifact("artifact_id", version_field="artifact_version"),
@@ -50,6 +55,7 @@ class DeployEnvTaskStep(TaskStep):
         artifact_version: Optional[int] = None,
         env_params: Optional[dict] = None,
         child_envs: Optional[dict[str, dict]] = None,
+        require_role_tokens: bool = False,
     ):
         super().__init__(id, version, depends_on=depends_on, fail_task_on_error=fail_task_on_error)
         self.env_id = env_id
@@ -70,6 +76,9 @@ class DeployEnvTaskStep(TaskStep):
         self.env_params = env_params
         # Each child env's deploy options by its name, as a step deploying that env alone would give them.
         self.child_envs = child_envs
+        # Whether the env's gateway serves a role other than the default one only to a request that presents the role's
+        # token, which deploy_agent gives each agent with its role, or the env's control token.
+        self.require_role_tokens = require_role_tokens
 
     def run_state(self, user_overrides: Mapping[str, Any]) -> tuple[str | None, str | None]:
         """The env state type and attached state instance a run with ``user_overrides`` deploys on: each the run's,
@@ -110,6 +119,8 @@ class DeployEnvTaskStep(TaskStep):
         base["env_params"] = self.env_params
         if self.child_envs:
             base["child_envs"] = copy.deepcopy(self.child_envs)  # a bundle export prunes the dict in place
+        if self.require_role_tokens:
+            base["require_role_tokens"] = True
         return base
 
     @classmethod
@@ -131,6 +142,7 @@ class DeployEnvTaskStep(TaskStep):
             metadata=dict(data.get("metadata") or {}),
             env_params=data.get("env_params"),
             child_envs=data.get("child_envs"),
+            require_role_tokens=bool(data.get("require_role_tokens")),
         )
 
     def deploys_env(self) -> Optional[tuple[str, Optional[int]]]:
@@ -152,6 +164,8 @@ class DeployEnvTaskStep(TaskStep):
                 return [f"deploy_env '{self.id}': {env.type} envs take no env_params"]
             if self.child_envs and not _takes(env.deploy, "child_envs"):
                 return [f"deploy_env '{self.id}': {env.type} envs have no child envs"]
+            if self.require_role_tokens and not _takes(env.deploy, "require_role_tokens"):
+                return [f"deploy_env '{self.id}': {env.type} envs take no require_role_tokens"]
             # As stored: run-time overrides aren't known at save. Every run passes an attribution, so the check does too, whatever it
             # will hold.
             refusal = env.deploy_refusal(ttl_seconds=self.ttl_seconds, disk_size_gb=self.disk_size_gb, gateway_mode=self.gateway_mode, cpu=self.cpu,
@@ -163,18 +177,52 @@ class DeployEnvTaskStep(TaskStep):
         return [f"deploy_env '{self.id}': {refusal}"] if refusal else []
 
     def _env_options(self) -> dict:
-        return {name: value for name, value in (("env_params", self.env_params), ("child_envs", self.child_envs)) if value}
+        return {name: value for name, value in (("env_params", self.env_params), ("child_envs", self.child_envs),
+                                                ("require_role_tokens", self.require_role_tokens)) if value}
 
-    async def execute(self, context: TaskStepContext) -> TaskStepContext:
+    def takes_slot(self, context: TaskStepContext) -> bool:
+        """Whether a run with ``context`` can deploy this step into a slot of a shared box (``execute``'s ``slot``). It
+        reads the env and builds and books nothing."""
         from agent_env.env.env import Env
+        from agent_env.store.base import NotFoundError
+
+        if any(d.env_id == self.env_id for d in context.deployed_envs):
+            return False
+        try:
+            env = Env.get(self.env_id, self.run_env_version(context))
+        except (NotFoundError, ValueError):
+            return False
+        return self._slot_refusal(env, context) is None
+
+    def run_sandbox_type(self, user_overrides: Mapping[str, Any]) -> Optional[str]:
+        """The sandbox type a run with ``user_overrides`` deploys on: its ``env_sandbox`` over this step's own."""
+        return user_overrides.get("env_sandbox") or self.sandbox_type
+
+    def _slot_refusal(self, env: Env, context: TaskStepContext) -> Optional[str]:
+        from agent_env.env.envs.multi_env import MultiEnv
+
+        if not isinstance(env, MultiEnv):
+            return f"{env.type} envs can't deploy into a slot of a shared box"
+        user_overrides = context.metadata.get("user_overrides", {})
+        if self.run_state(user_overrides)[1] is not None:
+            return "it attaches to an existing env state instance, and a slot's stack starts a store of its own"
+        return env.slot_refusal(sandbox_type=self.run_sandbox_type(user_overrides), disk_size_gb=self.disk_size_gb)
+
+    async def execute(self, context: TaskStepContext, *, slot: SharedBoxSlot | None = None) -> TaskStepContext:
+        """Deploy the env, into ``slot`` of a shared box when given one, which ``takes_slot`` says a run can. What a
+        caller does when a deploy into a slot fails depends on its error's type (``shared_box_slot``)."""
+        from agent_env.env.env import Env
+        from agent_env.providers.env_providers.shared_box_slot import SlotRefused
 
         existing = next((d for d in context.deployed_envs if d.env_id == self.env_id), None)
         if existing is not None:
             raise StepContextError(f"Env '{self.env_id}' is already deployed")
 
         env = Env.get(self.env_id, self.run_env_version(context))
+        if slot is not None and (refusal := self._slot_refusal(env, context)):
+            raise SlotRefused(f"deploy_env '{self.id}': {refusal}")
         user_overrides = context.metadata.get("user_overrides", {})
-        resolved_sandbox_type = user_overrides.get("env_sandbox") or self.sandbox_type
+        resolved_sandbox_type = self.run_sandbox_type(user_overrides)
         resolved_env_state_type, resolved_env_state_instance_id = self.run_state(user_overrides)
         _ttl_override = user_overrides.get("ttl_seconds")
         resolved_ttl = _ttl_override if _ttl_override is not None else self.ttl_seconds
@@ -208,6 +256,7 @@ class DeployEnvTaskStep(TaskStep):
         model_api_key = user_overrides.get("litellm_api_key")
         if model_api_key and _takes(env.deploy, "litellm_api_key"):
             deploy_kwargs["litellm_api_key"] = get_config().resolve_reference(model_api_key)
+            get_config().refuse_kept_model_key([deploy_kwargs["litellm_api_key"]], f"deploy_env '{self.id}'")
         if self.artifact_id is not None and _takes(env.deploy, "artifact_id"):
             deploy_kwargs["artifact_id"] = self.artifact_id
         if self.artifact_version is not None and _takes(env.deploy, "artifact_version"):
@@ -220,6 +269,12 @@ class DeployEnvTaskStep(TaskStep):
             if not _takes(env.deploy, "child_envs"):
                 raise ValueError(f"deploy_env '{self.id}': {env.type} envs have no child envs")
             deploy_kwargs["child_envs"] = self.child_envs
+        if slot is not None:
+            deploy_kwargs["slot"] = slot
+        if self.require_role_tokens:
+            if not _takes(env.deploy, "require_role_tokens"):
+                raise ValueError(f"deploy_env '{self.id}': {env.type} envs take no require_role_tokens")
+            deploy_kwargs["require_role_tokens"] = True
         deployed_env = await env.deploy(**deploy_kwargs)
         # create_instance runs inside env.deploy(), so an annotation set after it
         # returns has to be persisted explicitly to reach the instance record.

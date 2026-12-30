@@ -1,6 +1,7 @@
 import click
 
 from .create import create
+from .diff import diff
 from .get import get
 from .get_instance import get_instance
 from .lint import lint
@@ -16,6 +17,7 @@ def task():
 
 
 task.add_command(create)
+task.add_command(diff)
 task.add_command(get)
 task.add_command(get_instance)
 task.add_command(lint)

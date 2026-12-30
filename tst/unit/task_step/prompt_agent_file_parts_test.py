@@ -29,8 +29,8 @@ def store(tmp_path):
 def recorded(monkeypatch):
     """The parts the run records of each turn."""
     turns = []
-    monkeypatch.setattr(pa.conversation_store, "add_a2a_task", lambda *a, parts, **kw: turns.append(parts))
-    for fn in ("create_conversation", "complete_a2a_task", "mark_closed", "get_conversation"):
+    monkeypatch.setattr(pa.conversation_store, "add_a2a_task", lambda *a, parts, **kw: turns.append(parts) or {})
+    for fn in ("reopen", "create_conversation", "complete_a2a_task", "mark_closed", "get_conversation"):
         monkeypatch.setattr(pa.conversation_store, fn, lambda *a, **kw: None)
     return turns
 

@@ -344,3 +344,61 @@ def test_a_saved_conversation_holds_no_key_an_api_error_echoed(monkeypatch, tmp_
     saved = a2a_server._read_complete_session_jsonl(transcript).decode()
 
     assert key not in saved and "[redacted]" in saved and saved.startswith(f"{ok}\n")
+
+
+def test_a_loaded_session_keeps_its_task_list_under_the_session_id_the_load_gives_it(tmp_path):
+    state = tmp_path / ".claude"
+    (state / "tasks" / "old-session").mkdir(parents=True)
+    (state / "tasks" / "old-session" / "1.json").write_text('{"subject": "alpha"}')
+    (state / "tasks" / "other-session").mkdir()
+    (state / "todos").mkdir()
+    (state / "todos" / "old-session-agent-old-session.json").write_text("[]")
+    (state / "projects" / "-app" / "old-session" / "subagents").mkdir(parents=True)
+    (state / "projects" / "-app" / "old-session" / "subagents" / "agent-1.jsonl").write_text("{}")
+    (state / "projects" / "-app" / "old-session.jsonl").write_text("{}")
+    transcript = "\n".join(json.dumps({"sessionId": "old-session", "type": t}) for t in ("user", "assistant"))
+
+    assert a2a_server._session_ids(transcript + "\nnot json") == {"old-session"}
+    moved = a2a_server._rename_session_state(state, {"old-session"}, "new-session")
+
+    assert sorted(moved) == ["projects/-app/old-session", "tasks/old-session",
+                             "todos/old-session-agent-old-session.json"]
+    # Its subagents' transcripts move with it; its own transcript stays, as the load writes the new one.
+    assert (state / "projects" / "-app" / "new-session" / "subagents" / "agent-1.jsonl").exists()
+    assert (state / "projects" / "-app" / "old-session.jsonl").exists()
+    assert json.loads((state / "tasks" / "new-session" / "1.json").read_text()) == {"subject": "alpha"}
+    assert (state / "todos" / "new-session-agent-new-session.json").exists()
+    assert not (state / "tasks" / "old-session").exists() and (state / "tasks" / "other-session").is_dir()
+    assert a2a_server._rename_session_state(state, {"../x", ""}, "new-session") == []
+
+
+def test_a_restored_directory_keeps_the_mode_it_was_saved_with(monkeypatch, tmp_path):
+    workspace, state = _snapshot_roots(monkeypatch, tmp_path)
+    (state / "sessions").mkdir(exist_ok=True)
+    (state / "sessions").chmod(0o700)
+    (workspace / "report").chmod(0o750)
+    archive = tmp_path / "workspace.tar.gz"
+
+    a2a_server._build_workspace_archive(archive)
+    a2a_server._restore_workspace_archive(archive)
+
+    assert (state / "sessions").stat().st_mode & 0o777 == 0o700
+    assert (workspace / "report").stat().st_mode & 0o777 == 0o750
+
+
+def test_a_directory_mode_is_only_set_inside_the_folder_the_archive_restores_to(monkeypatch, tmp_path):
+    workspace, state = _snapshot_roots(monkeypatch, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    archive = tmp_path / "workspace.tar.gz"
+    with tarfile.open(archive, mode="w:gz") as tar:
+        # The data filter extracts an absolute name below the folder, so the archive restores; its mode is set there.
+        for name in (".claude", str(outside)):
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = tarfile.DIRTYPE, 0o700
+            tar.addfile(info)
+
+    a2a_server._restore_workspace_archive(archive)
+
+    assert outside.stat().st_mode & 0o777 == 0o755

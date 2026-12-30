@@ -15,6 +15,8 @@ from agent_env.env.envs.service_db import ServiceDBConfig
 from agent_env.env.gateway import AGENT_ENV_GATEWAY_MCP_PORT
 from agent_env.providers import EnvironmentGatewayProvider, MCPServerConfig, WebsiteConfig
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT
+from agent_env.providers.sandbox_providers.deployed import SandboxImage, recording
+from agent_env.providers.sandbox_providers.sandbox import RanImage
 from agent_env.providers.env_state import LocalPostgresStateProvider
 
 
@@ -41,12 +43,12 @@ def _env(compose):
     env._sandbox = MagicMock(mode="vm", load_docker_images=AsyncMock(), host_ips=("127.0.0.1",),
                              host_port=lambda port: port + 1000,
                              exec_script=AsyncMock(side_effect=lambda script, **k: compose + "\n" if script.startswith("cat ") else ""),
-                             exec_with_output=AsyncMock(return_value=(0, "", "")))
+                             exec_with_output=AsyncMock(return_value=(0, "", "")), write_secret_file=AsyncMock())
     return env
 
 
-async def _reload(env):
-    db_image = MagicMock(spec=DockerImageArtifact, image_name="snap:1")
+async def _reload(env, identity=None):
+    db_image = MagicMock(spec=DockerImageArtifact, image_name="snap:1", image_identity=identity)
     snapshot = MagicMock(db_image_artifact_id="snap", db_image_artifact_version=1)
     with patch("agent_env.artifact.Artifact.get", return_value=db_image), \
          patch("agent_env.env.env.Env.get", return_value=MagicMock()) as get, \
@@ -60,9 +62,9 @@ async def _reload(env):
 
 
 def _written(env):
-    (written,) = [argv[2] for argv in map(shlex.split, (call.args[0] for call in env._sandbox.exec_script.await_args_list))
-                  if argv[:1] == ["printf"]]
-    return written
+    (written,) = env._sandbox.write_secret_file.await_args_list
+    assert written.args[1] == DEFAULT_STACK_LAYOUT.compose_file
+    return written.args[0].decode().removesuffix("\n")
 
 
 @pytest.mark.asyncio
@@ -120,16 +122,13 @@ async def test_a_service_whose_name_yaml_reads_as_another_type_is_recreated_by_i
 
 
 @pytest.mark.asyncio
-async def test_the_reload_writes_its_compose_as_one_argument():
+async def test_the_reload_writes_its_compose_over_stdin_on_no_command_line():
     env = _env(_deployed_compose().replace("  slack:\n", "  slack:\n    labels:\n      note: \"$(touch pwned) 'q' `x`\"\n", 1))
 
     await _reload(env)
 
     assert "$(touch pwned) 'q' `x`" in _written(env)
-    scripts = [call.args[0] for call in env._sandbox.exec_script.await_args_list]
-    assert any(argv[:2] == ["printf", "%s\\n"] and argv[3:] == [">", DEFAULT_STACK_LAYOUT.compose_file]
-               for argv in map(shlex.split, scripts))
-    assert not any("<<" in script for script in scripts)
+    assert not any("touch pwned" in call.args[0] for call in env._sandbox.exec_script.await_args_list)
 
 
 def test_a_second_reload_swaps_the_image_again():
@@ -149,3 +148,17 @@ def test_a_compose_file_without_exactly_one_servicedb_image_is_refused(compose, 
 def test_a_snapshot_image_that_would_change_what_the_file_says_is_refused():
     with pytest.raises(ValueError):
         snapshot_compose(_deployed_compose(), "snap:1\n  evil:\n    image: x")
+
+
+@pytest.mark.asyncio
+async def test_the_reload_notes_the_snapshot_image_servicedb_runs_now_for_the_run_with_its_identity():
+    """The deploy noted the image servicedb started from; a run that restores a snapshot ran another."""
+    env = _env(_deployed_compose())
+
+    with recording() as noted:
+        await _reload(env, identity="source:sha256:snap")
+
+    assert ("sudo", *DEFAULT_STACK_LAYOUT.compose_argv, "ps", "-a", "-q", "servicedb") in [
+        c.args for c in env._sandbox.exec_with_output.await_args_list]
+    assert noted.images == [SandboxImage(env._sandbox.sandbox_id, "servicedb",
+                                         RanImage("snap:1", identity="source:sha256:snap"))]

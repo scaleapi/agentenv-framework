@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from agent_env.task_step.context import VerifierNotPassingError
+from agent_env.task_step.context import AgentTurnInfraError, VerifierNotPassingError
 from agent_env.task_step.task_step import StepRole
 
 if TYPE_CHECKING:
@@ -54,8 +54,9 @@ _CAUSE_PATTERNS: tuple[tuple[FailureCause, re.Pattern[str]], ...] = (
     )),
 )
 
-# A failure of one of these types is one the A2A client or the model SDK retries, whatever its message says.
-_TRANSIENT_TYPES = (TimeoutError, ConnectionError, httpx.TransportError)
+# A failure of one of these types is one the A2A client or the model SDK retries, whatever its message says; or, for
+# an agent turn that failed for an infrastructure reason, one its agent says agent-env may retry.
+_TRANSIENT_TYPES = (TimeoutError, ConnectionError, httpx.TransportError, AgentTurnInfraError)
 
 
 def _chain(exc: BaseException) -> Iterator[BaseException]:
@@ -95,6 +96,12 @@ def classify_failure(exc: BaseException) -> FailureCause:
     return FailureCause.UNKNOWN
 
 
+def error_text(error: BaseException) -> str:
+    """``str(error)`` followed by the notes added to it: what a run records of a failure."""
+    notes = getattr(error, "__notes__", ())
+    return "\n".join([str(error), *(str(note) for note in (notes if isinstance(notes, (list, tuple)) else ()))])
+
+
 @dataclass(frozen=True)
 class FailedStep:
     """One ``context.metadata.failed_steps`` entry."""
@@ -119,7 +126,7 @@ class FailedStep:
         return cls(
             step_id=step.id,
             step_type=step.type,
-            error=str(exc),
+            error=error_text(exc),
             error_type=type(exc).__name__,
             started_at_utc=started_at_utc,
             duration_seconds=duration_seconds,

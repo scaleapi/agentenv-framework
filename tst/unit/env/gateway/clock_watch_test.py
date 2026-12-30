@@ -13,7 +13,7 @@ from agent_env.env.gateway import gateway as gw_mod
 from agent_env.env.gateway.clock import Clock
 from agent_env.env.gateway.clock_followers import ClockFollowers
 from agent_env.env.gateway.constants import (CLOCK_FOLLOWERS_ENV, CLOCK_MAX_WAIT_FOLLOWERS_S, CLOCK_WATCH_HOLD_S,
-                                             EXT_CLOCK_URI, GATEWAY_EXTENSIONS)
+                                             CONTROL_TOKEN_HEADER, EXT_CLOCK_URI, GATEWAY_EXTENSIONS)
 from agent_env.env.gateway.entrypoint import parse_named_tokens
 from agent_env.env.gateway.gateway import Gateway
 
@@ -48,17 +48,20 @@ def _client(gw: Gateway) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=gw._asgi_app()), base_url="http://gateway")
 
 
-async def _watch(client, after: str, follower: str | None = None, token: str | None = None) -> httpx.Response:
+async def _watch(client, after: str, follower: str | None = None, token: str | None = None, *,
+                 header_only: bool = False) -> httpx.Response:
+    """A watch carrying ``token`` as its bearer, or with ``header_only`` in CONTROL_TOKEN_HEADER alone, as one reaches
+    the gateway through a front door that takes Authorization off every request (ARP's tunnels)."""
     params = {"after": after, **({"follower": follower} if follower else {})}
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = ({CONTROL_TOKEN_HEADER: token} if header_only else {"Authorization": f"Bearer {token}"}) if token else {}
     return await client.get("/clock/watch", params=params, headers=headers)
 
 
-async def _follow(client, name: str, token: str, *, applies_after_s: float = 0.0):
+async def _follow(client, name: str, token: str, *, applies_after_s: float = 0.0, header_only: bool = False):
     """A computer's follower: each answer shows a version, applied after ``applies_after_s``, and the next watch names it."""
     version = ""
     while True:
-        answer = (await _watch(client, version, name, token)).json()
+        answer = (await _watch(client, version, name, token, header_only=header_only)).json()
         if answer["version"] != version:
             await asyncio.sleep(applies_after_s)
             version = answer["version"]
@@ -209,6 +212,24 @@ async def test_a_computer_acknowledges_with_its_own_token(gateway):
                  child_control_tokens={"desktop": "the-desktops"})
     async with _client(gw) as client:
         follower = asyncio.create_task(_follow(client, "desktop", "the-desktops"))
+        try:
+            await _until_shown(gw, "desktop")
+            answer = await client.put("/clock/set-time", json={"virtual_time": T0, "wait_followers_s": 5})
+        finally:
+            follower.cancel()
+    assert answer.status_code == 200, answer.json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_token", [False, True], ids=["the-gateways-token", "its-own-token"])
+async def test_a_computer_whose_watch_carries_its_token_in_the_header_alone_acknowledges(gateway, own_token):
+    """Behind ARP's tunnel, which takes Authorization off every request, the follower's read token arrives in
+    CONTROL_TOKEN_HEADER alone, and the gateway takes it as the watch's bearer."""
+    token = "the-desktops" if own_token else "the-gateways"
+    gw = gateway({"desktop": token}, control_token="the-gateways",
+                 child_control_tokens={"desktop": "the-desktops"} if own_token else None)
+    async with _client(gw) as client:
+        follower = asyncio.create_task(_follow(client, "desktop", token, header_only=True))
         try:
             await _until_shown(gw, "desktop")
             answer = await client.put("/clock/set-time", json={"virtual_time": T0, "wait_followers_s": 5})

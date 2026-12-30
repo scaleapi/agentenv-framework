@@ -27,8 +27,7 @@ from agent_env.env.envs.website import WebsiteEnv, declared_live
 from agent_env.providers.env_providers.constants import GATEWAY_SERVICE_NAME
 from agent_env.providers.env_providers.env_computer_provider import _reaching
 from agent_env.providers.env_providers.env_gateway_provider import (EnvironmentGatewayProvider, WebsiteConfig,
-                                                                     _frontend_urls, _redact_compose_secrets,
-                                                                     website_config)
+                                                                     _frontend_urls, website_config)
 from agent_env.providers.env_state import LocalPostgresStateProvider
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy
 from agent_env.utils import card_naming
@@ -92,6 +91,14 @@ def test_a_live_website_env_keeps_what_it_is_in_its_record_and_its_env_toml(monk
 def test_a_website_env_refuses_what_a_live_site_cant_be(overrides, problem):
     with pytest.raises(ValueError, match=re.escape(problem)):
         _live(**overrides)
+
+
+@pytest.mark.parametrize("value", [{"private": "tk-m2p9wq"}, ["tk-m2p9wq"]], ids=["table", "list"])
+def test_a_secret_setting_given_as_a_table_or_a_list_is_refused_without_its_value(value):
+    with pytest.raises(ValueError, match=re.escape("settings.token is a secret")) as refused:
+        _live(settings={"token": value})
+
+    assert "m2p9wq" not in str(refused.value)
 
 
 def test_put_reads_live_its_names_allow_hosts_and_secret_settings_from_the_servers_source(tmp_path):
@@ -187,7 +194,6 @@ def test_a_live_site_gets_no_site_route_and_its_settings_resolved_only_in_its_co
     assert json.loads(handed[WEBSITE_SETTINGS_ENV].replace("$$", "$")) == {"token": "ghp_re$$olved${HOME}", "org": "octo"}
     assert "$" not in handed[WEBSITE_SETTINGS_ENV].replace("$$", "")
     assert WEBSITE_SETTINGS_ENV not in dict(item.split("=", 1) for item in services["shop-website-backend"]["environment"])
-    assert "olved" not in _redact_compose_secrets(compose)
     assert (_frontend_urls("https://gw", [website_config(_live())]),
             _frontend_urls("https://gw", [website_config(_live()), website_config(_synthetic())])) == (
         None, {"shop": "https://gw/website/shop/"})

@@ -18,6 +18,7 @@ from .eval import eval
 from .plugin import plugin
 from .run import run
 from .task import task
+from .trajectory import trajectory
 from .up import up
 
 
@@ -85,6 +86,7 @@ cli.add_command(eval)
 cli.add_command(plugin)
 cli.add_command(run)
 cli.add_command(task)
+cli.add_command(trajectory)
 cli.add_command(up)
 
 load_cli_plugins(cli)

@@ -38,7 +38,7 @@ from agent_env.task.store import find_task_instance
 from agent_env.task.interrupts import Interrupts
 from agent_env.task.lint import said
 from agent_env.utils.progress import run_progress
-from agent_env.task.result import RunResult, decide, record_cancelled_run, recorded_scores
+from agent_env.task.result import Decision, RunResult, decide, record_cancelled_run, recorded_scores, unscored
 from agent_env.task.task import Task
 from agent_env.task.teardown import TeardownReport, attempt_epoch, record_teardown, teardown_run
 from agent_env.task.usage.summary import UsageSummary, summarize
@@ -61,16 +61,18 @@ MAX_CONCURRENT_RUNS = 4
 
 
 class Outcome(Enum):
-    PASSED = "passed"  # it has a score, and every score is at least 1
-    BELOW_ONE = "scored below 1"
-    UNSCORED = "unscored"
-    FAILED = "failed"  # the run raised, or a step failed without stopping it
+    PASSED = "passed"  # its headline grade passed
+    BELOW_THRESHOLD = "below threshold"
+    BELOW_ONE = "below threshold"  # BELOW_THRESHOLD's name before result rules 1
+    GRADED = "graded, no single headline"
+    UNSCORED = "unscored"  # no step grades its task
+    FAILED = "failed"  # ungraded: the cause says why
     CANCELLED = "cancelled"  # Ctrl-C or SIGTERM stopped it, or stopped it starting
 
 
 # A run's result as the bundle summary names it.
-_OUTCOMES = {RunResult.PASSED: Outcome.PASSED, RunResult.BELOW_THRESHOLD: Outcome.BELOW_ONE,
-             RunResult.GRADED: Outcome.UNSCORED, RunResult.UNGRADED: Outcome.FAILED,
+_OUTCOMES = {RunResult.PASSED: Outcome.PASSED, RunResult.BELOW_THRESHOLD: Outcome.BELOW_THRESHOLD,
+             RunResult.GRADED: Outcome.GRADED, RunResult.UNGRADED: Outcome.FAILED,
              RunResult.CANCELLED: Outcome.CANCELLED}
 
 
@@ -123,9 +125,19 @@ class TaskRun:
         return summarize(self.usage)
 
     @property
+    def decision(self) -> Decision:
+        """The run's result, its cause and the failures it stands despite, decided as its instance's ``result`` is."""
+        return decide(self.task.steps, self.context, self.error, self.cancelled,
+                      headlines=self.task.headline_verifiers)
+
+    @property
     def outcome(self) -> Outcome:
-        """The run's result, decided as its instance's ``result`` is."""
-        return _OUTCOMES[decide(self.task.steps, self.context, self.error, self.cancelled).result]
+        """The run's result, decided as its instance's ``result`` is: a run of a task no step grades is unscored, not
+        failed."""
+        decision = self.decision
+        if unscored(decision.result, decision.cause):
+            return Outcome.UNSCORED
+        return _OUTCOMES[decision.result]
 
 
 @dataclass(frozen=True)

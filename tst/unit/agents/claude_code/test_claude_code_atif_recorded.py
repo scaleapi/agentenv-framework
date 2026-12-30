@@ -170,10 +170,10 @@ def test_a_recorded_turns_copy_gives_a_judge_the_events_its_native_trajectory_do
 
 
 @pytest.mark.parametrize(("scenario", "turn", "facts", "said"), [
-    ("compacted", 1, {"written_by": "assistant", "trigger": "manual", "tokens_before": 28634, "tokens_after": 2839},
-     "it was set off on request, such as by a command (manual); the history went from 28,634 tokens to 2,839"),
-    ("autocompacted", 0, {"written_by": "assistant", "trigger": "auto", "tokens_before": 58741, "tokens_after": 32484},
-     "the harness set it off on its own (auto); the history went from 58,741 tokens to 32,484")])
+    ("compacted", 1, {"written_by": "assistant", "trigger": "manual", "tokens_before": 30005, "tokens_after": 2951},
+     "it was set off on request, such as by a command (manual); the history went from 30,005 tokens to 2,951"),
+    ("autocompacted", 0, {"written_by": "assistant", "trigger": "auto", "tokens_before": 82193, "tokens_after": 54579},
+     "the harness set it off on its own (auto); the history went from 82,193 tokens to 54,579")])
 def test_a_recorded_compaction_reaches_a_judge_as_one_note_with_its_facts_natively_and_from_its_copy(scenario, turn,
                                                                                                      facts, said):
     """/compact between turns, and an auto-compaction partway through one as the history filled."""

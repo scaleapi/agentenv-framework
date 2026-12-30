@@ -36,7 +36,8 @@ def run_validation(agent: A2AAgent, litellm_api_key: str | None = None) -> dict:
               help="Sandbox backend(s): a built-in or a [sandbox.providers] name from .agentenv/config.toml; "
                    "comma-separated for a fallback chain. Defaults to [sandbox].agent_default when omitted.")
 def validate(agent_id: str, agent_version: int | None, litellm_api_key: str | None, sandbox: str):
-    """Deploy an A2A agent, validate its agent card and MCP extension."""
+    """Deploy an A2A agent, validate its agent card and MCP extension, and, when its card lists atif/1, the copies
+    it serves; it exits 1 when the MCP check or that gate fails."""
     from agent_env.providers import build_sandbox_provider, set_agent_sandbox_provider
 
     if sandbox:
@@ -60,4 +61,8 @@ def validate(agent_id: str, agent_version: int | None, litellm_api_key: str | No
         sys.exit(1)
 
     if not verifications.get("a2a_agent_mcp", {}).get("passed", False):
+        sys.exit(1)
+    atif = verifications.get("a2a_atif")
+    if atif is not None and not atif["passed"]:
+        click.echo(click.style(f"atif/1 gate failed: {'; '.join(atif['problems'])}", fg="red"), err=True)
         sys.exit(1)

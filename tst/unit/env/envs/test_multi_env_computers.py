@@ -297,7 +297,8 @@ def gateway(monkeypatch, local_stores):
             raise made.fails
         return DeployedGatewayEnv(env_id=env.id, env_version=env.version, gateway_url=GATEWAY, sandbox_id="gw",
                                   sandbox_type="modal_vm", sandbox_ids={"gateway_server": "gw"},
-                                  environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}", mcp_url=f"{GATEWAY}/mcp")
+                                  environment_card_url=f"{GATEWAY}{WELL_KNOWN_PATH}", mcp_url=f"{GATEWAY}/mcp",
+                                  require_role_tokens=bool(options.get("require_role_tokens")))
 
     async def close(self):
         made.log.append(("close", "gateway"))
@@ -690,6 +691,20 @@ async def test_a_computer_routing_sites_boots_held_and_routes_the_multi_envs_web
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("require_role_tokens", [True, False])
+async def test_a_computer_presents_its_token_to_the_sites_of_a_gateway_that_requires_role_tokens(
+        gateway, providers, routes, require_role_tokens):
+    desktop = FakeComputer("desktop")
+    desktop.route_sites = AsyncMock()
+
+    await _multi(desktop, websites=["shop"]).deploy(child_envs={"desktop": {"env_params": {"site_routing": True}}},
+                                                    require_role_tokens=require_role_tokens)
+
+    [site] = desktop.route_sites.await_args.args[0]
+    assert site.get("presents_token", False) is require_role_tokens
+
+
+@pytest.mark.asyncio
 async def test_a_routing_computers_start_tabs_are_checked_against_the_names_its_sites_cards_declare_before_it_routes(
         gateway, providers, monkeypatch):
     monkeypatch.setattr(_multi_computers.sites, "deployed_sites", AsyncMock(return_value=[
@@ -763,10 +778,10 @@ def _site(name: str, live: bool = False) -> MagicMock:
                      allow_hosts=[f"api.{name}.test"] if live else [])
 
 
-def _browsing(*computers, browser_envs=None, websites=("shop",), live=()) -> MultiEnv:
+def _browsing(*computers, browser_envs=None, websites=("shop",), live=(), topology=None) -> MultiEnv:
     return MultiEnv(id="office", version=1, mcp_server_envs=[],
                     website_envs=[*(_site(name) for name in websites), *(_site(name, live=True) for name in live)],
-                    computer_envs=list(computers), browser_envs=browser_envs)
+                    computer_envs=list(computers), browser_envs=browser_envs, topology=topology)
 
 
 @pytest.fixture
@@ -779,6 +794,12 @@ def routes(monkeypatch):
 
 
 # --- its website browser: the field ---
+
+def test_a_topology_cant_place_a_browser_computer_which_runs_on_a_sandbox_of_its_own():
+    with pytest.raises(ValueError, match="@browser names the website browser, which runs on a sandbox of its own"):
+        _browsing(browser_envs=[FakeBrowser()], topology={"segments": {"sites": ["@browser", "@sites"]}})
+    assert _browsing(browser_envs=[_playwright()], topology={"segments": {"sites": ["@browser", "@sites"]}}).topology
+
 
 def test_browser_envs_is_written_only_when_set_and_none_and_empty_read_back_as_they_were():
     chromium = FakeBrowser()
@@ -864,7 +885,7 @@ def test_without_a_run_override_a_multi_env_with_websites_gets_the_configs_defau
 def test_a_runs_browser_the_store_doesnt_hold_yet_is_left_for_the_gateway_to_look_up(local_stores):
     office = _browsing()
     assert office.website_browser() == WebsiteBrowser(runs=True)
-    assert env_gateway_provider._gateway_topology(office).website_browser is env_gateway_provider._THE_RUNS
+    assert env_gateway_provider._fronted(office).website_browser is env_gateway_provider._THE_RUNS
 
 
 @pytest.mark.parametrize("browser_envs, runs, expected", [
@@ -881,7 +902,7 @@ def test_the_gateway_runs_an_mcp_server_browser_and_leaves_a_browser_computer_to
     office = _browsing(browser_envs=named)
     with patch("agent_env.env.env.Env.get", return_value=runs()), \
             patch.object(env_gateway_provider, "website_config", return_value=MagicMock()):
-        browser = env_gateway_provider._gateway_topology(office).website_browser
+        browser = env_gateway_provider._fronted(office).website_browser
     assert getattr(browser, "id", None) == expected
 
 
@@ -898,7 +919,7 @@ def test_the_gateway_lists_the_sites_by_name_only_for_a_browser_computer(browser
     office = _browsing(browser_envs=named)
     with patch("agent_env.env.env.Env.get", return_value=runs()), \
             patch.object(env_gateway_provider, "website_config", return_value=MagicMock()) as config:
-        env_gateway_provider._gateway_topology(office)
+        env_gateway_provider._fronted(office)
     assert config.call_args_list and {call.kwargs["listed_by_name"] for call in config.call_args_list} == {by_name}
 
 
@@ -912,8 +933,18 @@ def test_a_lone_website_with_a_browser_computer_as_the_runs_browser_is_refused_n
 def test_a_browser_mcp_server_joins_the_gateways_mcp_servers_on_the_sites_network():
     servers, images = env_gateway_provider._with_browser([], [], _playwright())
     assert servers == [MCPServerConfig(image="registry.example/playwright-image:v1", environment_name="playwright-mcp",
-                                       networks=(env_gateway_provider._SITES_NETWORK,))]
+                                       website_browser=True)]
     assert [image.id for image in images] == ["playwright-image"]
+
+
+def test_a_browser_mcp_server_keeps_its_settings_among_the_gateways_mcp_servers():
+    settings = {"BROWSER_TOKEN": "secret:browser-token", "BROWSER_HEADLESS": True}
+    browser = MCPServerEnv("playwright-mcp", 1, docker_image_artifact=_image("playwright-image"),
+                           environment_name="playwright-mcp", settings=settings, secret_settings=["BROWSER_TOKEN"])
+
+    [server], _ = env_gateway_provider._with_browser([], [], browser)
+
+    assert (server.settings, server.secret_settings) == (settings, ("BROWSER_TOKEN",))
 
 
 @pytest.mark.asyncio
@@ -978,7 +1009,7 @@ async def test_no_browser_deploys_no_child_and_gives_the_gateway_none(gateway, p
     office = _browsing(browser_envs=[])
     await office.deploy()
     assert gateway.options[0]["children"] is None
-    assert env_gateway_provider._gateway_topology(_browsing(browser_envs=[], websites=())).website_browser is None
+    assert env_gateway_provider._fronted(_browsing(browser_envs=[], websites=())).website_browser is None
 
 
 def test_a_browser_computers_entry_is_checked_as_any_computers_and_an_mcp_server_browsers_is_refused(providers):

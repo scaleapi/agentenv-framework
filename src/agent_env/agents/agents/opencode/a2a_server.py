@@ -140,6 +140,8 @@ class OpenCodeConfig(AgentConfig):
     # The output tokens, reasoning included, one model request may produce; None asks what the model's own harness
     # would (opencode_api).
     max_output_tokens: int | None = Field(default=None, gt=0)
+    # The window the CLI auto-compacts a session against; None leaves auto-compaction off (opencode_bridge).
+    context_window: int | None = Field(default=None, gt=0)
     system_prompt: str | None = None
     output_format: dict[str, Any] | None = None
     project_id: str | None = None
@@ -386,6 +388,7 @@ class OpenCodeAgent(DurableSessionRefs, AgentEnvAgent):
                         api=request.config.api,
                         effort=request.config.effort,
                         max_output_tokens=request.config.max_output_tokens,
+                        context_window=request.config.context_window,
                         mcp_servers=dict(request.mcp_servers),
                         system_prompt=request.config.system_prompt,
                         output_format=request.config.output_format,

@@ -11,10 +11,8 @@ import {
   workflowIdOf,
   type RunOptions,
 } from '../lib/task-runner-run';
-import {
-  isRubricsVerifierStep,
-  selectFinalScore,
-} from '../lib/verifier-classification';
+import { isRubricsVerifierStep } from '../lib/verifier-classification';
+import { resultColorClass, resultLineOf } from '../lib/result-line';
 import { BACKEND_URL, apiFetch } from './shared';
 import { StepsPipeline } from './steps-pipeline';
 import { TaskInstanceViewer, type TaskStepRef } from './task-instance-viewer';
@@ -26,6 +24,9 @@ type Phase =
   | 'completed'
   | 'failed'
   | 'error';
+
+// How often the page reads the task's runs while one is live, and how long after they all end it reads once more.
+const POLL_MS = 5000;
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
@@ -39,16 +40,6 @@ function formatDuration(seconds: number | null | undefined): string {
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
   return `${h}h ${m}m`;
-}
-
-function getInstanceScore(inst: Record<string, unknown>): number | null {
-  if (inst.status !== 'completed') return null;
-  const context = inst.context as Record<string, unknown> | null;
-  if (!context) return null;
-  const metadata = context.metadata as Record<string, unknown> | undefined;
-  return selectFinalScore(
-    metadata?.verifications as Record<string, unknown> | undefined,
-  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -145,9 +136,16 @@ export function TaskRunnerPage({
     if (!shouldPoll(resolvedTaskId, phase, allInstancesTerminal, pendingRun))
       return;
     pollInstances();
-    const interval = setInterval(pollInstances, 5000);
+    const interval = setInterval(pollInstances, POLL_MS);
     return () => clearInterval(interval);
   }, [resolvedTaskId, phase, pollInstances, allInstancesTerminal, pendingRun]);
+
+  // One more poll once every run is terminal: a run's stored result lands a moment after its status does.
+  useEffect(() => {
+    if (!allInstancesTerminal || pendingRun) return;
+    const last = setTimeout(pollInstances, POLL_MS);
+    return () => clearTimeout(last);
+  }, [allInstancesTerminal, pendingRun, pollInstances]);
 
   /* --- run task --- */
   const buildRunBody = useCallback(
@@ -381,7 +379,7 @@ export function TaskRunnerPage({
           <div className="flex gap-2 mb-4 overflow-x-auto pb-3">
             {instances.map(inst => {
               const id = String(inst.instance_id);
-              const score = getInstanceScore(inst);
+              const resultLine = resultLineOf(inst);
               const status = String(inst.status ?? 'unknown');
               // `provisioning` is the pre-worker window (env still deploying); treat it as in-progress like `running`.
               const isActive =
@@ -398,10 +396,10 @@ export function TaskRunnerPage({
                   }`}
                 >
                   <div className="flex items-center gap-1.5">
-                    {status === 'completed' && score != null && score >= 1 ? (
+                    {resultLine?.result === 'passed' ? (
                       <CheckCircle2 size={14} className="text-green-500" />
-                    ) : status === 'completed' && score != null ? (
-                      <XCircle size={14} className="text-red-500" />
+                    ) : resultLine ? (
+                      <XCircle size={14} className={resultColorClass(resultLine)} />
                     ) : status === 'completed' ? (
                       <CheckCircle2 size={14} className="text-gray-400" />
                     ) : status === 'failed' || status === 'cancelled' ? (
@@ -437,15 +435,12 @@ export function TaskRunnerPage({
                         steps
                       </span>
                     )}
-                  {score != null && (
+                  {resultLine && (
                     <span
-                      className={`text-[11px] font-semibold px-1.5 py-0.5 rounded w-fit ${
-                        score >= 1
-                          ? 'bg-green-500/10 text-green-500'
-                          : 'bg-red-500/10 text-red-500'
-                      }`}
+                      className={`text-[11px] font-semibold truncate ${resultColorClass(resultLine)}`}
+                      title={resultLine.text}
                     >
-                      {Math.round(score * 100)}%
+                      {resultLine.text}
                     </span>
                   )}
                   <span className="text-[11px] text-[var(--muted-foreground)]">

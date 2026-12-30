@@ -185,15 +185,17 @@ def test_an_agent_overridden_without_a_version_is_pinned_as_its_step_reads_it(lo
     _agent("other")
     _agent("other")
     _agent("run-wide")
+    _agent("run-wide")
     step = step_type(id="agent", version=None, a2a_agent_id="solver", a2a_agent_version=1,
                      **({"env_ids": []} if step_type is DeployAgentTaskStep else {"sandbox_name": "box"}))
     task = _task("t", step)
 
     assert _pins(task, {"step_params": {"agent": {"a2a_agent_id": "other"}}}).pins == {"agent": {"other": 2}}
-    run_wide = _pins(task, {"a2a_agent_id": "run-wide"})  # the run-wide id keeps the step's version, as the step reads it
+    assert _pins(task, {"a2a_agent_id": "run-wide"}).pins == {"agent": {"run-wide": 2}}  # another agent never takes the step's pin
+    run_wide = _pins(task, {"a2a_agent_id": "run-wide", "a2a_agent_version": 1})
     assert run_wide.pins == {} and run_wide.reads[0] == LockedRead("agent", "run-wide", 1)
     step.a2a_agent_version = None
-    assert _pins(task, {"a2a_agent_id": "run-wide"}).pins == {"agent": {"run-wide": 1}}
+    assert _pins(task, {"a2a_agent_id": "run-wide"}).pins == {"agent": {"run-wide": 2}}
 
 
 def test_a_run_wide_agent_version_is_read_as_given_and_not_pinned(local_stores):

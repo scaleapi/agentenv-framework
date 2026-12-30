@@ -46,7 +46,12 @@
    "llm_call_count": 0,
    "extra": {
     "agentenv": {
-     "state": "failed"
+     "state": "failed",
+     "error": {
+      "kind": "agent_error",
+      "message": "timeout",
+      "code": "browser_use.timeout"
+     }
     }
    }
   }

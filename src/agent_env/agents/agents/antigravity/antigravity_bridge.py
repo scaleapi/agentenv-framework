@@ -78,9 +78,10 @@ _MCP_TIMEOUT_S = 60.0
 _MCP_SSE_READ_TIMEOUT_S = 300.0
 # A model call the endpoint answers with a transient error is retried by the SDK itself: six times, from 5 s, doubling.
 _API_RETRY = agt.ModelAPIRetryConfig(max_retries=6, initial_sleep_duration_ms=5000, exponential_multiplier=2.0)
-# The reasoning efforts chat completions takes, and how agent-env's higher ones map onto them.
+# The reasoning efforts chat completions takes, and how agent-env's `max` maps onto them. `xhigh` goes as itself, and
+# `max` as `xhigh`, the highest effort chat completions takes: Gemini 4 reasons well past `high` at it.
 _EFFORTS = {"none": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high",
-            "xhigh": "high", "max": "high"}
+            "xhigh": "xhigh", "max": "xhigh"}
 
 # The SDK's own tools, by the names a task selects them with. `ask_question` is off on every turn, so a headless run
 # never waits for a human, and so is `generate_image`, which calls Google with an OAuth credential no run has.

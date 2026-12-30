@@ -21,7 +21,7 @@ Sessions live in `~/.pi-a2a/sessions` and skills in `~/.pi-a2a/skills/<name>`.
 
 | Extension | Implementation |
 |---|---|
-| `agent-config/v1` | `PiConfig`: `model`, `effort` (pi thinking level), `system_prompt`, `append_system_prompt`, `tools`, `context_window`, `max_tokens`, `model_params`, `timeout_seconds`, `web_tools` (pi's tools have no web search or fetch, so `false` changes nothing) |
+| `agent-config/v1` | `PiConfig`: `model`, `effort` (pi thinking level), `system_prompt`, `append_system_prompt`, `tools`, `context_window` (prompt_agent's field of that name: the window pi auto-compacts against; 200,000 by default), `max_tokens`, `model_params`, `timeout_seconds`, `web_tools` (pi's tools have no web search or fetch, so `false` changes nothing) |
 | `mcp-config/v1` | SDK default; written to `mcp.json` per task |
 | `skill-config/v1` | inline and bundle skills installed as `SKILL.md` directories, passed with `--skill` |
 | `trajectory/v1` | the task's pi JSON events, appended as pi prints them and readable while the task runs, with `message_update` / `tool_execution_update` deltas dropped (format `pi-json-events/v1`); and `atif/1` when a run prescribes it, built from them by `pi_atif.py` (see below) |

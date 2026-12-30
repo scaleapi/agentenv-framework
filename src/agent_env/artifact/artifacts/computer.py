@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from agent_env.bundle.authoring import AuthoringContext
     from agent_env.entity.export import ExportContext
 
-FORMS = ("container", "disk", "vm_bundle")
+FORMS = ("container", "disk", "vm_bundle", "emulator")
 #: A VM bundle's image that is already on the host that boots it, by its name there, as composing leaves one.
 LOCAL_IMAGE_PREFIX = "local:"
 #: The file a disk form's image holds, as KubeVirt's containerDisk has it, owned by the uid its QEMU runs as.
@@ -90,12 +90,26 @@ class WindowsOS(BaseModel):
     build: str | None = None
 
 
+class AndroidOS(BaseModel):
+    """An Android base: its release's major (``13``), its API level (``33``), and its display server, SurfaceFlinger."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["android"] = "android"
+    version: str = Field(pattern=r"^[0-9]+$", description="The Android release's major: 13")
+    api: int = Field(ge=1, description="The API level: 33")
+    display: Literal["surfaceflinger"] = "surfaceflinger"
+    build: str | None = None
+
+
 #: The OS types a computer is, by ``os.type``.
-OS_TYPES: dict[str, type[BaseModel]] = {"linux": LinuxOS, "macos": MacOS, "windows": WindowsOS}
+OS_TYPES: dict[str, type[BaseModel]] = {"linux": LinuxOS, "macos": MacOS, "windows": WindowsOS, "android": AndroidOS}
 #: The forms each platform's computers have, by platform key, a distribution's replacing its OS type's: a Linux computer
 #: is a container and may be a disk too, an Omarchy one a disk alone, as Hyprland needs a GPU a container doesn't get, a
-#: macOS one a VM bundle alone, a Windows one a disk alone. The first is the one every computer of it has.
-OS_FORMS = {"linux": ("container", "disk"), "linux/omarchy": ("disk",), "macos": ("vm_bundle",), "windows": ("disk",)}
+#: macOS one a VM bundle alone, a Windows one a disk alone, an Android one an emulator alone. The first is the one every
+#: computer of it has.
+OS_FORMS = {"linux": ("container", "disk"), "linux/omarchy": ("disk",), "macos": ("vm_bundle",), "windows": ("disk",),
+            "android": ("emulator",)}
 #: The init that starts a disk's programs on each platform with a disk form, by platform key: on Linux the boot recipe's
 #: supervisord, on Omarchy systemd's user units in its graphical session, on Windows agentenv-session.
 DISK_INITS = {"linux": "supervisord", "linux/omarchy": "systemd", "windows": "agentenv-session"}
@@ -180,6 +194,41 @@ class DiskForm(BaseModel):
     min_disk_gb: int = Field(ge=1, description="Its virtual size, which a deploy's disk is at least")
 
 
+class SdkPin(BaseModel):
+    """A package of Google's Android SDK, fetched by ``url``, checked by ``sha256``, from Google's ``channel``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(pattern=r"^https://dl\.google\.com/\S+$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    channel: Literal["stable"] = "stable"
+
+
+class EmulatorSdk(BaseModel):
+    """The three SDK packages an emulator computer is composed from."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    emulator: SdkPin
+    system_image: SdkPin
+    platform_tools: SdkPin
+
+
+class EmulatorForm(BaseModel):
+    """The computer as an Android Emulator device the launcher runs, with its driver beside it: the device profile, the
+    GPU mode, whether a snapshot is composed into the image, the free disk a deploy needs for the emulator's overlays,
+    and the SDK packages it's composed from."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    device: str = Field(pattern=r"^[a-z0-9_]+$", description="The AVD hardware profile: pixel_6")
+    gpu: Literal["swiftshader_indirect"] = Field(description="The emulator's -gpu mode: software rendering, the one "
+                                                 "tested on hosts with no GPU")
+    snapshot: bool
+    min_free_gb: int = Field(ge=1, description="The free disk a deploy needs for the emulator's overlays")
+    sdk: EmulatorSdk
+
+
 class VmBundleForm(BaseModel):
     """The computer as a VM bundle: a whole saved virtual machine, its disk, NVRAM and hardware identity, that a
     hypervisor restores as it was saved, in Lume's ``format``. ``image`` is a registry reference pinned by digest, which
@@ -216,6 +265,7 @@ class Forms(BaseModel):
     container: ContainerForm | None = None
     disk: DiskForm | None = None
     vm_bundle: VmBundleForm | None = None
+    emulator: EmulatorForm | None = None
 
     @model_serializer(mode="wrap")
     def _without_absent_forms(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -246,7 +296,7 @@ class ComputerArtifact(Artifact):
     type: Literal["computer"] = "computer"
     description: str = Field(default="", description="What the computer is")
     arch: list[Literal["amd64", "arm64"]] = Field(min_length=1, description="The architectures every form runs on")
-    os: Annotated[LinuxOS | MacOS | WindowsOS, Field(discriminator="type")]
+    os: Annotated[LinuxOS | MacOS | WindowsOS | AndroidOS, Field(discriminator="type")]
     session: Session
     forms: Forms
     config: dict[str, Setting] = Field(default_factory=dict, description="Its settings, by name")
@@ -276,6 +326,8 @@ class ComputerArtifact(Artifact):
             raise ValueError(f"arch: a macOS VM bundle runs on Apple silicon, arm64 alone, not {self.arch}")
         if self.os.type == "windows" and self.arch != ["amd64"]:
             raise ValueError(f"arch: a Windows computer is amd64 alone, not {self.arch}")
+        if self.os.type == "android" and self.arch != ["amd64"]:
+            raise ValueError(f"arch: an Android computer runs Google's x86_64 system image, amd64 alone, not {self.arch}")
         disk = self.forms.disk
         if disk is not None and disk.init != (init := entry_for(DISK_INITS, platform)):
             raise ValueError(f"forms.disk.init: a {platform if platform in DISK_INITS else self.os.type} disk's init is "
@@ -332,6 +384,9 @@ class ComputerArtifact(Artifact):
                                    if inspect else _unread(computer.arch, "inspection was skipped"))
         if computer.forms.vm_bundle is not None:
             checks["vm_bundle"] = _unread(computer.arch, "a VM bundle is read by the host that boots it")
+        if computer.forms.emulator is not None:
+            checks["emulator"] = _unread(computer.arch, "it's composed from Google's SDK packages, each checked by its "
+                                         "sha256 when fetched")
         if disk is not None and disk.image is None:
             checks["disk"] = _unread(computer.arch, "it's installed from Microsoft's media when composed"
                                      if computer.os.type == "windows" else

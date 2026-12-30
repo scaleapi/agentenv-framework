@@ -74,7 +74,7 @@ class AtifCopy:
     def __init__(self, adapter: type[Adapter], context_id: str, *,
                  scrub: Callable[[Any], Any] = lambda served: served,
                  media: Callable[[str, bytes], None] | None = None) -> None:
-        self._run = AdapterRun(adapter, media=media, trajectory_id=uuid.uuid4().hex)
+        self._run = AdapterRun(adapter, media=media, trajectory_id=uuid.uuid4().hex, compare_as=scrub)
         self._adapter = adapter.__name__
         self._context_id = context_id
         self._scrub = scrub
@@ -245,7 +245,7 @@ class AtifCopy:
             raise AgentEnvError(
                 "atif_unavailable",
                 f"the {FORMAT} copy of context {self._context_id!r} stopped at an error in its adapter "
-                f"{self._adapter}: {self._failed}; its native trajectory is unaffected",
+                f"{self._adapter}: {self._scrub(self._failed)}; its native trajectory is unaffected",
                 status=UNAVAILABLE_STATUS,
             )
 

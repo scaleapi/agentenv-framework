@@ -1,0 +1,134 @@
+{
+ "plan": [
+  {
+   "task_id": "fix-flaky-test",
+   "task_version": 3,
+   "grades": {
+    "tests": true
+   },
+   "headline_verifiers": null
+  }
+ ],
+ "runs": [
+  {
+   "task_id": "fix-flaky-test",
+   "task_version": 3,
+   "state": "graded",
+   "grades": {
+    "tests": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": true,
+   "agent_failed": false,
+   "replica": 0,
+   "run_id": "run-fix-flaky-test-0",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "fix-flaky-test",
+   "task_version": 3,
+   "state": "graded",
+   "grades": {
+    "tests": {
+     "status": "graded",
+     "score": 0.8,
+     "passed": false,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": false,
+   "agent_failed": false,
+   "replica": 1,
+   "run_id": "run-fix-flaky-test-1",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "fix-flaky-test",
+   "task_version": 3,
+   "state": "graded",
+   "grades": {
+    "tests": {
+     "status": "graded",
+     "score": 1.0,
+     "passed": true,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": true,
+   "agent_failed": false,
+   "replica": 2,
+   "run_id": "run-fix-flaky-test-2",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "fix-flaky-test",
+   "task_version": 3,
+   "state": "graded",
+   "grades": {
+    "tests": {
+     "status": "graded",
+     "score": 0.6,
+     "passed": false,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": false,
+   "agent_failed": false,
+   "replica": 3,
+   "run_id": "run-fix-flaky-test-3",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  },
+  {
+   "task_id": "fix-flaky-test",
+   "task_version": 3,
+   "state": "graded",
+   "grades": {
+    "tests": {
+     "status": "graded",
+     "score": 0.9,
+     "passed": false,
+     "min_passing_score": 1.0
+    }
+   },
+   "cause": null,
+   "passed": false,
+   "agent_failed": false,
+   "replica": 4,
+   "run_id": "run-fix-flaky-test-4",
+   "agent": "pi",
+   "models": {
+    "solver": "claude-opus-5-5",
+    "judge": "claude-sonnet-5-5"
+   }
+  }
+ ],
+ "options": {
+  "grade": null,
+  "min_passing_score": null,
+  "view": false
+ }
+}

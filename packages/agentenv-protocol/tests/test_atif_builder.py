@@ -21,6 +21,7 @@ from agentenv_protocol.atif import (
     is_prefix,
     native,
     profile_of,
+    reasoning_blocks,
     ServedTurn,
     replay,
     timestamp,
@@ -238,19 +239,16 @@ def test_reasoning_blocks_keep_their_boundaries_signatures_and_ciphertext():
 
     run = AdapterRun(Thinker)
     run.start_task(CTX)
-    for r in [{"vis": "raw", "text": "first", "sig": "S1"}, {"vis": "omitted", "sig": "S2"},
+    for r in [{"vis": "raw", "text": "first\n\nmore", "sig": "S1"}, {"vis": "omitted", "sig": "S2"},
               {"vis": "redacted", "data": "Q0lQSEVS"}, {"vis": "summary", "text": "second"}]:
         run.native({"type": "think", **r})
     run.end_task()
     step = run.document()["steps"][1]
     blocks = profile_of(step)["reasoning"]
-    assert step["reasoning_content"] == "first\n\nsecond"
-    assert [b["chars"] for b in blocks] == [5, 0, 0, 6] and blocks[2]["data"] == "Q0lQSEVS"
-    text, pieces = step["reasoning_content"], []
-    for block in blocks:
-        pieces.append(text[:block["chars"]])
-        text = text[block["chars"] + 2:] if block["chars"] else text
-    assert pieces == ["first", "", "", "second"]
+    assert step["reasoning_content"] == "first\n\nmore\n\nsecond"
+    assert [b["chars"] for b in blocks] == [11, 0, 0, 6] and blocks[2]["data"] == "Q0lQSEVS"
+    assert reasoning_blocks(step) == list(zip(blocks, ["first\n\nmore", "", "", "second"], strict=True))
+    assert reasoning_blocks({"reasoning_content": "loose"}) == []
 
 
 def test_media_go_to_the_sink_once_and_types_atif_lacks_become_notes():

@@ -111,3 +111,21 @@ def test_the_cli_says_why_the_env_couldnt_be_written(monkeypatch, local_stores, 
     result = CliRunner().invoke(cli, ["a2a-agent", "validate", "--id", "mine"])
 
     assert result.exit_code == 1 and "Error: tasks/smoke.json: no docker here" in result.output
+
+
+@pytest.mark.parametrize("verifications, exit_code", [
+    ({"a2a_agent_mcp": {"passed": True}}, 0),
+    ({"a2a_agent_mcp": {"passed": True}, "a2a_atif": {"passed": True, "problems": []}}, 0),
+    ({"a2a_agent_mcp": {"passed": True}, "a2a_atif": {"passed": False, "problems": ["turn 1's copy is invalid"]}}, 1),
+])
+def test_the_cli_fails_an_agent_whose_atif_copies_fail_the_gate(monkeypatch, local_stores, cli_routing, verifications,
+                                                                 exit_code):
+    image = get_artifact_store().put_document(DockerImageArtifact(
+        id="agent-image", description="d", image_name="ghcr.io/acme/agent:1", tar_gz_s3_url="s3://b/x"))
+    A2AAgent.put(id="mine", docker_image_artifact=image)
+    monkeypatch.setattr(validate_module, "run_validation", lambda agent, litellm_api_key=None: verifications)
+
+    result = CliRunner().invoke(cli, ["a2a-agent", "validate", "--id", "mine"])
+
+    assert result.exit_code == exit_code, result.output
+    assert ("atif/1 gate failed: turn 1's copy is invalid" in result.output) == bool(exit_code)

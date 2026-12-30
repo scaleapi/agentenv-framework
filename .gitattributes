@@ -1,0 +1,2 @@
+# grpcio-tools writes these from the emulator's proto; GitHub folds them in a diff.
+packages/agentenv-protocol/src/agentenv_protocol/computer/_emulator/*_pb2* linguist-generated=true

@@ -92,6 +92,37 @@ def test_an_mcp_server_folder_is_written_over_the_image_built_from_it_named_by_i
     assert Env.get(f"{ROOT}/crm").docker_image_artifact.version == 2
 
 
+def test_an_mcp_server_folder_keeps_its_env_tomls_settings_as_references(bundle_dir, builds):
+    _bundle(bundle_dir, {**_mcp("crm"), "envs/crm/env.toml": 'secret_settings = ["CRM_API_KEY"]\n\n[settings]\n'
+                                                             'CRM_API_KEY = "secret:crm-api-key"\nCRM_PAGE_SIZE = 50\n'},
+            "crm")
+
+    _run(bundle_dir)
+
+    env = Env.get(f"{ROOT}/crm")
+    assert (env.settings, env.secret_settings) == (
+        {"CRM_API_KEY": "secret:crm-api-key", "CRM_PAGE_SIZE": 50}, ["CRM_API_KEY"])
+
+
+@pytest.mark.parametrize("files, problem", [
+    ({**_mcp("x"), "envs/x/env.toml": 'secret_settings = ["X_KEY"]\n\n[settings]\nX_KEY = "tk-m2p9wq"\n'},
+     "envs/x: env.toml: settings.X_KEY is a secret, so it's a secret:KEY or env:NAME reference with no ?default, "
+     "never its value"),
+    ({**_mcp("x"), "envs/x/env.toml": 'settings = "tk-m2p9wq"\n'},
+     "envs/x: env.toml: settings is a table of a setting's value by its name, not a str"),
+    ({**_mcp("x"), "envs/x/env.toml": 'secret_settings = "tk-m2p9wq"\n'},
+     "envs/x: env.toml: secret_settings is a list of the names of its secret settings"),
+], ids=["plain-secret", "settings-not-a-table", "secret-settings-not-a-list"])
+def test_an_mcp_server_env_toml_whose_settings_cant_be_handed_its_server_is_refused_without_their_values(
+        bundle_dir, files, problem):
+    _bundle(bundle_dir, files, "x")
+
+    problems = _problems(bundle_dir)
+
+    assert problem in problems and not any("m2p9wq" in each for each in problems)
+    assert not local_store().path.exists()
+
+
 def test_an_environment_name_in_env_toml_wins_over_the_card_and_a_dockerfile_elsewhere_names_where_to_look(
     bundle_dir, builds,
 ):
@@ -207,7 +238,7 @@ def _website(name, toml=""):
      "to read it from; set it"),
     ({**_mcp("x"), "envs/x/env.toml": '[metadata]\nowner = "me"\n'},
      "envs/x: env.toml: unknown key 'metadata'; a mcp_server env takes image, environment_name, env_provider_type, "
-     "type and id"),
+     "settings, secret_settings, type and id"),
     ({**_mcp("x"), "envs/x/env.toml": 'environment_name = ""\n'}, "envs/x: env.toml: environment_name can't be empty"),
     ({**_mcp("x"), "envs/x/env.toml": 'environment_name = "slack\\nCOMPOSE_EOF\\ntouch pwned"\n'},
      "envs/x: env.toml: environment name 'slack\\nCOMPOSE_EOF\\ntouch pwned' must start with a letter or digit and "
@@ -245,6 +276,9 @@ def _website(name, toml=""):
       "envs/x/env.toml": 'type = "multi"\nwebsite_envs = ["a", "b"]\n'},
      "envs/x: website_envs: names claimed twice: 'shop.test' (website_envs[1]) overlaps 'shop.test' (website_envs[0]); "
      "each site of a multi needs names of its own"),
+    ({**_mcp("a", "shell"), **_mcp("b", "github"),
+      "envs/x/env.toml": 'type = "multi"\nmcp_server_envs = ["a", "b"]\n[topology.segments]\ndev = ["shell", "gitlab"]\n'},
+     "envs/x: topology.segments.dev: the env has no server or site named 'gitlab' (the website browser is @browser)"),
     ({"envs/x/env.toml": 'type = "gateway_server"\n'},
      "envs/x: a gateway_server env isn't written from a bundle: config names the one every deploy uses "
      "(default_gateway_env_id), and a run builds it when it's missing"),
@@ -255,7 +289,7 @@ def _website(name, toml=""):
         "name-with-a-space", "reserved-name",
         "website-on-server", "website-bad-domain", "website-bad-ready-timeout", "website-bad-shm",
         "build-args", "multi-without-envs", "multi-name", "multi-wrong-child", "multi-same-names",
-        "multi-same-container", "multi-same-domain",
+        "multi-same-container", "multi-same-domain", "multi-segment-names-no-child",
         "gateway", "service-db"])
 def test_an_env_toml_that_cant_be_written_is_refused_before_any_write(bundle_dir, files, problem):
     _store_image("base")
@@ -263,6 +297,15 @@ def test_an_env_toml_that_cant_be_written_is_refused_before_any_write(bundle_dir
 
     assert problem in _problems(bundle_dir)
     assert not local_store().path.exists()
+
+
+def test_a_website_env_toml_whose_settings_arent_a_table_is_refused_without_their_value(bundle_dir):
+    _bundle(bundle_dir, _website("x", 'settings = "tk-m2p9wq"\n'), "x")
+
+    problems = _problems(bundle_dir)
+
+    assert "envs/x: env.toml: settings is a table of a setting's value by its name, not a str" in problems
+    assert not any("m2p9wq" in each for each in problems)
 
 
 def test_an_unknown_env_provider_type_is_refused_naming_the_known_ones(bundle_dir):
@@ -287,6 +330,33 @@ def test_a_plugin_provider_multi_with_an_mcp_server_and_a_website_of_one_name_is
         "envs/x: env_provider_type 'one_card_test' gives a multi one env card, so it can't tell an MCP server and a "
         "website apart by name, and both are named 'shop'; rename one",)
     assert not local_store().path.exists()
+
+
+def test_a_plugin_provider_multi_that_sets_segments_is_refused_before_any_write(bundle_dir, monkeypatch):
+    real = env_provider_module._env_provider_class
+    providers = lambda name: _OneCard if name == "one_card_test" else real(name)
+    for module in (env_provider_module, authoring_module, plan_module):
+        monkeypatch.setattr(module, "_env_provider_class", providers)
+    _bundle(bundle_dir, {**_mcp("a", "shell"), **_mcp("b", "github"), "envs/x/env.toml":
+                         'type = "multi"\nmcp_server_envs = ["a", "b"]\nenv_provider_type = "one_card_test"\n'
+                         '[topology.segments]\ndev = ["shell", "github"]\n'}, "x")
+
+    assert _problems(bundle_dir) == (
+        "envs/x: env_provider_type 'one_card_test' doesn't support the segments the env's topology sets",)
+    assert not local_store().path.exists()
+
+
+@pytest.mark.parametrize("provider", ["", 'env_provider_type = "one_card_test"\n'], ids=["gateway", "plugin"])
+def test_a_topology_of_the_wrong_shape_is_reported_once(bundle_dir, monkeypatch, provider):
+    real = env_provider_module._env_provider_class
+    providers = lambda name: _OneCard if name == "one_card_test" else real(name)
+    for module in (env_provider_module, authoring_module, plan_module):
+        monkeypatch.setattr(module, "_env_provider_class", providers)
+    _bundle(bundle_dir, {**_mcp("a", "shell"), "envs/x/env.toml":
+                         f'type = "multi"\nmcp_server_envs = ["a"]\n{provider}[topology.segments]\ndev = ["@nope"]\n'}, "x")
+
+    (problem,) = _problems(bundle_dir)
+    assert "there is no group @nope" in problem
 
 
 def test_a_multi_naming_a_store_env_of_another_type_is_refused(bundle_dir):

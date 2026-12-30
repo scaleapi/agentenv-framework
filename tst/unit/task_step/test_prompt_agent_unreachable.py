@@ -1,4 +1,5 @@
-"""prompt_agent gives up on an agent once its sandbox stops answering, naming the sandbox, but waits on a human."""
+"""prompt_agent gives up on an agent once its sandbox stops answering, naming the sandbox, but waits on a human, and its
+next try ends the task it gave up on before sending."""
 
 from unittest.mock import MagicMock
 
@@ -6,6 +7,9 @@ import pytest
 from a2a.types import TaskState
 
 from agent_env.a2a_agent.protocol import AgentUnreachableError
+from agent_env.config import set_document_store
+from agent_env.store import LocalSqliteDocumentStore
+from agent_env.task.store import TaskInstanceStore
 from agent_env.task_step.context import DeployedAgent, TaskStepContext
 from agent_env.task_step.task_steps import prompt_agent as pa_mod
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
@@ -24,8 +28,8 @@ def _wire(monkeypatch, poll):
     cfg.get_model_params.return_value = {}
     cfg.get_default_human_a2a_url.return_value = "http://hub/a2a/human"
     monkeypatch.setattr(pa_mod, "get_config", lambda: cfg)
-    for fn in ("create_conversation", "add_a2a_task", "complete_a2a_task", "mark_closed", "get_conversation"):
-        monkeypatch.setattr(pa_mod.conversation_store, fn, lambda *a, **kw: None)
+    for fn in ("reopen", "create_conversation", "add_a2a_task", "complete_a2a_task", "mark_closed", "get_conversation"):
+        monkeypatch.setattr(pa_mod.conversation_store, fn, lambda *a, **kw: {})
 
     async def send(url, parts, message_id, context_id, timeout):
         return f"{url}#task", None
@@ -34,8 +38,8 @@ def _wire(monkeypatch, poll):
     monkeypatch.setattr(pa_mod.protocol, "poll_a2a_task", poll)
 
 
-def _context(*agents):
-    ctx = TaskStepContext(instance_id="ti-1")
+def _context(*agents, instance_id="ti-1"):
+    ctx = TaskStepContext(instance_id=instance_id)
     ctx.deployed_agents.append(DeployedAgent(
         agent_name="solver", api_url="http://solver", a2a_url="http://solver", a2a_card={},
         sandbox_id="sb-solver", sandbox_type="modal",
@@ -89,3 +93,60 @@ async def test_a_user_sim_that_stops_answering_ends_the_conversation_not_the_run
     result = await step.execute(_context(_USER_SIM))
 
     assert result.prompt_responses[-1].response == "solver answer"
+
+
+@pytest.fixture
+def retried(tmp_path, monkeypatch):
+    """A run's instance, and what its solver is sent in order: ``("send", url)`` and ``("cancel", url, task id)``.
+    The first poll gives up without its cancel landing; ``cancel_lands`` says whether a later cancel does."""
+    set_document_store(LocalSqliteDocumentStore(str(tmp_path / "instances.db")))
+    run = type("Run", (), {"instance_id": TaskInstanceStore().create_instance("task", 1, 1).instance_id,
+                           "sent": [], "cancel_lands": True})
+    polls = []
+
+    async def poll(url, task_id, timeout, interval, *, sandbox_id=None):
+        polls.append(task_id)
+        if len(polls) == 1:
+            raise AgentUnreachableError(f"The agent on sandbox {sandbox_id} stopped answering", task_id=task_id)
+        return _completed("done")
+
+    async def cancel(url, task_id):
+        run.sent.append(("cancel", url, task_id))
+        return run.cancel_lands
+
+    _wire(monkeypatch, poll)
+    sent = pa_mod.protocol.send_a2a_message
+
+    async def send(url, parts, message_id, context_id, timeout):
+        run.sent.append(("send", url))
+        return await sent(url, parts, message_id, context_id, timeout)
+
+    monkeypatch.setattr(pa_mod.protocol, "send_a2a_message", send)
+    monkeypatch.setattr(pa_mod.protocol, "cancel_a2a_task", cancel)
+    return run
+
+
+@pytest.mark.asyncio
+async def test_a_retry_ends_the_task_its_earlier_try_gave_up_on_before_it_sends(retried):
+    step = PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver")
+    with pytest.raises(AgentUnreachableError):
+        await step.execute(_context(instance_id=retried.instance_id))
+
+    result = await step.execute(_context(instance_id=retried.instance_id))
+
+    assert result.prompt_responses[-1].response == "done"
+    assert retried.sent == [("send", "http://solver"), ("cancel", "http://solver", "http://solver#task"),
+                            ("send", "http://solver")]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_sends_nothing_while_its_agent_still_cant_be_reached_to_cancel(retried):
+    step = PromptAgentTaskStep(id="solve", version=None, prompt="hi", agent_name="solver")
+    with pytest.raises(AgentUnreachableError):
+        await step.execute(_context(instance_id=retried.instance_id))
+    retried.cancel_lands = False
+
+    with pytest.raises(AgentUnreachableError, match="sandbox sb-solver still can't be reached to cancel"):
+        await step.execute(_context(instance_id=retried.instance_id))
+
+    assert retried.sent == [("send", "http://solver"), ("cancel", "http://solver", "http://solver#task")]

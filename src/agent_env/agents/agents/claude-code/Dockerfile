@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 # relies on this version's usage reports: `modelUsage` counts every call, subagents' too, and a resume restores the
 # session's; each `result` event's `usage` counts the main agent's calls alone. Check both against a proxy's per-call
 # usage, in a chat whose first turn uses a subagent, when bumping this.
-ARG CLAUDE_CODE_VERSION=2.1.322
+ARG CLAUDE_CODE_VERSION=2.1.354
 RUN set -eu; \
     case "$(uname -m)" in x86_64) platform=linux-x64 ;; aarch64) platform=linux-arm64 ;; \
       *) echo "Claude Code has no build for $(uname -m)" >&2; exit 1 ;; esac; \

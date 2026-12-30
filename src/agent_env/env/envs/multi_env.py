@@ -52,13 +52,17 @@ from agent_env.env.envs.computer.utils import sites
 from agent_env.env.envs.mcp_server import MCPServerEnv
 from agent_env.env.envs.website import WebsiteEnv
 from agent_env.env.envs.service_db import DATABASE_SERVICE_NAME
+from agent_env.providers.env_providers.shared_box_slot import SLOT_DISK_SIZE_GB, SharedBoxSlot, SlotRefused
 from agent_env.providers.env_providers.stack_layout import DEFAULT_STACK_LAYOUT
 from agent_env.providers.env_state.local_postgres import INIT_SCRIPT_MOUNT_PATH
 from agent_env.store.base import NotFoundError
 from agent_env.store.ids import derive_id
 from agent_env.store.image_store.oci_registry_credentials import image_reference_problem
+from agent_env.providers.sandbox_providers.images import identities, note_compose_images
 from agent_env.providers.sandbox_providers.sandbox_provider import SANDBOX_MODE_CONTAINER
+from agent_env.env import topology as env_topology
 from agent_env.env.registry import get_env_registry
+from agent_env.utils.paths import validate_file_name
 from agent_env.attribution import Attribution
 
 
@@ -138,10 +142,12 @@ class MultiEnv(Env):
                                                   EntityRef.env("computer_envs[]", env_type=COMPUTER_ENV_TYPE),
                                                   EntityRef.env("browser_envs[]"))
     toml_keys: ClassVar[dict[str, type]] = {"mcp_server_envs": list, "website_envs": list, "computer_envs": list,
-                                            "browser_envs": list, "name": str, "env_provider_type": str}
+                                            "browser_envs": list, "name": str, "env_provider_type": str,
+                                            "topology": dict}
 
     def __init__(self, id: str, version: Optional[int], mcp_server_envs: list[MCPServerEnv], website_envs: list[WebsiteEnv] | None = None, metadata: Optional[dict[str, str]] = None, name: Optional[str] = None, env_provider_type: str = "gateway",
-                 computer_envs: list[ComputerEnv] | None = None, browser_envs: list[Env] | None = None):
+                 computer_envs: list[ComputerEnv] | None = None, browser_envs: list[Env] | None = None,
+                 topology: Optional[dict] = None):
         super().__init__(id, version, metadata=metadata)
         if name is not None and (not name or any(ch.isspace() for ch in name)):
             raise ValueError("name must be non-empty with no whitespace")
@@ -163,6 +169,9 @@ class MultiEnv(Env):
         problems = browser_problems(self.browser_envs or [])
         if not problems:
             problems = self._name_problems(placed(self.browser_envs[0] if self.browser_envs else None))
+        self.topology = None if env_topology.is_default(topology) else topology
+        if not problems:
+            problems = self.topology_problems()
         if problems:
             raise ValueError(f"multi env {id!r}: {'; '.join(problems)}")
         self._sandbox = None
@@ -198,6 +207,21 @@ class MultiEnv(Env):
                                                                             if app is not env]  # an app deployed alone
                                                      for env in computer_envs}, [*servers, *computers])]
 
+    def topology_nodes(self) -> env_topology.Nodes:
+        """What its topology names, with the browser ``browser_envs`` names: the run's is known only as it deploys,
+        which checks the topology again with it."""
+        browser = placed(self.browser_envs[0] if self.browser_envs else None)
+        return env_topology.Nodes(servers=tuple(env.environment_name for env in self.mcp_server_envs),
+                                  sites=tuple(env.environment_name for env in self.website_envs),
+                                  browser=browser.server.environment_name if browser.server is not None else None,
+                                  browser_apart=browser.computer is not None)
+
+    def topology_problems(self) -> list[str]:
+        return env_topology.problems(self.topology, self.topology_nodes())
+
+    def off_database(self) -> env_topology.OffDatabase:
+        return env_topology.off_database(self.topology, self.topology_nodes())
+
     def website_browser(self) -> WebsiteBrowser:
         """The website browser a deploy adds, and where it runs: the one ``browser_envs`` names, none when it names
         none, and without it the run's (``website_browser_env_id``) when it has websites, as every env with websites
@@ -228,6 +252,8 @@ class MultiEnv(Env):
                                     for env in self.browser_envs]
         if self.name:
             base["name"] = self.name
+        if self.topology is not None:
+            base["topology"] = self.topology
         base["env_provider_type"] = self.env_provider_type
         return base
 
@@ -246,7 +272,7 @@ class MultiEnv(Env):
                         if data.get("browser_envs") is not None else None)
         return cls(id=data["id"], version=data.get("version"), mcp_server_envs=mcp_server_envs, website_envs=website_envs, metadata=data.get("metadata", {}),
                    name=data.get("name"), env_provider_type=data.get("env_provider_type", "gateway"),
-                   computer_envs=computer_envs, browser_envs=browser_envs)
+                   computer_envs=computer_envs, browser_envs=browser_envs, topology=data.get("topology"))
 
     @classmethod
     def from_toml(cls, data: dict, ctx: AuthoringContext) -> MultiEnv:
@@ -260,7 +286,8 @@ class MultiEnv(Env):
                    computer_envs=[ctx.env(ref, computer) for ref in fields.get("computer_envs", [])],
                    browser_envs=([ctx.env(ref) for ref in fields["browser_envs"]] if "browser_envs" in fields
                                  else None),
-                   name=fields.get("name"), env_provider_type=fields["env_provider_type"])
+                   name=fields.get("name"), env_provider_type=fields["env_provider_type"],
+                   topology=fields.get("topology"))
         try:
             refusal = cls(id=ctx.id, version=None, **env).save_refusal()
         except ValueError as e:
@@ -280,6 +307,8 @@ class MultiEnv(Env):
             toml["browser_envs"] = [out.ref(env) for env in self.browser_envs]
         if self.name:
             toml["name"] = self.name
+        if self.topology is not None:
+            toml["topology"] = self.topology
         return {**toml, **self.provider_toml(out, self.env_provider_type)}
 
     @classmethod
@@ -292,12 +321,18 @@ class MultiEnv(Env):
         name = fields.get("name")
         if name is not None and (not name or any(ch.isspace() for ch in name)):
             problems.append(ctx.config_problem(f"name must be non-empty with no whitespace, not {name!r}"))
+        problems += [ctx.config_problem(problem) for problem in env_topology.shape_problems(fields.get("topology"))]
         if problems:
             ctx.refuse(problems)
         return fields
 
-    async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None,
-                     child_envs: Optional[dict] = None) -> DeployedEnv:
+    async def deploy(self, ttl_seconds: int = 10800, disk_size_gb: float = 10, gateway_mode: GatewayMode = GatewayMode.PERFORMANCE, cpu: float | None = None, memory_mb: int | None = None, sandbox_type: str | None = None, env_state_type: str | None = None, env_state_instance_id: str | None = None, artifact_id: str | None = None, artifact_version: int | None = None, *, attribution: Optional[Attribution] = None, require_role_tokens: bool = False,
+                     child_envs: Optional[dict] = None, slot: Optional[SharedBoxSlot] = None) -> DeployedEnv:
+        """Deploy the env and its children. ``slot`` puts the stack in that slot of a shared box instead of a sandbox of
+        its own (``EnvironmentGatewayProvider.deploy``) unless ``slot_refusal`` refuses it, as a ``SlotRefused``. What a
+        caller does when a deploy into a slot fails depends on its error's type (``shared_box_slot``)."""
+        if slot is not None and (refusal := self.slot_refusal(sandbox_type=sandbox_type, disk_size_gb=disk_size_gb)):
+            raise SlotRefused(refusal)
         browser = self.website_browser()
         if refusal := self._child_envs_refusal(child_envs, sandbox_type, browser):
             raise ValueError(refusal)
@@ -311,7 +346,9 @@ class MultiEnv(Env):
                 self, environment_name=None, ttl_seconds=ttl_seconds, sandbox_type=sandbox_type,
                 disk_size_gb=disk_size_gb, gateway_mode=gateway_mode, cpu=cpu, memory_mb=memory_mb,
                 env_state_type=env_state_type, env_state_instance_id=env_state_instance_id, attribution=attribution,
-                artifact_id=artifact_id, artifact_version=artifact_version, **computers,
+                artifact_id=artifact_id, artifact_version=artifact_version,
+                **({"require_role_tokens": True} if require_role_tokens else {}), **computers,
+                **({"slot": slot} if slot is not None else {}),
             )
         except BaseException:
             self._computers.rollback()
@@ -322,6 +359,33 @@ class MultiEnv(Env):
         _hand_provider_to_child_envs(self)
         _hand_record_to_child_envs(self, deployed_env)
         return deployed_env
+
+    def slot_refusal(self, *, sandbox_type: str | None = None, disk_size_gb: float = SLOT_DISK_SIZE_GB) -> str | None:
+        """Why a deploy with ``sandbox_type`` and ``disk_size_gb`` into a slot of a shared box would be refused before
+        anything is built, or None. Only the plain gateway provider deploys into one: a provider built on it, such as
+        one that hands out a warm env, may return an env that is not in the slot. A computer runs on a sandbox of its
+        own, which a slot's stack can't front, and a slot has networks only for the built-in segments. The slot's box sets the backend and the disk, so a deploy that names a
+        sandbox type or a disk size other than ``SLOT_DISK_SIZE_GB`` would not get them. A slot has no Modal timeout of
+        its own, so the deploy's ``ttl_seconds`` is not enforced here: whoever books slots must tear a slot down when its
+        run's TTL is reached, as Modal would end a sandbox of its own."""
+        from agent_env.providers import EnvironmentGatewayProvider
+
+        provider = provider_or_class(self)
+        if (provider if isinstance(provider, type) else type(provider)) is not EnvironmentGatewayProvider:
+            return (f"env '{self.id}' has env_provider_type '{self.env_provider_type}', which can't deploy into a slot "
+                    "of a shared box; only the gateway provider can")
+        if self.computer_envs or self.website_browser().computer is not None:
+            return f"env '{self.id}' has computers, which run on sandboxes of their own, so it can't deploy into a slot"
+        if self.topology is not None:
+            return (f"env '{self.id}' names topology segments {sorted(env_topology.named_segments(self.topology))}, "
+                    "and a slot has subnets only for the built-in env and sites segments, so it can't deploy into one")
+        if sandbox_type is not None:
+            return (f"it asks for sandbox type '{sandbox_type}', and a slot runs on its shared box's backend, so it "
+                    "can't deploy into a slot")
+        if disk_size_gb != SLOT_DISK_SIZE_GB:
+            return (f"it asks for a {disk_size_gb} GB disk, and a slot shares its box's disk, so only a deploy with the "
+                    f"default {SLOT_DISK_SIZE_GB} GB goes into one")
+        return None
 
     def _entries(self, child_envs: Optional[dict], browser: Optional[ComputerEnv]) -> Optional[dict]:
         """``child_envs``, with ``browser``, its website browser when that is a computer, routing all its synthetic
@@ -516,7 +580,8 @@ class MultiEnv(Env):
         # a remote-backed deploy has no local servicedb container to swap, so it falls through to
         # the normal load. So does a plugin's deployment, which has no state provider of ours.
         state_provider = _gateway_state_provider(self)
-        can_restore = state_provider is not None and state_provider.supports_restore_from_snapshot
+        can_restore = (state_provider is not None and state_provider.supports_restore_from_snapshot
+                       and not self.off_database().names)
         # Keyed on the service images rather than self.id, so re-registering the same
         # servers under a new env id still hits (and a rebuilt server correctly misses).
         env_fingerprint = compute_env_fingerprint(self) if can_restore else None
@@ -660,6 +725,8 @@ class MultiEnv(Env):
         if metadata_artifacts:
             if self._sandbox is None:
                 raise RuntimeError("Environment not deployed - call deploy() first")
+            for file_artifact in metadata_artifacts.values():
+                validate_file_name(file_artifact.filename)
             dest_dir = f"/tmp/metadata-{uuid.uuid4().hex[:8]}"
             if self._sandbox.mode != SANDBOX_MODE_CONTAINER:
                 await self._sandbox.exec_script(f"mkdir -p {dest_dir}")
@@ -727,7 +794,7 @@ class MultiEnv(Env):
                     total,
                 )
                 return set()
-            return recorded
+            return recorded - self.off_database().names
         except Exception as e:  # noqa: BLE001 -- an optimisation, not a dependency
             logger.warning("Could not determine resumable services (%s); loading all of them", e)
             return set()
@@ -892,12 +959,16 @@ class MultiEnv(Env):
         if not isinstance(db_image, DockerImageArtifact):
             raise RuntimeError(f"Snapshot artifact {snapshot.db_image_artifact_id} is not a DockerImageArtifact")
         logger.info(f"Loading snapshot image {db_image.image_name} into sandbox...")
-        await self._sandbox.load_docker_images([db_image])
+        if layout.is_slot:
+            db_image_ref = (await self._sandbox.load_slot_images([db_image], layout))[db_image.image_name]
+        else:
+            await self._sandbox.load_docker_images([db_image])
+            db_image_ref = db_image.image_name
 
         logger.info("Pointing docker-compose.yml's servicedb at the snapshot image...")
         # The write adds back the newline cat returns, so the file doesn't grow a blank line each reload.
         deployed = (await self._sandbox.exec_script(f"cat {layout.compose_file}")).removesuffix("\n")
-        compose = snapshot_compose(deployed, db_image.image_name, compose_file=layout.compose_file)
+        compose = snapshot_compose(deployed, db_image_ref, compose_file=layout.compose_file)
         gw = EnvironmentGatewayProvider()
         gw._sandbox = self._sandbox
         gw._stack_layout = layout
@@ -928,6 +999,8 @@ class MultiEnv(Env):
                 await asyncio.sleep(1)
         else:
             raise RuntimeError("servicedb not healthy after 60s")
+        await note_compose_images(self._sandbox, layout.compose_argv, {DATABASE_SERVICE_NAME: db_image.image_name},
+                                  identities([db_image]))
 
         # Recreate every other service the compose file runs so it reconnects to the new servicedb.
         # Uses `up -d --force-recreate` which respects depends_on ordering
@@ -1079,14 +1152,21 @@ class MultiEnv(Env):
                 logger.info(f"multi env '{self.id}': {child} serves no reset and takes no load, so it stays as it is")
 
     async def close(self) -> None:
+        """End the deployment. In a slot of a shared box, the provider's close tears the slot down and the box stays up
+        for the other slots."""
         await self._computers.close()
         await close_replaced(self)
+        in_slot = stack_layout_of(self._env_provider).is_slot
         if self._env_provider is not None:
             try:
                 await self._env_provider.close()
                 self._env_provider = None
             except Exception as e:
                 logger.warning(f"Failed to close env provider, kept for the next close(): {e}")
+        if in_slot:
+            if self._env_provider is None:
+                self._sandbox = None
+            return
         if self._sandbox is not None:
             try:
                 await self._sandbox.terminate()
@@ -1133,7 +1213,8 @@ def _record_grant(deployed: Optional[DeployedEnv]):
     name it shares with another keeps from the record (``_hand_record_to_child_envs``), whose calls go to the gateway."""
     if deployed is None:
         return protocol_v1.authorized({})
-    return protocol_v1.authorized({url: deployed.control_headers for url in (deployed.environment_url, gateway_url_of(deployed))})
+    return protocol_v1.authorized({**{url: deployed.control_headers for url in (deployed.environment_url, gateway_url_of(deployed))},
+                                   **deployed.control_grants})
 
 
 def _hand_record_to_child_envs(env: MultiEnv, deployed: DeployedEnv) -> None:

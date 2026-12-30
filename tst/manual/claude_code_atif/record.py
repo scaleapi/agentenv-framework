@@ -38,7 +38,7 @@ PLAYWRIGHT_MCP = ("mcr.microsoft.com/playwright/mcp:v0.0.86"
                   "@sha256:2dfc17e08e8db54678ec965ce9ffb4100be0aa68135774d761bac9035ceb6668")
 FAULT_PORTS = {"refuse": 18401, "stall": 18402}
 # Anthropic's documented string that has a thinking model answer with a redacted thinking block. Through the CLI,
-# Sonnet 5.5 and 4.5 return omitted thinking for it instead, so the scenario records a thinking model's turn.
+# Sonnet 5.5 and 4.6 return omitted thinking for it instead, so the scenario records a thinking model's turn.
 REDACTED_THINKING = ("ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_"
                      "46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB")
 
@@ -61,8 +61,10 @@ def scenarios(thinking_model: str) -> dict[str, dict]:
         "retried": {"faults": "stall", "env": {"CLAUDE_API_ERROR_RETRIES": "1", "API_TIMEOUT_MS": "15000"},
                     "prompts": ["Run `echo first` with your Bash tool, then run `echo second` with it, then reply "
                                 "with both outputs on one line."]},
-        "autocompacted": {"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "50000"}, "prompts": [
-            "Create big.txt holding 3000 numbered lines of filler text with one Bash command, then read it whole with "
+        # The CLI's smallest window is 100,000, and it compacts 33,000 below it, so the reads take the context to
+        # about 77,000: 3000 lines reached 62,000 on 2.1.354, which compacted only under 2.1.322's larger estimate.
+        "autocompacted": {"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000"}, "prompts": [
+            "Create big.txt holding 4500 numbered lines of filler text with one Bash command, then read it whole with "
             "your Read tool, 500 lines at a time, and reply with only its last line."]},
         "compacted": {"prompts": [
             "Create notes.txt holding three lines, alpha, beta and gamma, with your Bash tool, then reply with only ok.",
@@ -129,7 +131,7 @@ def main() -> None:
     parser.add_argument("out", type=Path)
     parser.add_argument("--only", help="comma-separated scenarios; all by default")
     parser.add_argument("--model", default="anthropic/claude-sonnet-5-5")
-    parser.add_argument("--thinking-model", default="anthropic/claude-sonnet-4-5-20250929")
+    parser.add_argument("--thinking-model", default="anthropic/claude-sonnet-4-6")
     args = parser.parse_args()
     if not SECRET or not os.environ.get("LITELLM_BASE_URL"):
         raise SystemExit("set LITELLM_BASE_URL and LITELLM_API_KEY")

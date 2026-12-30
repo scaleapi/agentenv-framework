@@ -1,0 +1,346 @@
+{
+ "scenario": "synthetic-reasoning",
+ "cli": "0.10.10",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-prime-agent-synthetic-reasoning",
+    "task_id": "task-synthetic-reasoning-0",
+    "message_id": "msg-synthetic-reasoning-0",
+    "agent_name": "Prime Agent",
+    "agent_version": "1.0.0",
+    "agent_model": "PrimeIntellect/INTELLECT-4",
+    "started_at": "2026-12-21T09:59:59.600Z",
+    "inbound": [
+     "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?"
+    ],
+    "state": "completed",
+    "final": [
+     "400"
+    ],
+    "ended_at": "2026-12-21T10:00:09.200Z"
+   },
+   "native": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+     "timestamp": "2026-12-21T10:00:00.000Z",
+     "cwd": "/app"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "user",
+      "content": "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?",
+      "timestamp": 1797847200000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?",
+      "timestamp": 1797847200000
+     }
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "Multiples of 3 below 1000: 333. Of 5: 199. Of 15: 66. Divisible by 3 or 5: 333 + 199 - 66 = 466. Not by 15: 466 - 66 = 400.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "400"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 3880,
+       "output": 1450,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 5330,
+       "cost": {
+        "input": 0.000388,
+        "output": 0.00058,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.000968
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797847200100
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "Multiples of 3 below 1000: 333. Of 5: 199. Of 15: 66. Divisible by 3 or 5: 333 + 199 - 66 = 466. Not by 15: 466 - 66 = 400.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "400"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 3880,
+       "output": 1450,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 5330,
+       "cost": {
+        "input": 0.000388,
+        "output": 0.00058,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.000968
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797847200100
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "Multiples of 3 below 1000: 333. Of 5: 199. Of 15: 66. Divisible by 3 or 5: 333 + 199 - 66 = 466. Not by 15: 466 - 66 = 400.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "400"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 3880,
+       "output": 1450,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 5330,
+       "cost": {
+        "input": 0.000388,
+        "output": 0.00058,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.000968
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797847200100
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": []
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "effort": "max",
+      "session_id": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "max"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 3880,
+       "output_tokens": 1450,
+       "total_tokens": 5330,
+       "cache_read_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T10:00:00.100Z",
+      "timestamp": "2026-12-21T10:00:09.100Z",
+      "cost_usd": 0.000968
+     },
+     "after": 5
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+      "parent": null,
+      "entry": {
+       "type": "session",
+       "version": 3,
+       "id": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+       "timestamp": "2026-12-21T10:00:00.000Z",
+       "cwd": "/app"
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+      "parent": null,
+      "entry": {
+       "type": "model_change",
+       "id": "1a2b3c18",
+       "parentId": null,
+       "timestamp": "2026-12-21T10:00:00.000Z",
+       "provider": "agentenv",
+       "modelId": "PrimeIntellect/INTELLECT-4"
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+      "parent": null,
+      "entry": {
+       "type": "thinking_level_change",
+       "id": "1a2b3c19",
+       "parentId": null,
+       "timestamp": "2026-12-21T10:00:00.000Z",
+       "thinkingLevel": "max"
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c17",
+       "parentId": null,
+       "timestamp": "2026-12-21T10:00:00.000Z",
+       "message": {
+        "role": "user",
+        "content": "Think it through, then reply with only the answer: how many positive integers below 1000 are divisible by 3 or 5 but not by 15?",
+        "timestamp": 1797847200000
+       }
+      }
+     },
+     "after": 9
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a30-3f40-7d72-8a4e-8b9c0d1e2f04",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c1a",
+       "parentId": "1a2b3c17",
+       "timestamp": "2026-12-21T10:00:09.100Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "thinking",
+          "thinking": "Multiples of 3 below 1000: 333. Of 5: 199. Of 15: 66. Divisible by 3 or 5: 333 + 199 - 66 = 466. Not by 15: 466 - 66 = 400.",
+          "thinkingSignature": "reasoning_content"
+         },
+         {
+          "type": "text",
+          "text": "400"
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 3880,
+         "output": 1450,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "totalTokens": 5330,
+         "cost": {
+          "input": 0.000388,
+          "output": 0.00058,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.000968
+         }
+        },
+        "stopReason": "stop",
+        "timestamp": 1797847200100
+       }
+      }
+     },
+     "after": 9
+    }
+   ],
+   "usage": {
+    "tool_call_count": 0,
+    "input_tokens": 3880,
+    "output_tokens": 1450,
+    "total_tokens": 5330,
+    "cache_read_tokens": 0,
+    "input_includes_cache": true,
+    "cost_usd": 0.000968,
+    "models": [
+     {
+      "model": "PrimeIntellect/INTELLECT-4",
+      "calls": 1,
+      "input_tokens": 3880,
+      "output_tokens": 1450,
+      "cache_read_tokens": 0,
+      "input_includes_cache": true,
+      "cost_usd": 0.000968
+     }
+    ],
+    "provider_details": {
+     "model_calls": 1
+    }
+   }
+  }
+ ]
+}

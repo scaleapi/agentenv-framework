@@ -17,22 +17,27 @@ from agent_env.config import get_config, reset_config
 from agent_env.config.runtime import Config
 from agent_env.entity.pins import recording
 from agent_env.entity.refs import EntityRef
-from agent_env.env.env import Env
+from agent_env.env.env import DeployedGatewayEnv, Env
 from agent_env.eval.intent import content_hash
 from agent_env.eval.lock import RoleModel
 from agent_env.plugins import _provenance
 from agent_env.plugins._requirements import installed
+from agent_env.providers.sandbox_providers import sandbox_provider
+from agent_env.providers.sandbox_providers.deployed import deployed_on, ran_image
+from agent_env.providers.sandbox_providers.sandbox import ImageSource, RanImage
 from agent_env.store.document_store import UpdateSpec, compare_and_swap
 from agent_env.store.query import Filter
 from agent_env.store.routing import namespace_routing
 from agent_env.task import Task, record_writer, run_lock
 from agent_env.task.result import RESULT_RULES_VERSION
 from agent_env.task.run_records import (
+    ImageRecord,
     InstalledPlugin,
     ReadRecord,
     RunIntent,
     RunLock,
     RunRuntime,
+    SandboxRecord,
     Stage,
     VerifierRecord,
 )
@@ -42,7 +47,7 @@ from agent_env.task.store import (
     find_task_instance,
     get_task_instance_store,
 )
-from agent_env.task_step.context import TaskStepContext
+from agent_env.task_step.context import DeployedAgent, DeployedSandbox, TaskStepContext, VerifierNotPassingError
 from agent_env.task_step.task_step import RetryConfig, TaskStep
 from agent_env.task_step.task_steps.verifiers.aggregate_verifiers import AggregateVerifiersTaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
@@ -81,13 +86,15 @@ class _Reads(TaskStep):
 
 
 class _Flaky(TaskStep):
-    """Fails ``fails`` times, then passes; it retries itself, as a step whose ``retry_config`` names it does."""
+    """Fails ``fails`` times, then passes; a failure retries from ``retry_from``, itself by default, as a step whose
+    ``retry_config`` names it does, or, without ``retries``, is the end of the run, or is tolerated by the task."""
 
     type = "run_lock_test_flaky"
     entity_refs = ()
 
-    def __init__(self, *, fails=0, **kwargs):
-        super().__init__(**kwargs, retry_config=RetryConfig(retry_from_step_id=kwargs["id"]))
+    def __init__(self, *, fails=0, retry_from=None, retries=True, **kwargs):
+        retry = RetryConfig(retry_from_step_id=retry_from or kwargs["id"]) if retries else None
+        super().__init__(**kwargs, retry_config=retry)
         self.fails = fails
 
     @classmethod
@@ -105,9 +112,9 @@ class _Score(VerifierTaskStep):
     type = "run_lock_test_score"
     entity_refs = ()
 
-    def __init__(self, *, threshold=0.5, note="", **kwargs):
+    def __init__(self, *, threshold=0.5, note="", verdict=False, **kwargs):
         super().__init__(**kwargs)
-        self.threshold, self.note = threshold, note
+        self.threshold, self.note, self.verdict = threshold, note, verdict
 
     def to_dict(self):
         return {**super().to_dict(), "threshold": self.threshold, "note": self.note}
@@ -117,12 +124,74 @@ class _Score(VerifierTaskStep):
         return cls(**cls._base_from_dict(data), threshold=data.get("threshold", 0.5), note=data.get("note", ""))
 
     async def verify(self, context):
+        if self.verdict:
+            return Verification(score=0.0, raise_after=VerifierNotPassingError(f"{self.id} didn't pass"))
+        return Verification(score=1.0)
+
+
+class _Deploys(TaskStep):
+    """Keeps in the context what a run's deploy steps keep: an env whose gateway runs on one provider and a computer of
+    it on another, an agent on a sandbox of its own and one installed into the env's, and a ``deploy_sandbox`` sandbox."""
+
+    type = "run_lock_test_deploys"
+    entity_refs = ()
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        context.deployed_envs.append(DeployedGatewayEnv(
+            env_id="office", env_version=1, gateway_url="https://gw.example", sandbox_id="gw", sandbox_type="local",
+            sandbox_ids={"gateway_server": "gw", "modal_vm": {"desktop": "sb-desktop"}},
+            environment_card_url="https://gw.example/card", mcp_url="https://gw.example/mcp"))
+        context.deployed_agents += [DeployedAgent("solver", "http://solver", sandbox_id="sb-solver", sandbox_type="modal"),
+                                    DeployedAgent("installed", "http://installed", sandbox_id="gw", sandbox_type="local")]
+        context.deployed_sandboxes.append(DeployedSandbox("box", "sb-box", "vm", sandbox_type="local"))
+        return context
+
+
+class _DeploysABox(TaskStep):
+    """Deploys a sandbox of its own each time it runs, as a ``deploy_sandbox`` step a retry runs again does."""
+
+    type = "run_lock_test_deploys_a_box"
+    entity_refs = ()
+    deployed = 0
+
+    @classmethod
+    def from_dict(cls, data):
+        return cls(**cls._base_from_dict(data))
+
+    async def execute(self, context):
+        _DeploysABox.deployed += 1
+        context.deployed_sandboxes.append(DeployedSandbox("box", f"sb-box-{_DeploysABox.deployed}", "vm",
+                                                          sandbox_type="local"))
+        return context
+
+
+class _JudgesWithAnAgentOfItsOwn(VerifierTaskStep):
+    """Grades with an agent it deploys and keeps out of the context, as an agent judge does, noting the images the
+    run's sandboxes ran as their deploys would, one on a sandbox no deployment kept."""
+
+    type = "run_lock_test_judges"
+    entity_refs = ()
+
+    async def verify(self, context):
+        deployed_on("agent", "judge-agent", "sb-judge", "local")
+        ran_image("sb-judge", "agent", RanImage("claude-code:v1", "sha256:judge", ImageSource.DOCKER))
+        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:old", ImageSource.DOCKER))
+        ran_image("gw", "gateway", RanImage("gw:v1", "sha256:gw", ImageSource.DOCKER, "source:sha256:g"))
+        ran_image("gw", "email", RanImage("mail:v1", "sha256:mail", ImageSource.DOCKER))
+        ran_image("sb-desktop", "computer", RanImage("desk@sha256:d", "sha256:d", ImageSource.PINNED, "composed:k"))
+        ran_image("sb-failed", "agent", RanImage("solver:v1", "sha256:failed", ImageSource.DOCKER))
         return Verification(score=1.0)
 
 
 @pytest.fixture(autouse=True)
 def registries(monkeypatch, local_stores):
-    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky}
+    steps = {**Config().task_step_registry(), _Reads.type: _Reads, _Score.type: _Score, _Flaky.type: _Flaky,
+             _Deploys.type: _Deploys, _JudgesWithAnAgentOfItsOwn.type: _JudgesWithAnAgentOfItsOwn,
+             _DeploysABox.type: _DeploysABox}
     monkeypatch.setattr(Config, "task_step_registry", lambda self: steps)
     entities.office(source_digest=SOURCE, agent_id=None)
     entities.agent("solver", image_digest=DIGEST)
@@ -153,7 +222,7 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
     assert runtime.types["task_steps"] == {"run_lock_test_reads": None, "run_lock_test_score": None}
     assert runtime.types["envs"] == {"multi": "agentenv-framework", "mcp_server": "agentenv-framework"}
     assert runtime.types["artifacts"] == {"docker_image": "agentenv-framework"}
-    assert lock.finished
+    assert lock.finished and lock.completed is True
     intent = lock.intent
     assert (intent.task_id, intent.task_version, intent.content_hash, intent.result_rules_version) == (
         "t", 1, content_hash(task), RESULT_RULES_VERSION)
@@ -170,6 +239,76 @@ def test_a_run_records_what_ran_it_and_what_it_was_asked_and_read():
     assert {r.id: r.image_identity for r in lock.reads if r.kind == "artifact"} == {
         "crm-image": f"source:{SOURCE}", "desk-image": f"source:{SOURCE}", "solver-image": f"registry:{DIGEST}",
         "data": None}
+
+
+def test_an_attempt_records_each_sandbox_its_deployments_ran_on_once_a_judges_own_agent_included():
+    _, context = _run(_task(_Deploys(id="deploy", version=None),
+                            _JudgesWithAnAgentOfItsOwn(id="judge", version=None, verifier_id="judge")))
+    instance = find_task_instance(context.instance_id)
+
+    [runtime], [lock] = instance.runtimes, instance.run_locks
+    assert [(s.kind, s.name, s.sandbox_id, s.type) for s in lock.sandboxes] == [
+        ("sandbox", "box", "sb-box", "local"), ("env", "office", "gw", "local"),
+        ("env", "office", "sb-desktop", "modal_vm"), ("agent", "solver", "sb-solver", "modal"),
+        ("agent", "judge-agent", "sb-judge", "local")]
+    assert set(runtime.types["sandbox_providers"]) == {"local", "modal", "modal_vm"}
+    images = {s.sandbox_id: [(i.service, i.digest, i.source, i.identity) for i in s.images] for s in lock.sandboxes}
+    assert images == {"sb-box": [], "gw": [("gateway", "sha256:gw", "docker", "source:sha256:g"),
+                                           ("email", "sha256:mail", "docker", None)],
+                      "sb-desktop": [("computer", "sha256:d", "pinned", "composed:k")], "sb-solver": [],
+                      "sb-judge": [("agent", "sha256:judge", "docker", None)]}
+    assert type(lock.sandboxes[1].images[0].source) is str
+
+
+def test_a_deployment_a_retry_rolled_back_is_listed_with_the_one_it_redeployed():
+    """The rollback takes the first deployment out of the context, and only its marker still names it."""
+    task = _task(_DeploysABox(id="deploy", version=None), _Flaky(id="flaky", version=None, fails=1, retry_from="deploy"))
+    _, context = _run(task)
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert [(s.kind, s.name, s.type) for s in lock.sandboxes] == [("sandbox", "box", "local"), ("sandbox", None, "local")]
+    assert len({s.sandbox_id for s in lock.sandboxes}) == 2
+
+
+def test_a_resume_lists_the_deployments_it_carries_on_from_its_earlier_attempt():
+    task = _task(_Deploys(id="deploy", version=None), _Score(id="score", version=None, verifier_id="score"))
+    _, first = _run(task)
+    restored = TaskStepContext.from_dict(find_task_instance(first.instance_id).context)
+    asyncio.run(task.run(context=restored, instance_id=first.instance_id, start_step=1))
+    assert record_writer.flush_run_records(10)
+
+    earlier, resumed = find_task_instance(first.instance_id).run_locks
+    assert resumed.steps_run == ["score"] and resumed.sandboxes == earlier.sandboxes
+
+
+def test_an_attempt_records_the_sandbox_providers_its_config_asks_for_written_as_a_chain_is_read(monkeypatch):
+    monkeypatch.setattr(sandbox_provider, "_sandbox_config", lambda source=None: {"default": " modal , local "})
+    _, context = _run(_task())
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert lock.intent.sandbox_defaults == {"default": "modal,local", "agent_default": "local"}
+
+
+def test_a_part_of_the_records_that_cant_be_made_is_none_and_the_rest_is_kept(monkeypatch, caplog):
+    def broken(*args):
+        raise RuntimeError("can't be made")
+
+    monkeypatch.setattr(run_lock, "sandbox_defaults", broken)
+    monkeypatch.setattr(run_lock, "ran_on", broken)
+    _, context = _run(_task(_Deploys(id="deploy", version=None), _Score(id="score", version=None, verifier_id="score")))
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert lock.finished and lock.completed and lock.steps_run == ["deploy", "score"]
+    assert (lock.intent.sandbox_defaults, lock.sandboxes) == (None, None)
+    assert "the config asks for couldn't be recorded" in caplog.text and "ran on couldn't be recorded" in caplog.text
+
+
+@pytest.mark.parametrize("overrides, formats", [({}, []), ({"trajectory_formats": ["atif/1"]}, ["atif/1"]),
+                                               ({"trajectory_formats": "atif/1"}, None)],
+                         ids=["the config's", "the run's", "named wrongly, the rest recorded"])
+def test_a_run_records_the_trajectory_formats_it_prescribes(overrides, formats):
+    _, context = _run(_task(), overrides)
+    assert find_task_instance(context.instance_id).run_locks[0].intent.trajectory_formats == formats
 
 
 def test_the_grades_verifier_version_and_settings_are_the_locks():
@@ -218,6 +357,7 @@ def test_a_resume_in_another_process_adds_its_own_records_and_keeps_the_first():
 
     assert [r.attempt_epoch for r in instance.runtimes] == [r.attempt_epoch for r in instance.run_locks] == [0, 1]
     assert instance.run_locks[0].reads and instance.run_locks[1].reads == []
+    assert [lock.steps_run for lock in instance.run_locks] == [["reads", "score"], ["score"]]
 
 
 def test_a_resume_names_the_settings_only_of_the_verifiers_it_graded_though_a_retry_rebuilds_its_context():
@@ -242,7 +382,7 @@ def test_a_run_that_fails_records_what_it_read():
     assert record_writer.flush_run_records(10)
 
     [lock] = find_task_instance(context.instance_id).run_locks
-    assert lock.finished and {r.id for r in lock.reads} >= {"office", "solver", "data"}
+    assert lock.finished and lock.completed is False and {r.id for r in lock.reads} >= {"office", "solver", "data"}
 
 
 def test_a_cancelled_run_records_what_it_read_before_the_cancel():
@@ -260,6 +400,67 @@ def test_a_cancelled_run_records_what_it_read_before_the_cancel():
     assert record_writer.flush_run_records(10)  # the record's write runs on past the cancel
     [lock] = find_task_instance(context.instance_id).run_locks
     assert {r.id for r in lock.reads} >= {"office", "solver", "data"}
+    assert (lock.steps_run, lock.completed) == (["reads"], False)
+
+
+def _completed(*steps, **kwargs):
+    """What the one attempt of a run of ``steps`` records of the steps it ran and whether it completed them."""
+    context = TaskStepContext()
+    try:
+        asyncio.run(_task(*steps).run(context=context, **kwargs))
+    except (RuntimeError, VerifierNotPassingError):
+        pass
+    assert record_writer.flush_run_records(10)
+    [lock] = find_task_instance(context.instance_id).run_locks
+    return lock.steps_run, lock.completed
+
+
+@pytest.mark.parametrize("steps, ran, completed", [
+    (lambda: [_Score(id="score", version=None, verifier_id="score")], ["score"], True),
+    (lambda: [_Flaky(id="flaky", version=None, fails=1, retries=False), _Score(id="score", version=None,
+                                                                               verifier_id="score")], ["flaky"], False),
+    (lambda: [_Flaky(id="flaky", version=None, fails=1, retries=False, fail_task_on_error=False),
+              _Score(id="score", version=None, verifier_id="score")], ["flaky", "score"], False),
+    (lambda: [_Flaky(id="flaky", version=None, fails=1), _Score(id="score", version=None, verifier_id="score")],
+     ["flaky", "score"], True),
+    (lambda: [_Score(id="score", version=None, verifier_id="score", verdict=True)], ["score"], True),
+], ids=["every step passing", "a step failing the run", "a step's failure tolerated", "a step retried, then passing",
+        "a verifier's verdict failing the run, as it graded"])
+def test_an_attempt_records_the_steps_it_ran_and_whether_each_reached_its_end(steps, ran, completed):
+    assert _completed(*steps()) == (ran, completed)
+
+
+def test_a_retry_within_a_resume_that_reruns_an_earlier_step_records_it_as_run():
+    flaky = _Flaky(id="flaky", version=None, retry_from="early")
+    task = _task(_Score(id="early", version=None, verifier_id="early"), flaky)
+    _, first = _run(task)
+    flaky.fails = 1
+    restored = TaskStepContext.from_dict(find_task_instance(first.instance_id).context)
+    asyncio.run(task.run(context=restored, instance_id=first.instance_id, start_step=1))
+    assert record_writer.flush_run_records(10)
+
+    resumed = find_task_instance(first.instance_id).run_locks[1]
+    assert (resumed.steps_run, resumed.completed) == (["early", "flaky"], True)
+
+
+@pytest.mark.parametrize("verdict, status", [
+    (RuntimeError("the judge couldn't be reached"), "failed"),
+    (Verification(skipped="its wake failed for infrastructure"), "skipped"),
+], ids=["failed", "skipped"])
+def test_a_grade_that_didnt_grade_records_no_settings_it_graded_with(monkeypatch, verdict, status):
+    """Its calls hadn't filled in what they fill in, if they were made, so its settings aren't those a grade that graded
+    has."""
+    async def verify(self, context):
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+    monkeypatch.setattr(_Score, "verify", verify)
+    _, context = _run(_task(_Score(id="score", version=None, verifier_id="score", fail_task_on_error=False)))
+
+    [lock] = find_task_instance(context.instance_id).run_locks
+    assert context.metadata["grades"]["score"]["verifier_status"] == status
+    assert lock.verifiers["score"].graded_settings is None
 
 
 def test_a_run_whose_records_cant_be_made_runs_unrecorded(monkeypatch):
@@ -385,20 +586,26 @@ def test_every_field_of_the_records_survives_a_round_trip():
                          plugins={"acme-steps": plugin}, config_selected_by="environment",
                          types={"task_steps": {"grade": "acme-steps"}}, stage=Stage.FINISHED, record_version=7)
     intent = RunIntent(task_id="t", task_version=3, content_hash="sha256:c", steps_hash="sha256:s",
-                       pins={"env": {"office": 2}}, roles={"judge": RoleModel("j", "run", "models.example")},
-                       overrides={"judge_model": "j"}, result_rules_version=4)
+                       trajectory_formats=["atif/1"], pins={"env": {"office": 2}},
+                       roles={"judge": RoleModel("j", "run", "models.example")},
+                       overrides={"judge_model": "j"}, result_rules_version=4,
+                       sandbox_defaults={"default": "modal,local", "agent_default": "local"})
     verifier = VerifierRecord(type="score", distribution="acme-steps", version="1.2.0", settings={"a": 1},
                               graded_settings={"a": 2})
     read = ReadRecord(kind="env", id="office", version=2, type="multi", latest=True, alias=True,
                       image_identity="source:sha256:x")
-    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read], stage=Stage.FINISHED,
+    image = ImageRecord(service="agent", reference="solver:v3", digest="im-1", source="modal", identity="source:sha256:s")
+    sandbox = SandboxRecord(kind="agent", name="solver", sandbox_id="sb-1", type="modal", images=(image,))
+    lock = RunLock(attempt_epoch=2, intent=intent, verifiers={"score": verifier}, reads=[read],
+                   steps_run=["reads", "score"], completed=True, sandboxes=[sandbox], stage=Stage.FINISHED,
                    record_version=7)
-    for sample in (plugin, runtime, intent, verifier, read, lock):
+    for sample in (plugin, runtime, intent, verifier, read, image, sandbox, lock):
         for f in dataclasses.fields(sample):
             default = f.default_factory() if f.default_factory is not dataclasses.MISSING else f.default
             assert default is dataclasses.MISSING or getattr(sample, f.name) != default, (type(sample), f.name)
         assert type(sample).from_dict(json.loads(json.dumps(sample.to_dict()))) == sample
     assert RunLock.from_dict({**lock.to_dict(), "stage": "from-a-newer-version"}).stage == "from-a-newer-version"
+    assert RunLock.from_dict({k: v for k, v in lock.to_dict().items() if k != "evidence"}).sandboxes is None
 
 
 def test_a_store_that_hangs_holds_up_neither_the_run_nor_its_loop(monkeypatch):

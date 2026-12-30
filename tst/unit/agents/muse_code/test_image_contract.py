@@ -23,7 +23,7 @@ CLI_URL = "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&
 
 # Harbor bundles pin the same versions (agentenvhub-sdk's _DOC_TOOL_PACKAGES), so a task's documents read alike in both.
 DOC_LIBS = ["openpyxl==3.1.5", "pypdf==6.21.3", "python-docx==1.2.0", "python-pptx==1.0.2"]
-REQUIREMENTS = ["agentenv-framework-protocol[agent]>=0.1.660", "jsonschema>=4.18,<5", "aiohttp>=3.9,<4", "certifi"]
+REQUIREMENTS = ["agentenv-framework-protocol[agent]>=0.1.709", "jsonschema>=4.18,<5", "aiohttp>=3.9,<4", "certifi"]
 # What the protocol's agent extra brings, which the agent's modules import without requiring it themselves.
 FROM_THE_PROTOCOL = {"a2a", "agentenv_protocol", "httpx", "pydantic", "starlette"}
 

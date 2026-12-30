@@ -1,0 +1,1205 @@
+{
+ "scenario": "synthetic-coding",
+ "cli": "0.10.10",
+ "turns": [
+  {
+   "turn": {
+    "index": 0,
+    "context_id": "ctx-prime-agent-synthetic-coding",
+    "task_id": "task-synthetic-coding-0",
+    "message_id": "msg-synthetic-coding-0",
+    "agent_name": "Prime Agent",
+    "agent_version": "1.0.0",
+    "agent_model": "PrimeIntellect/INTELLECT-4",
+    "started_at": "2026-12-21T07:59:59.600Z",
+    "inbound": [
+     "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints."
+    ],
+    "state": "completed",
+    "final": [
+     "5050"
+    ],
+    "ended_at": "2026-12-21T08:00:03.300Z"
+   },
+   "native": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+     "timestamp": "2026-12-21T08:00:00.000Z",
+     "cwd": "/app"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "user",
+      "content": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints.",
+      "timestamp": 1797840000000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints.",
+      "timestamp": 1797840000000
+     }
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "I'll write the script and run it in one cell.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "Writing and running hello.py."
+       },
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "from pathlib import Path\nPath('hello.py').write_text('print(sum(range(1, 101)))\\n')\nprint(bash('python3 hello.py'))"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 4210,
+       "output": 96,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 4306,
+       "cost": {
+        "input": 0.000421,
+        "output": 3.8400000000000005e-05,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0004594
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797840000100
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "I'll write the script and run it in one cell.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "Writing and running hello.py."
+       },
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "from pathlib import Path\nPath('hello.py').write_text('print(sum(range(1, 101)))\\n')\nprint(bash('python3 hello.py'))"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 4210,
+       "output": 96,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 4306,
+       "cost": {
+        "input": 0.000421,
+        "output": 3.8400000000000005e-05,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0004594
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797840000100
+     }
+    },
+    {
+     "type": "tool_execution_start",
+     "toolCallId": "call_0",
+     "toolName": "python_repl",
+     "args": {
+      "code": "from pathlib import Path\nPath('hello.py').write_text('print(sum(range(1, 101)))\\n')\nprint(bash('python3 hello.py'))"
+     }
+    },
+    {
+     "type": "tool_execution_end",
+     "toolCallId": "call_0",
+     "toolName": "python_repl",
+     "result": {
+      "content": [
+       {
+        "type": "text",
+        "text": "5050\n"
+       }
+      ]
+     },
+     "isError": false
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_0",
+      "toolName": "python_repl",
+      "content": [
+       {
+        "type": "text",
+        "text": "5050\n"
+       }
+      ],
+      "isError": false,
+      "timestamp": 1797840002400
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_0",
+      "toolName": "python_repl",
+      "content": [
+       {
+        "type": "text",
+        "text": "5050\n"
+       }
+      ],
+      "isError": false,
+      "timestamp": 1797840002400
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "I'll write the script and run it in one cell.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "Writing and running hello.py."
+       },
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "from pathlib import Path\nPath('hello.py').write_text('print(sum(range(1, 101)))\\n')\nprint(bash('python3 hello.py'))"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 4210,
+       "output": 96,
+       "cacheRead": 0,
+       "cacheWrite": 0,
+       "totalTokens": 4306,
+       "cost": {
+        "input": 0.000421,
+        "output": 3.8400000000000005e-05,
+        "cacheRead": 0.0,
+        "cacheWrite": 0.0,
+        "total": 0.0004594
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797840000100
+     },
+     "toolResults": [
+      {
+       "role": "toolResult",
+       "toolCallId": "call_0",
+       "toolName": "python_repl",
+       "content": [
+        {
+         "type": "text",
+         "text": "5050\n"
+        }
+       ],
+       "isError": false,
+       "timestamp": 1797840002400
+      }
+     ]
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "It printed 5050.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "5050"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 234,
+       "output": 18,
+       "cacheRead": 4096,
+       "cacheWrite": 0,
+       "totalTokens": 4348,
+       "cost": {
+        "input": 2.3400000000000003e-05,
+        "output": 7.2000000000000005e-06,
+        "cacheRead": 4.096e-05,
+        "cacheWrite": 0.0,
+        "total": 7.156e-05
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797840002500
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "It printed 5050.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "5050"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 234,
+       "output": 18,
+       "cacheRead": 4096,
+       "cacheWrite": 0,
+       "totalTokens": 4348,
+       "cost": {
+        "input": 2.3400000000000003e-05,
+        "output": 7.2000000000000005e-06,
+        "cacheRead": 4.096e-05,
+        "cacheWrite": 0.0,
+        "total": 7.156e-05
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797840002500
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "thinking",
+        "thinking": "It printed 5050.",
+        "thinkingSignature": "reasoning_content"
+       },
+       {
+        "type": "text",
+        "text": "5050"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 234,
+       "output": 18,
+       "cacheRead": 4096,
+       "cacheWrite": 0,
+       "totalTokens": 4348,
+       "cost": {
+        "input": 2.3400000000000003e-05,
+        "output": 7.2000000000000005e-06,
+        "cacheRead": 4.096e-05,
+        "cacheWrite": 0.0,
+        "total": 7.156e-05
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797840002500
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": []
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "effort": "high",
+      "session_id": null
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 4210,
+       "output_tokens": 96,
+       "total_tokens": 4306,
+       "cache_read_tokens": 0,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T08:00:00.100Z",
+      "timestamp": "2026-12-21T08:00:02.100Z",
+      "cost_usd": 0.0004594
+     },
+     "after": 5
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "session",
+       "version": 3,
+       "id": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+       "timestamp": "2026-12-21T08:00:00.000Z",
+       "cwd": "/app"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "model_change",
+       "id": "1a2b3c01",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:00:00.000Z",
+       "provider": "agentenv",
+       "modelId": "PrimeIntellect/INTELLECT-4"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "thinking_level_change",
+       "id": "1a2b3c02",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:00:00.000Z",
+       "thinkingLevel": "high"
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c00",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:00:00.000Z",
+       "message": {
+        "role": "user",
+        "content": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3, and reply with only the number it prints.",
+        "timestamp": 1797840000000
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c03",
+       "parentId": "1a2b3c00",
+       "timestamp": "2026-12-21T08:00:02.100Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "thinking",
+          "thinking": "I'll write the script and run it in one cell.",
+          "thinkingSignature": "reasoning_content"
+         },
+         {
+          "type": "text",
+          "text": "Writing and running hello.py."
+         },
+         {
+          "type": "toolCall",
+          "id": "call_0",
+          "name": "python_repl",
+          "arguments": {
+           "code": "from pathlib import Path\nPath('hello.py').write_text('print(sum(range(1, 101)))\\n')\nprint(bash('python3 hello.py'))"
+          }
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 4210,
+         "output": 96,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "totalTokens": 4306,
+         "cost": {
+          "input": 0.000421,
+          "output": 3.8400000000000005e-05,
+          "cacheRead": 0.0,
+          "cacheWrite": 0.0,
+          "total": 0.0004594
+         }
+        },
+        "stopReason": "toolUse",
+        "timestamp": 1797840000100
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 4330,
+       "output_tokens": 18,
+       "total_tokens": 4348,
+       "cache_read_tokens": 4096,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T08:00:02.500Z",
+      "timestamp": "2026-12-21T08:00:03.200Z",
+      "cost_usd": 7.156e-05
+     },
+     "after": 13
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c04",
+       "parentId": "1a2b3c03",
+       "timestamp": "2026-12-21T08:00:02.400Z",
+       "message": {
+        "role": "toolResult",
+        "toolCallId": "call_0",
+        "toolName": "python_repl",
+        "content": [
+         {
+          "type": "text",
+          "text": "5050\n"
+         }
+        ],
+        "isError": false,
+        "timestamp": 1797840002400
+       }
+      }
+     },
+     "after": 17
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c05",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:00:03.200Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "thinking",
+          "thinking": "It printed 5050.",
+          "thinkingSignature": "reasoning_content"
+         },
+         {
+          "type": "text",
+          "text": "5050"
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 234,
+         "output": 18,
+         "cacheRead": 4096,
+         "cacheWrite": 0,
+         "totalTokens": 4348,
+         "cost": {
+          "input": 2.3400000000000003e-05,
+          "output": 7.2000000000000005e-06,
+          "cacheRead": 4.096e-05,
+          "cacheWrite": 0.0,
+          "total": 7.156e-05
+         }
+        },
+        "stopReason": "stop",
+        "timestamp": 1797840002500
+       }
+      }
+     },
+     "after": 17
+    }
+   ],
+   "usage": {
+    "tool_call_count": 1,
+    "input_tokens": 8540,
+    "output_tokens": 114,
+    "total_tokens": 8654,
+    "cache_read_tokens": 4096,
+    "input_includes_cache": true,
+    "cost_usd": 0.00053096,
+    "models": [
+     {
+      "model": "PrimeIntellect/INTELLECT-4",
+      "calls": 2,
+      "input_tokens": 8540,
+      "output_tokens": 114,
+      "cache_read_tokens": 4096,
+      "input_includes_cache": true,
+      "cost_usd": 0.00053096
+     }
+    ],
+    "provider_details": {
+     "model_calls": 2
+    }
+   }
+  },
+  {
+   "turn": {
+    "index": 1,
+    "context_id": "ctx-prime-agent-synthetic-coding",
+    "task_id": "task-synthetic-coding-1",
+    "message_id": "msg-synthetic-coding-1",
+    "agent_name": "Prime Agent",
+    "agent_version": "1.0.0",
+    "agent_model": "PrimeIntellect/INTELLECT-4",
+    "started_at": "2026-12-21T08:00:59.600Z",
+    "inbound": [
+     "Now change it to sum 1 to 1000, run it again, and reply with only the number."
+    ],
+    "state": "completed",
+    "final": [
+     "500500"
+    ],
+    "ended_at": "2026-12-21T08:01:02.700Z"
+   },
+   "native": [
+    {
+     "type": "session",
+     "version": 3,
+     "id": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+     "timestamp": "2026-12-21T08:01:00.000Z",
+     "cwd": "/app"
+    },
+    {
+     "type": "agent_start"
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "user",
+      "content": "Now change it to sum 1 to 1000, run it again, and reply with only the number.",
+      "timestamp": 1797840060000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "user",
+      "content": "Now change it to sum 1 to 1000, run it again, and reply with only the number.",
+      "timestamp": 1797840060000
+     }
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "Path('hello.py').write_text('print(sum(range(1, 1001)))\\n')\nprint(bash('python3 hello.py'))"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 196,
+       "output": 61,
+       "cacheRead": 4224,
+       "cacheWrite": 0,
+       "totalTokens": 4481,
+       "cost": {
+        "input": 1.9600000000000002e-05,
+        "output": 2.4400000000000004e-05,
+        "cacheRead": 4.224e-05,
+        "cacheWrite": 0.0,
+        "total": 8.624000000000001e-05
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797840060100
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "Path('hello.py').write_text('print(sum(range(1, 1001)))\\n')\nprint(bash('python3 hello.py'))"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 196,
+       "output": 61,
+       "cacheRead": 4224,
+       "cacheWrite": 0,
+       "totalTokens": 4481,
+       "cost": {
+        "input": 1.9600000000000002e-05,
+        "output": 2.4400000000000004e-05,
+        "cacheRead": 4.224e-05,
+        "cacheWrite": 0.0,
+        "total": 8.624000000000001e-05
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797840060100
+     }
+    },
+    {
+     "type": "tool_execution_start",
+     "toolCallId": "call_0",
+     "toolName": "python_repl",
+     "args": {
+      "code": "Path('hello.py').write_text('print(sum(range(1, 1001)))\\n')\nprint(bash('python3 hello.py'))"
+     }
+    },
+    {
+     "type": "tool_execution_end",
+     "toolCallId": "call_0",
+     "toolName": "python_repl",
+     "result": {
+      "content": [
+       {
+        "type": "text",
+        "text": "500500\n"
+       }
+      ]
+     },
+     "isError": false
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_0",
+      "toolName": "python_repl",
+      "content": [
+       {
+        "type": "text",
+        "text": "500500\n"
+       }
+      ],
+      "isError": false,
+      "timestamp": 1797840061900
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "toolResult",
+      "toolCallId": "call_0",
+      "toolName": "python_repl",
+      "content": [
+       {
+        "type": "text",
+        "text": "500500\n"
+       }
+      ],
+      "isError": false,
+      "timestamp": 1797840061900
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "toolCall",
+        "id": "call_0",
+        "name": "python_repl",
+        "arguments": {
+         "code": "Path('hello.py').write_text('print(sum(range(1, 1001)))\\n')\nprint(bash('python3 hello.py'))"
+        }
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 196,
+       "output": 61,
+       "cacheRead": 4224,
+       "cacheWrite": 0,
+       "totalTokens": 4481,
+       "cost": {
+        "input": 1.9600000000000002e-05,
+        "output": 2.4400000000000004e-05,
+        "cacheRead": 4.224e-05,
+        "cacheWrite": 0.0,
+        "total": 8.624000000000001e-05
+       }
+      },
+      "stopReason": "toolUse",
+      "timestamp": 1797840060100
+     },
+     "toolResults": [
+      {
+       "role": "toolResult",
+       "toolCallId": "call_0",
+       "toolName": "python_repl",
+       "content": [
+        {
+         "type": "text",
+         "text": "500500\n"
+        }
+       ],
+       "isError": false,
+       "timestamp": 1797840061900
+      }
+     ]
+    },
+    {
+     "type": "turn_start"
+    },
+    {
+     "type": "message_start",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "500500"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 158,
+       "output": 9,
+       "cacheRead": 4352,
+       "cacheWrite": 0,
+       "totalTokens": 4519,
+       "cost": {
+        "input": 1.58e-05,
+        "output": 3.6000000000000003e-06,
+        "cacheRead": 4.3520000000000003e-05,
+        "cacheWrite": 0.0,
+        "total": 6.292e-05
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797840062000
+     }
+    },
+    {
+     "type": "message_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "500500"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 158,
+       "output": 9,
+       "cacheRead": 4352,
+       "cacheWrite": 0,
+       "totalTokens": 4519,
+       "cost": {
+        "input": 1.58e-05,
+        "output": 3.6000000000000003e-06,
+        "cacheRead": 4.3520000000000003e-05,
+        "cacheWrite": 0.0,
+        "total": 6.292e-05
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797840062000
+     }
+    },
+    {
+     "type": "turn_end",
+     "message": {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "500500"
+       }
+      ],
+      "api": "openai-completions",
+      "provider": "agentenv",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "usage": {
+       "input": 158,
+       "output": 9,
+       "cacheRead": 4352,
+       "cacheWrite": 0,
+       "totalTokens": 4519,
+       "cost": {
+        "input": 1.58e-05,
+        "output": 3.6000000000000003e-06,
+        "cacheRead": 4.3520000000000003e-05,
+        "cacheWrite": 0.0,
+        "total": 6.292e-05
+       }
+      },
+      "stopReason": "stop",
+      "timestamp": 1797840062000
+     },
+     "toolResults": []
+    },
+    {
+     "type": "agent_end",
+     "messages": []
+    }
+   ],
+   "aux": [
+    {
+     "name": "turn",
+     "record": {
+      "type": "agentenv.turn",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "effort": "high",
+      "session_id": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01"
+     },
+     "after": 0
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 4420,
+       "output_tokens": 61,
+       "total_tokens": 4481,
+       "cache_read_tokens": 4224,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T08:01:00.100Z",
+      "timestamp": "2026-12-21T08:01:01.500Z",
+      "cost_usd": 8.624000000000001e-05
+     },
+     "after": 5
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c06",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:01:00.000Z",
+       "message": {
+        "role": "user",
+        "content": "Now change it to sum 1 to 1000, run it again, and reply with only the number.",
+        "timestamp": 1797840060000
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c07",
+       "parentId": "1a2b3c06",
+       "timestamp": "2026-12-21T08:01:01.500Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "toolCall",
+          "id": "call_0",
+          "name": "python_repl",
+          "arguments": {
+           "code": "Path('hello.py').write_text('print(sum(range(1, 1001)))\\n')\nprint(bash('python3 hello.py'))"
+          }
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 196,
+         "output": 61,
+         "cacheRead": 4224,
+         "cacheWrite": 0,
+         "totalTokens": 4481,
+         "cost": {
+          "input": 1.9600000000000002e-05,
+          "output": 2.4400000000000004e-05,
+          "cacheRead": 4.224e-05,
+          "cacheWrite": 0.0,
+          "total": 8.624000000000001e-05
+         }
+        },
+        "stopReason": "toolUse",
+        "timestamp": 1797840060100
+       }
+      }
+     },
+     "after": 8
+    },
+    {
+     "name": "calls",
+     "record": {
+      "prime": {
+       "reasoning_effort": "high"
+      },
+      "type": "agentenv.model_call",
+      "via": "relay",
+      "model": "PrimeIntellect/INTELLECT-4",
+      "status": 200,
+      "outcome": "answered",
+      "usage": {
+       "input_tokens": 4510,
+       "output_tokens": 9,
+       "total_tokens": 4519,
+       "cache_read_tokens": 4352,
+       "input_includes_cache": true
+      },
+      "started": "2026-12-21T08:01:02.000Z",
+      "timestamp": "2026-12-21T08:01:02.600Z",
+      "cost_usd": 6.292000000000001e-05
+     },
+     "after": 13
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c08",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:01:01.900Z",
+       "message": {
+        "role": "toolResult",
+        "toolCallId": "call_0",
+        "toolName": "python_repl",
+        "content": [
+         {
+          "type": "text",
+          "text": "500500\n"
+         }
+        ],
+        "isError": false,
+        "timestamp": 1797840061900
+       }
+      }
+     },
+     "after": 17
+    },
+    {
+     "name": "session",
+     "record": {
+      "type": "prime.session",
+      "session": "019b2a10-0c1e-7a40-9d1b-5e6f7a8b9c01",
+      "parent": null,
+      "entry": {
+       "type": "message",
+       "id": "1a2b3c09",
+       "parentId": null,
+       "timestamp": "2026-12-21T08:01:02.600Z",
+       "message": {
+        "role": "assistant",
+        "content": [
+         {
+          "type": "text",
+          "text": "500500"
+         }
+        ],
+        "api": "openai-completions",
+        "provider": "agentenv",
+        "model": "PrimeIntellect/INTELLECT-4",
+        "usage": {
+         "input": 158,
+         "output": 9,
+         "cacheRead": 4352,
+         "cacheWrite": 0,
+         "totalTokens": 4519,
+         "cost": {
+          "input": 1.58e-05,
+          "output": 3.6000000000000003e-06,
+          "cacheRead": 4.3520000000000003e-05,
+          "cacheWrite": 0.0,
+          "total": 6.292e-05
+         }
+        },
+        "stopReason": "stop",
+        "timestamp": 1797840062000
+       }
+      }
+     },
+     "after": 17
+    }
+   ],
+   "usage": {
+    "tool_call_count": 1,
+    "input_tokens": 8930,
+    "output_tokens": 70,
+    "total_tokens": 9000,
+    "cache_read_tokens": 8576,
+    "input_includes_cache": true,
+    "cost_usd": 0.00014916,
+    "models": [
+     {
+      "model": "PrimeIntellect/INTELLECT-4",
+      "calls": 2,
+      "input_tokens": 8930,
+      "output_tokens": 70,
+      "cache_read_tokens": 8576,
+      "input_includes_cache": true,
+      "cost_usd": 0.00014916
+     }
+    ],
+    "provider_details": {
+     "model_calls": 2
+    }
+   }
+  }
+ ]
+}

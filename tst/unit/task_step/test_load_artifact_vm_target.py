@@ -248,7 +248,10 @@ class TestContainerPathUnchanged:
         step = LoadArtifactTaskStep(id="s", version=None, sandbox_name="mk", container_name="c", urls=["https://x/y"])
 
         with pytest.raises(type(failure)):
-            await step._load_url_into_container(_Vm(), "c", "https://x/y", "/work/y")
+            vm = _Vm()
+            await step._load_into_container(
+                vm, "c", lambda vm_temp: step._load_url_onto_vm(vm, "https://x/y", vm_temp), "/work/y"
+            )
 
         assert scripts[-1].startswith("rm -f /tmp/_load_url_")
 

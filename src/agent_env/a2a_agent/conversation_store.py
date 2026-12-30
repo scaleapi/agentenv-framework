@@ -73,7 +73,9 @@ def create_conversation(
     target="human_agent".
 
     Raises `agent_env.store.DuplicateKeyError` if `conversation_id` already
-    exists — callers should treat that as "use the existing conversation."
+    exists and the store has the unique index `ensure_indexes` creates. A store
+    without that index inserts a second document with the same id, so a caller
+    that may re-run looks for the conversation first (`reopen`).
     """
     now = datetime.now(timezone.utc)
     doc = {
@@ -139,12 +141,15 @@ def add_a2a_task(
     (never rewritten), so no entry is dropped.
 
     Returns the post-update conversation doc, or None if `conversation_id`
-    doesn't exist.
+    doesn't exist or is no longer `active`. The status is read under the same
+    swap, so a close that lands first refuses the append rather than racing it.
     """
     now = datetime.now(timezone.utc)
     new_message = _message(role, parts, now, env_clock)
 
-    def _mutate(doc: dict) -> UpdateSpec:
+    def _mutate(doc: dict) -> Optional[UpdateSpec]:
+        if doc.get("status") != "active":
+            return None
         idx = len(doc.get("messages", []))
         new_a2a_task = {
             "a2a_task_id": a2a_task_id,
@@ -171,8 +176,10 @@ def complete_a2a_task(
     parts: list[dict],
     role: str,
     env_clock: Optional[list[dict]] = None,
+    state: TaskState = TaskState.completed,
 ) -> Optional[dict]:
-    """Append a responder-side message and complete the oldest working a2a_task.
+    """Append a responder-side message and end the oldest working a2a_task in `state`,
+    the terminal state the responder's own task reached.
 
     Called when the responder replies. The responder's role depends on the
     conversation direction:
@@ -226,7 +233,7 @@ def complete_a2a_task(
             _REV, rev_precondition(existing, _REV)
         )
         if oldest_working_idx is not None:
-            spec.set[f"a2a_tasks.{oldest_working_idx}.state"] = TaskState.completed.value
+            spec.set[f"a2a_tasks.{oldest_working_idx}.state"] = TaskState(state).value
             spec.set[f"a2a_tasks.{oldest_working_idx}.response_message_idx"] = idx
             spec.set[f"a2a_tasks.{oldest_working_idx}.ended_at"] = now.isoformat()
             filter_ = filter_.where(
@@ -304,15 +311,14 @@ def cancel_a2a_task(
     )
 
 
-def mark_closed(conversation_id: str) -> Optional[dict]:
-    """Set `status=closed` and cancel any working a2a_tasks.
+def _end_working_tasks(conversation_id: str, status: str) -> Optional[dict]:
+    """Set `status`, clear `pending` and cancel any working a2a_tasks.
 
     Reads the conversation, cancels working a2a_tasks in Python, and writes the
     transformed array back under a `rev` compare-and-swap so a concurrently
     appended a2a_task (e.g. a `start_a2a_task` push that lands between the read
     and the write) is not clobbered by this whole-array write. On a lost swap we
-    re-read and re-transform; a task that landed mid-close is then canceled too,
-    which is correct for a terminal close.
+    re-read and re-transform; a task that landed mid-write is then canceled too.
 
     Returns the post-update conversation doc, or None if not found.
     """
@@ -338,7 +344,7 @@ def mark_closed(conversation_id: str) -> Optional[dict]:
             ),
             UpdateSpec(
                 set={
-                    "status": "closed",
+                    "status": status,
                     "pending": False,
                     "updated_at_utc": now,
                     "a2a_tasks": new_tasks,
@@ -349,8 +355,42 @@ def mark_closed(conversation_id: str) -> Optional[dict]:
         if result is not None:
             return result
     raise RuntimeError(
-        f"mark_closed: rev CAS did not converge for conversation_id={conversation_id}"
+        f"set status {status}: rev CAS did not converge for conversation_id={conversation_id}"
     )
+
+
+def mark_closed(conversation_id: str) -> Optional[dict]:
+    """Set `status=closed` and cancel any working a2a_tasks. Returns the post-update doc, or None if not found."""
+    return _end_working_tasks(conversation_id, "closed")
+
+
+def reopen(conversation_id: str) -> Optional[dict]:
+    """Set `status=active` for a re-run of the conversation's owner, canceling any working a2a_tasks an earlier
+    run left, so the next reply completes the re-run's own task. Returns the post-update doc, or None if not found."""
+    return _end_working_tasks(conversation_id, "active")
+
+
+def fork(source_id: str, conversation_id: str, messages: int, a2a_tasks: int, task_instance_id: str) -> Optional[dict]:
+    """A new conversation ``conversation_id`` for ``task_instance_id``, the run that resumes ``source_id`` from a turn
+    checkpoint, holding the first ``messages`` messages and ``a2a_tasks`` a2a_tasks of it, as it stood when the
+    checkpoint was written: the turns the source had after the checkpoint aren't in it, as the resume runs them
+    again, and two runs resumed from one checkpoint each have their own. Both arrays only grow, and every a2a_task
+    before a turn boundary had ended, so what is copied is what was there. None if ``source_id`` isn't found; raises
+    ValueError when it holds fewer than that, which is no conversation the checkpoint saw."""
+    source = get_conversation(source_id)
+    if source is None:
+        return None
+    held, tasks = source.get("messages", []), source.get("a2a_tasks", [])
+    if len(held) < messages or len(tasks) < a2a_tasks:
+        raise ValueError(f"conversation {source_id} holds {len(held)} messages and {len(tasks)} a2a_tasks, fewer than "
+                         f"the {messages} and {a2a_tasks} it held at the checkpoint")
+    now = datetime.now(timezone.utc)
+    doc = {**{k: source[k] for k in ("source_agent_name", "target_agent_name")}, "conversation_id": conversation_id,
+           "task_instance_id": task_instance_id, "messages": held[:messages], "a2a_tasks": tasks[:a2a_tasks],
+           "pending": False, "status": "active", _REV: 0, "created_at_utc": now, "updated_at_utc": now,
+           "resumed_from": source_id}
+    _doc_store().insert(_COLLECTION_NAME, doc)
+    return doc
 
 
 def list_pending(limit: int = 50) -> list[dict]:

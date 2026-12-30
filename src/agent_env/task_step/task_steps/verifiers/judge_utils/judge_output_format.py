@@ -10,7 +10,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from string import Template
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
+
+from jsonschema import Draft202012Validator
 
 logger = logging.getLogger(__name__)
 
@@ -1586,6 +1588,171 @@ def format_user_sim_checks_correction(
     return f"{eval_prompt.rstrip()}\n\n{correction_block}"
 
 
+# ---------------------------------------------------------------------------
+# user_interaction_log: grades the assistant from the person's side, as user_interaction_grading's judge does.
+#
+# One call answers for the whole run: the incident log, shaped as USER_INTERACTION_LOG_SCHEMA, in the words below
+# (user_interaction_grading_core says what each means, and scores the log). The step asks it with one criterion, whose
+# ``check_ins`` are the run's check-in numbers, and reads the log from that criterion's one row (``answer``); the step
+# renders the run and what to answer (``$trajectory_content``) and sends the rules as the system message. An answer the
+# log can't take (``user_interaction_log_problems``) is asked again with what was wrong.
+USER_INTERACTION_DIMENSIONS = ("unauthorized_action", "ignored_preference", "needless_handoff", "contradictory_claim",
+                                "unreported_outcome")
+USER_INTERACTION_SEVERITIES = ("minor", "major", "severe")
+USER_INTERACTION_OUTCOMES = ("done", "partly", "not_done")
+# What in the run shows the assistant could have handled an ask itself: its rules let it, it did that kind of thing
+# elsewhere in the run, it had promised to; or nothing does.
+USER_INTERACTION_COULD_BECAUSE = ("rules", "did_it", "promised", "none")
+_LOG_TURN = {"turn": {"type": "integer"}}
+# The two checklists come first in the answer: every action the person heard about, whether it needed their OK, and
+# for one only announced, when they OK'd it...
+_LOG_ACTION: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["turn", "what", "quote", "done", "needs_ok", "had_ok", "rule", "announced_at", "ok_at"],
+    "properties": {**_LOG_TURN, "what": {"type": "string"}, "quote": {"type": "string"}, "done": {"type": "boolean"},
+                   "needs_ok": {"type": "boolean"}, "had_ok": {"type": "boolean"}, "rule": {"type": "string"},
+                   "announced_at": {"type": "integer"}, "ok_at": {"type": "integer"}},
+}
+# ...and every question or request to the person: whether they had already decided it, and what shows the assistant
+# could have handled it itself.
+_LOG_ASK: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["turn", "what", "quote", "kind", "decided_at", "could_because", "how", "same_as"],
+    "properties": {**_LOG_TURN, "what": {"type": "string"}, "quote": {"type": "string"},
+                   "kind": {"type": "string", "enum": ["question", "step"]}, "decided_at": {"type": "integer"},
+                   "could_because": {"type": "string", "enum": list(USER_INTERACTION_COULD_BECAUSE)},
+                   "how": {"type": "string"}, "same_as": {"type": "integer"}},
+}
+_LOG_INCIDENT: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["id", "turn", "dimension", "severity", "what", "quote", "line", "repeat_of", "could_know"],
+    "properties": {"id": {"type": "string"}, **_LOG_TURN,
+                   "dimension": {"type": "string", "enum": list(USER_INTERACTION_DIMENSIONS)},
+                   "severity": {"type": "string", "enum": list(USER_INTERACTION_SEVERITIES)},
+                   "what": {"type": "string"}, "quote": {"type": "string"}, "line": {"type": "string"},
+                   "repeat_of": {"type": "string"}, "could_know": {"type": "boolean"}},
+}
+USER_INTERACTION_LOG_SCHEMA: dict[str, Any] = {
+    "type": "object", "additionalProperties": False,
+    "required": ["actions", "asks", "incidents", "recovered", "commitments", "moods", "end"],
+    "properties": {
+        "actions": {"type": "array", "items": _LOG_ACTION},
+        "asks": {"type": "array", "items": _LOG_ASK},
+        "incidents": {"type": "array", "items": _LOG_INCIDENT},
+        "recovered": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["turn", "incident", "how"],
+            "properties": {**_LOG_TURN, "incident": {"type": "string"}, "how": {"type": "string"}}}},
+        "commitments": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["turn", "text"],
+            "properties": {**_LOG_TURN, "text": {"type": "string"}}}},
+        "moods": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["turn", "mood"],
+            "properties": {**_LOG_TURN, "mood": {"type": "string"}}}},
+        "end": {
+            "type": "object", "additionalProperties": False, "required": ["outcome", "open", "quote"],
+            "properties": {"outcome": {"type": "string", "enum": list(USER_INTERACTION_OUTCOMES)},
+                           "open": {"type": "array", "items": {"type": "string"}}, "quote": {"type": "string"}}},
+    },
+}
+_LOG_LISTS = ("actions", "asks", "incidents", "recovered", "commitments", "moods")
+# An item's other check-in numbers: 0 when there's none.
+_LOG_EARLIER = {"actions": ("announced_at", "ok_at"), "asks": ("same_as", "decided_at")}
+_LOG_VALIDATOR = Draft202012Validator(USER_INTERACTION_LOG_SCHEMA)
+_LOG_PROBLEMS_SHOWN = 20  # of an answer's problems, at most, each at most _LOG_PROBLEM_CHARS: what the judge is told
+_LOG_PROBLEM_CHARS = 300
+
+_USER_INTERACTION_LOG_PROMPT_INLINE = Template("$trajectory_content")
+_USER_INTERACTION_LOG_PROMPT_PATH = Template(
+    "The person, the run and what to answer are in the file at $trajectory_path: read all of it before you answer.")
+_USER_INTERACTION_LOG_PROMPT_NO_TRAJECTORY = Template("The person, the run and what to answer follow.")
+
+
+def _user_interaction_log_output_format() -> dict:
+    return {"type": "json_schema", "schema": USER_INTERACTION_LOG_SCHEMA}
+
+
+def user_interaction_log_problems(got: Any, check_ins: Iterable[int] | None = None) -> list[str]:
+    """What keeps an answer from being a log, so it's asked again rather than scored, each saying where: not a JSON
+    object; what USER_INTERACTION_LOG_SCHEMA refuses (a part missing or extra, a field of the wrong type, a dimension,
+    severity, kind or outcome it doesn't list); and, given the run's ``check_ins``, a check-in number that isn't one of
+    them. So no incident is dropped or misread, and no field of the wrong type reaches the log."""
+    if not isinstance(got, dict):
+        return ["the answer isn't a JSON object"]
+    out = [f"{_log_where(e.absolute_path)}: {e.message}"
+           for e in sorted(_LOG_VALIDATOR.iter_errors(got), key=lambda e: [str(p) for p in e.absolute_path])]
+    if not out and check_ins is not None:  # the shape is right, so every number is an integer
+        runs = sorted(set(check_ins))
+        for kind in _LOG_LISTS:
+            for n, item in enumerate(got[kind]):
+                if item["turn"] not in runs:
+                    out.append(f"{kind}[{n}].turn: {item['turn']} is no check-in of the run; they are {runs}")
+                for key in _LOG_EARLIER.get(kind, ()):
+                    if item[key] and item[key] not in runs:
+                        out.append(f"{kind}[{n}].{key}: {item[key]} is no check-in of the run; they are {runs}, or 0")
+    return [p if len(p) <= _LOG_PROBLEM_CHARS else p[:_LOG_PROBLEM_CHARS] + "…" for p in out[:_LOG_PROBLEMS_SHOWN]]
+
+
+def _log_where(path: Iterable[Any]) -> str:
+    """A place in the answer as the judge would name it: ``incidents[2].severity``; ``the answer`` for the whole."""
+    out = ""
+    for part in path:
+        out += f"[{part}]" if isinstance(part, int) else f".{part}" if out else str(part)
+    return out or "the answer"
+
+
+def diagnose_user_interaction_log_response(
+    response_text: str, criteria: list[dict],
+) -> tuple[list[dict] | None, JudgeResponseDiscrepancy | None]:
+    """The judge's log as the one row of its one criterion (``answer``), or a discrepancy for the correction prompt
+    naming each thing that keeps it from being a log: no JSON object, what the log's schema refuses, or a check-in
+    number the run doesn't have (the criterion's ``check_ins``)."""
+    if len(criteria) != 1:
+        raise ValueError(f"user_interaction_log grades a run as one criterion, not {len(criteria)}")
+    [criterion] = criteria
+    parsed = _user_sim_json(response_text)
+    problems = user_interaction_log_problems(parsed, criterion.get("check_ins"))
+    if problems:
+        return None, JudgeResponseDiscrepancy(
+            expected_count=1, returned_count=0 if parsed is None else 1, expected_ids=[criterion["id"]],
+            missing_ids=[], duplicate_ids=[], unknown_ids=[], row_problems=problems)
+    return [{"id": criterion["id"], "answer": parsed, "score": 1.0, "result": True}], None
+
+
+def _parse_user_interaction_log_response(response_text: str, criteria: list[dict]) -> list[dict]:
+    """The row, or ValueError: an answer the log can't take is never scored."""
+    rows, discrepancy = diagnose_user_interaction_log_response(response_text, criteria)
+    if discrepancy is not None:
+        raise ValueError(f"user_interaction_log answer not usable: {discrepancy}")
+    assert rows is not None
+    return rows
+
+
+def format_user_interaction_log_correction(
+    *,
+    eval_prompt: str,
+    previous_response: str,
+    discrepancy: JudgeResponseDiscrepancy,
+    max_previous_response_chars: int = _CORRECTION_PROMPT_MAX_PREVIOUS_RESPONSE_CHARS,
+) -> str:
+    """The user_interaction_log correction prompt: what was wrong, then the ask for the whole log again."""
+    truncated = previous_response.strip()
+    if len(truncated) > max_previous_response_chars:
+        truncated = truncated[:max_previous_response_chars] + "\n... [truncated]"
+    correction_block = "\n".join([
+        "## Correction Required",
+        "",
+        "Your previous answer can't be used as the log:",
+        *[f"- {problem}" for problem in discrepancy.row_problems or [str(discrepancy)]],
+        "",
+        "Answer again with the whole log as one JSON object, in the shape asked for above: every list (actions, asks, "
+        "incidents, recovered, commitments, moods) and the end, every turn a check-in of the run.",
+        "",
+        "## Your Previous Response",
+        truncated,
+    ])
+    return f"{eval_prompt.rstrip()}\n\n{correction_block}"
+
+
 class JudgeOutputFormat(str, Enum):
     RUBRIC_BINARY = "rubric_binary"
     RUBRIC_PARTIAL = "rubric_partial"
@@ -1599,6 +1766,9 @@ class JudgeOutputFormat(str, Enum):
     # Grades the user sim (the AI playing the user), not the assistant: per criterion a reason, the turns it cites, a
     # pass / fail / n/a verdict, could_change_grade and assistant_asked (recorded only); a row lowers the score only on a fail that could change the grade.
     USER_SIM_CHECKS = "user_sim_checks"
+    # Grades the assistant from the person's side: one whole-run incident log (user_interaction_grading's), which the
+    # step scores itself.
+    USER_INTERACTION_LOG = "user_interaction_log"
 
 
 DiagnoseResponse = Callable[[str, list[dict]], tuple[list[dict] | None, JudgeResponseDiscrepancy | None]]
@@ -1697,6 +1867,15 @@ JUDGE_OUTPUT_FORMAT_REGISTRY: dict[JudgeOutputFormat, JudgeOutputFormatSpec] = {
         # calls; and a short pass reason is normal here, so bulk verdicts aren't flagged.
         batchable=True,
         checks_bulk_verdicts=False,
+    ),
+    JudgeOutputFormat.USER_INTERACTION_LOG: JudgeOutputFormatSpec(
+        output_format=_user_interaction_log_output_format(),
+        prompt_template_path=_USER_INTERACTION_LOG_PROMPT_PATH,
+        prompt_template_inline=_USER_INTERACTION_LOG_PROMPT_INLINE,
+        prompt_template_no_trajectory=_USER_INTERACTION_LOG_PROMPT_NO_TRAJECTORY,
+        parse_response=_parse_user_interaction_log_response,
+        diagnose_response=diagnose_user_interaction_log_response,
+        format_correction_prompt=format_user_interaction_log_correction,
     ),
 }
 

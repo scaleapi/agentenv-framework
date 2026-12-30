@@ -1,0 +1,120 @@
+{
+ "schema_version": "ATIF-v1.8",
+ "session_id": "ctx-proxy-chat",
+ "agent": {
+  "name": "agentenv-proxy",
+  "version": "1.0.0"
+ },
+ "steps": [
+  {
+   "step_id": 1,
+   "timestamp": "2026-12-18T18:14:12.560279Z",
+   "source": "user",
+   "message": "Create hello.py that prints the sum of the integers 1 to 100, run it with python3 using the bash tool, and reply with only the number it prints.",
+   "extra": {
+    "agentenv": {
+     "context_id": "ctx-proxy-chat",
+     "task_id": "ab6d0f89-567d-4471-b0c2-8e08c07d227a",
+     "message_id": "b4a6dcbdebbc4d208dce5fe7a74fa263",
+     "turn": 3
+    }
+   }
+  },
+  {
+   "step_id": 2,
+   "timestamp": "2026-12-18T18:14:12.560412Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "",
+   "reasoning_content": "The user wants me to:\n1. Create a file called hello.py that prints the sum of integers 1 to 100\n2. Run it with python3 using bash\n3. Reply with only the number it prints\n\nLet me first create the file, then run it.\n\nThe sum of integers from 1 to 100 is 100 * 101 / 2 = 5050.\n\nI'll create the Python file and then run it.",
+   "tool_calls": [
+    {
+     "tool_call_id": "toolu_vrtx_01XAQD4qDj6KaHDyZUHd9axc",
+     "function_name": "bash",
+     "arguments": {
+      "command": "cat > hello.py << 'EOF'\nprint(sum(range(1, 101)))\nEOF\npython3 hello.py"
+     }
+    }
+   ],
+   "observation": {
+    "results": [
+     {
+      "source_call_id": "toolu_vrtx_01XAQD4qDj6KaHDyZUHd9axc",
+      "content": "5050\n",
+      "extra": {
+       "agentenv": {
+        "exit_code": 0
+       }
+      }
+     }
+    ]
+   },
+   "metrics": {
+    "prompt_tokens": 648,
+    "cached_tokens": 0,
+    "completion_tokens": 192,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "reasoning": [
+      {
+       "chars": 319,
+       "visibility": "raw",
+       "signature": "EqcECoQBCCQQAhgCKkDGLazIOC6uiqt98MsEH1bIIpm/kHd5admnnQO/r8Xkres2S7Wheblxgx4+Nez0Q6qRkdslbrgqDTmlSr0AsAEPMhljbGF1ZGUtaGFpa3UtNC01LTIwMjUxMDAxOABCCHRoaW5raW5nWgw0Nzg0NTY3OTEwNjWoAfXvldkGEgzlyOPzG1hQxXANSNIaDHhUBg1Kb6T47AHctSIwG8WjizxUfVWeRO9W+q0sgoXeRCCwh3Zy2jD5a1T8utsItXBQK2Z/iCNKQSWyTx6IKs8CU9f2ttoB2ncxTd6fr1bVedaDwkZhGPsKabXXXnhvkTUjMCtBuiB6g8mu83Dw64fWnt+j5UGe3ngLWTIB5qpmOaS6DZN5fRRth+Z9PDKv4Ezu7cFpV3WJP9nD/tttJLM+9wl3CJ1aYYPmtXjTXCgoY783ybxsrBqoRW+SrINhhE8zSehKHpN/P7mwdS4mnN9WNW+76vLe+9YMBEJHbnsJgr3tJxRXBQE+E/giw/7Cd64eXMVGBZWyNMsMeV3LfM7zj+urO3J/6Xd+tuwkbIRrS6BEkELcaSPDwWDTLWz5/rptdF1O3i068s6Kg8smZdbEHpXja219X4guxc6WfKbvQNq20ZlC3Vy41ihF4a58ck1h/QsXyWOcvlxpdv4c68HUYzGKQx1fTT1bUTyfztq1A74JgcO1BE3qYRlXne/X0NKEMne6Zrz0fbmOzVoL7bIYAQ=="
+      }
+     ]
+    }
+   }
+  },
+  {
+   "step_id": 3,
+   "timestamp": "2026-12-18T18:14:14.135992Z",
+   "source": "agent",
+   "model_name": "anthropic/claude-haiku-4-5",
+   "message": "5050",
+   "metrics": {
+    "prompt_tokens": 859,
+    "cached_tokens": 0,
+    "completion_tokens": 5,
+    "extra": {
+     "agentenv": {
+      "cache_write_tokens": 0
+     }
+    }
+   },
+   "llm_call_count": 1,
+   "extra": {
+    "agentenv": {
+     "state": "completed"
+    }
+   }
+  }
+ ],
+ "final_metrics": {
+  "total_prompt_tokens": 1507,
+  "total_completion_tokens": 197,
+  "total_cached_tokens": 0,
+  "total_steps": 3,
+  "extra": {
+   "agentenv": {
+    "total_cache_write_tokens": 0
+   }
+  }
+ },
+ "extra": {
+  "agentenv": {
+   "version": "1.2",
+   "native_format": "agentenv-proxy/v1",
+   "adapter": {
+    "name": "agentenv-proxy-atif",
+    "version": "1.0.0"
+   }
+  }
+ }
+}

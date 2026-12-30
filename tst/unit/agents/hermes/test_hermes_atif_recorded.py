@@ -86,9 +86,12 @@ def test_each_model_call_and_failed_attempt_hermes_recorded_is_one_step_and_no_e
     made = [r for r in records if r["type"] == "post_api_request"
             or r["type"] == "post_auxiliary_call" and not r.get("error")]
 
+    # A failed task's own error goes on its closing step, as the SDK wrote it live; every other error is a call's.
+    task_errors = [turn["turn"]["error"] for turn in RECORDINGS.data(scenario)["turns"] if turn["turn"].get("error")]
     assert sum(step["llm_call_count"] for step in steps) == len(made)
-    assert sum("error" in profile_of(step) and step["llm_call_count"] == 0 for step in steps) == len(
-        [r for r in records if r["type"] == "api_request_error"])
+    call_errors = [step for step in steps if "error" in profile_of(step) and step["llm_call_count"] == 0
+                   and profile_of(step)["error"] not in task_errors]
+    assert len(call_errors) == len([r for r in records if r["type"] == "api_request_error"])
     assert {call for call in calls(run.document) if ":" not in call} == {
         r["tool_call_id"] for r in records if r["type"] in ("pre_tool_call", "post_tool_call")}
     assert "unmatched" not in profile_of(run.document)

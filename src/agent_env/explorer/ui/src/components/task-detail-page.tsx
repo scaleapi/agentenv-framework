@@ -27,10 +27,8 @@ import {
   type RubricCriterion,
   type VerificationResults,
 } from './rubric-grading-results';
-import {
-  isRubricsVerifierStep,
-  selectFinalScore,
-} from '../lib/verifier-classification';
+import { isRubricsVerifierStep } from '../lib/verifier-classification';
+import { resultColorClass, resultLineOf } from '../lib/result-line';
 import { TaskInstanceViewer, type TaskStepRef } from './task-instance-viewer';
 import { RunGroupStepFunnel } from './run-group-step-funnel';
 import { StepsPipeline } from './steps-pipeline';
@@ -69,41 +67,12 @@ function formatDuration(seconds: number | null | undefined): string {
   return `${hours}h ${mins}m`;
 }
 
-// First verification only — multi-rubric detail belongs in RubricMatrix.
+// The headline score the run's stored result was decided on; null for a run without one.
 function getInstanceScore(inst: Record<string, unknown>): number | null {
-  if (inst.status !== 'completed') return null;
-  const context = inst.context as Record<string, unknown> | null;
-  if (!context) return null;
-  const metadata = context.metadata as Record<string, unknown> | undefined;
-  return selectFinalScore(
-    metadata?.verifications as Record<string, unknown> | undefined,
-  );
+  return resultLineOf(inst)?.score ?? null;
 }
 
-function getInstanceVerificationCount(inst: Record<string, unknown>): number {
-  const context = inst.context as Record<string, unknown> | null;
-  if (!context) return 0;
-  const metadata = context.metadata as Record<string, unknown> | undefined;
-  const verifications = metadata?.verifications as
-    | Record<string, unknown>
-    | undefined;
-  return verifications ? Object.keys(verifications).length : 0;
-}
-
-// binary: pass iff score === 1 (ALL_PASS/ANY_PASS). gradient: partial credit
-// (WEIGHTED_AVERAGE per-instance + group-header means).
-type ScoreColorMode = 'binary' | 'gradient';
-
-function aggregatorColorMode(
-  aggregator: string | null | undefined,
-): ScoreColorMode {
-  return aggregator === 'weighted_average' ? 'gradient' : 'binary';
-}
-
-function getScoreColorClass(score: number, mode: ScoreColorMode): string {
-  if (mode === 'binary') {
-    return score >= 1 ? 'text-green-500' : 'text-red-500';
-  }
+function getScoreColorClass(score: number): string {
   if (score >= 0.75) return 'text-green-500';
   if (score >= 0.25) return 'text-yellow-500';
   return 'text-red-500';
@@ -258,7 +227,6 @@ interface InstanceRowProps {
   isFullInstanceLoading: boolean;
   fullInstanceError: string | null;
   onRetryFullInstance: () => void;
-  scoreColorMode: ScoreColorMode;
   // Ordered {id, prompt_id} from the task definition. Forwarded to TaskInstanceViewer to label trajectories by step.id and sort in pipeline order.
   taskSteps: TaskStepRef[];
   // Deep-linked instance_id: the matching row briefly highlights and scrolls in.
@@ -276,7 +244,6 @@ function InstanceRow({
   rubricsCriteria,
   rubricsAggregator,
   fullInstance,
-  scoreColorMode,
   isFullInstanceLoading,
   fullInstanceError,
   onRetryFullInstance,
@@ -295,8 +262,7 @@ function InstanceRow({
         | undefined
     )?.workflow_id) as string | undefined;
   const isExpanded = !isPending && expandedInstance === instId;
-  const instScore = getInstanceScore(inst);
-  const verificationCount = getInstanceVerificationCount(inst);
+  const resultLine = resultLineOf(inst);
   const instModel = getInstanceModel(inst);
   const panelId = `instance-panel-${instId}`;
   const panelRef = useRef<HTMLTableRowElement | null>(null);
@@ -504,33 +470,14 @@ function InstanceRow({
           )}
         </td>
         <td className="px-3 py-2">
-          {instScore != null ? (
+          {resultLine ? (
             <span
-              className={`inline-flex items-center gap-1 text-xs font-medium ${getScoreColorClass(
-                instScore,
-                scoreColorMode,
+              className={`block max-w-[22rem] truncate text-xs font-medium ${resultColorClass(
+                resultLine,
               )}`}
-              title={
-                verificationCount > 1
-                  ? `Score from first of ${verificationCount} rubrics — see Rubric Verifier Matrix below for full detail`
-                  : undefined
-              }
+              title={resultLine.text}
             >
-              {scoreColorMode === 'binary' ? (
-                instScore >= 1 ? (
-                  <CheckCircle2 size={12} aria-hidden />
-                ) : (
-                  <XCircle size={12} aria-hidden />
-                )
-              ) : instScore >= 0.75 ? (
-                <CheckCircle2 size={12} aria-hidden />
-              ) : instScore < 0.25 ? (
-                <XCircle size={12} aria-hidden />
-              ) : null}
-              {(instScore * 100).toFixed(0)}%
-              {verificationCount > 1 ? (
-                <span className="text-[var(--muted-foreground)] ml-0.5">*</span>
-              ) : null}
+              {resultLine.text}
             </span>
           ) : (
             <span className="text-xs text-[var(--muted-foreground)]">--</span>
@@ -755,10 +702,8 @@ function GroupHeaderRow({
           <span
             className={`inline-flex items-center gap-1 text-xs font-medium ${getScoreColorClass(
               aggScore,
-              // Group score is the mean — gradient even under a binary aggregator.
-              'gradient',
             )}`}
-            title={`Mean score across ${scoreN} of ${total} runs`}
+            title={`Mean headline score across the ${scoreN} of ${total} runs it decided`}
           >
             {(aggScore * 100).toFixed(0)}%
           </span>
@@ -956,16 +901,11 @@ export function TaskDetailPage({
   const rubricsCriteria = rubricsStep?.criteria as
     | Record<string, unknown>[]
     | undefined;
-  // Default to binary so a missing aggregator never paints partial green.
   const verifierStep =
     rubricsStep ??
     (steps.find(s => s.type === 'env_outcome_verifier') as
       | Record<string, unknown>
       | undefined);
-  const scoreColorMode = aggregatorColorMode(
-    verifierStep?.score_aggregator as string | undefined,
-  );
-
   // Slim {id, prompt_id} list for TaskInstanceViewer (labels trajectories by step.id, sorts in pipeline order).
   // Memoized off `task` so identity is stable across polls, else the trajectory-setup effect resets loaded trajectories.
   const taskSteps: TaskStepRef[] = useMemo(() => {
@@ -1442,7 +1382,7 @@ export function TaskDetailPage({
                         Status
                       </th>
                       <th className="px-3 py-2 text-xs font-semibold text-[var(--muted-foreground)]">
-                        Score
+                        Result
                       </th>
                       <th />
                     </tr>
@@ -1474,7 +1414,6 @@ export function TaskDetailPage({
                               fullInstanceErrors.get(id) ?? null
                             }
                             onRetryFullInstance={retryFullInstance}
-                            scoreColorMode={scoreColorMode}
                             taskSteps={taskSteps}
                             highlightInstanceId={highlightInstanceId}
                           />,
@@ -1536,7 +1475,6 @@ export function TaskDetailPage({
                                 fullInstanceErrors.get(id) ?? null
                               }
                               onRetryFullInstance={retryFullInstance}
-                              scoreColorMode={scoreColorMode}
                               taskSteps={taskSteps}
                               rubricsAggregator={
                                 verifierStep?.score_aggregator as

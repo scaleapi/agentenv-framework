@@ -2,29 +2,32 @@
 semaphore. ``submit()`` fires the run in the background and returns immediately; there is no
 persisted queue or lease, so the run's asyncio task lives only in this process.
 
-Consequence: a run does not survive its process. Each run records the process that owns it, which marks it seen
-while it runs; ``start()``, and a started runner from then on, fails a run left non-terminal by an owner that is
-gone (it can't still be executing), and ``stop()`` cancels the ones in flight. A durable, lease-based runner that resurrects a run across a restart — and supports
-multiple worker processes — is a follow-up; configure an external durable ``[runner]`` where that matters.
+Consequence: a run does not survive its process. Each run records the process that owns it, and that process marks
+the run seen while it runs. An episode records and marks its run the same way. ``start()``, and a started runner
+from then on, fails a run whose owner is gone, since nothing can still be executing it, and ends its instance failed
+too. ``stop()`` cancels the runs in flight. A durable, lease-based runner that resurrects a run across a restart, and
+supports multiple worker processes, is a follow-up; configure an external durable ``[runner]`` where that matters.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import socket
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Collection, Optional
 
 from agent_env.runner import store as run_store
 from agent_env.runner.runner import KEEP_KEY, RunHandle, RunRecord, Runner, RunStatus, run_outcome
-from agent_env.task.store import new_instance_id
+from agent_env.task.store import get_task_instance_store, new_instance_id
 from agent_env.task.teardown import TERMINATE_TIMEOUT_SECONDS, teardown_run
 
 logger = logging.getLogger(__name__)
+ORPHANED_ERROR = "the process running it is gone, as after a restart"
 
 
 class LocalRunner(Runner):
@@ -41,14 +44,18 @@ class LocalRunner(Runner):
     # After those waits, how long stop() gives a run it cancels again before shutting down without it.
     ABANDON_WAIT_SECONDS = 1
     # How often a runner marks its runs seen, and a started one reconciles orphans.
-    OWNER_SEEN_SECONDS = 30
-    # How long after it last marked a run seen an owner on another host still counts as alive.
-    OWNER_LEASE_SECONDS = 120
+    OWNER_SEEN_SECONDS = run_store.OWNER_SEEN_SECONDS
+    # How long after it last marked a run seen an owner still counts as alive, whatever its pid looks like.
+    OWNER_LEASE_SECONDS = run_store.OWNER_LEASE_SECONDS
 
-    def __init__(self, workers: int = 2) -> None:
-        if workers < 1:
+    # How many runs it runs at once when its configuration sets no workers, unless a caller admits more.
+    DEFAULT_WORKERS = 2
+
+    def __init__(self, workers: Optional[int] = None) -> None:
+        if workers is not None and workers < 1:
             raise ValueError(f"workers must be >= 1, got {workers}")
-        self.workers = int(workers)
+        self._configured = None if workers is None else int(workers)
+        self.workers = self._configured or self.DEFAULT_WORKERS
         self._sem = asyncio.Semaphore(self.workers)
         self._inflight: dict[str, asyncio.Task] = {}
         self._tearing_down: set[str] = set()  # runs past their task, removing what it deployed
@@ -61,9 +68,10 @@ class LocalRunner(Runner):
     # --- lifecycle ---------------------------------------------------------
 
     async def start(self) -> None:
-        """Reconcile orphans now and every ``OWNER_SEEN_SECONDS`` after: a run left QUEUED/RUNNING by an owner that is
-        gone has no live task anywhere, so fail it rather than leave it hanging. One a live process owns, such as a
-        CLI following its runs, is left to it. There is no queue to resume."""
+        """Reconcile orphans now and every ``OWNER_SEEN_SECONDS`` after. A run left QUEUED/RUNNING by an owner that is
+        gone, and past its lease, has no live task anywhere, so fail it and its instance rather than leave them
+        hanging. One a live process owns, such as a CLI following its runs, is left to it, and so is an instance a
+        live run resumed. There is no queue to resume."""
         run_store.ensure_indexes()
         self._reconciles = True
         self._reconcile()
@@ -86,11 +94,18 @@ class LocalRunner(Runner):
                                self.OWNER_SEEN_SECONDS, exc_info=True)
 
     def _reconcile(self) -> None:
-        orphaned = 0
-        for record in run_store.active_runs(self.type):
-            if _owner_alive(record.owner):
+        from agent_env.task import Task
+
+        orphaned, owned = 0, (self.type, run_store.EPISODE_RUNNER)
+        for record in (record for runner in owned for record in run_store.active_runs(runner)):
+            if not _reaped(record, owned) or _owner_alive(record.owner):
                 continue
-            run_store.mark_terminal(record.run_id, RunStatus.FAILED, error="interrupted by a hub restart")
+            ended = get_task_instance_store().fail_unless_held_sync(
+                record.instance_id, ORPHANED_ERROR, Task._utc_now_str(),
+                held=functools.partial(_may_still_run, record, owned))
+            if not ended:
+                continue  # its owner came back, or a live run resumed its instance; a later pass looks again
+            run_store.mark_terminal(record.run_id, RunStatus.FAILED, error=ORPHANED_ERROR)
             orphaned += 1
         if orphaned:
             logger.info("Failed %d run(s) left non-terminal by a previous process", orphaned)
@@ -98,7 +113,8 @@ class LocalRunner(Runner):
     async def stop(self) -> None:
         """Cancel the runs still working and wait for every run, letting a teardown under way finish: each bounds
         its own teardown by TEARDOWN_WAIT_SECONDS. A run still going after a run's whole allowance, a step that
-        ignored its cancel or a teardown that never ended, is cancelled again and left behind."""
+        ignored its cancel or a teardown that never ended, is cancelled again and left behind. Once it returns the
+        runner runs again as new, so a process that runs one eval after another can stop it after each."""
         self._stopping = True
         if self._watch is not None:
             self._watch.cancel()
@@ -125,6 +141,7 @@ class LocalRunner(Runner):
                     finally:  # a run that ends later tears down whatever this one didn't
                         self._abandoned.difference_update(left)
         self._inflight.clear()
+        self._stopping = False
 
     async def _tear_down_abandoned(self, run_ids: list[str]) -> None:
         try:
@@ -141,6 +158,23 @@ class LocalRunner(Runner):
                                run_id, type(result).__name__, result)
 
     # --- Runner API --------------------------------------------------------
+
+    async def settle(self, run_ids: Collection[str]) -> None:
+        """Wait for each run's task, which ends with its teardown: a run is marked ended before its teardown runs."""
+        tasks = [task for run_id in run_ids if (task := self._inflight.get(run_id)) is not None]
+        if tasks:
+            await asyncio.wait(tasks)
+
+    @property
+    def workers_limit(self) -> Optional[int]:
+        return self._configured
+
+    def admit(self, concurrency: int) -> None:
+        """Refused above configured workers; with none configured, its default grows to ``concurrency``."""
+        super().admit(concurrency)
+        for _ in range(concurrency - self.workers):
+            self._sem.release()
+        self.workers = max(self.workers, concurrency)
 
     async def submit(
         self,
@@ -299,19 +333,49 @@ class LocalRunner(Runner):
         return context
 
 
+def _may_still_run(record: RunRecord, owned: tuple[str, ...]) -> bool:
+    """Whether, by a fresh read of the run index, ``record``'s instance may still be played: ``record`` has ended or its
+    owner is alive after all, or another run in flight on the instance may still be running. The reconciler listed
+    ``record`` earlier, and its owner may have marked it seen since."""
+    in_flight = run_store.in_flight_runs(record.instance_id)
+    if all(run.run_id != record.run_id for run in in_flight):
+        return True
+    for run in in_flight:
+        if not _reaped(run, owned):
+            logger.debug("Leaving run %s in flight: run %s of runner %r, which the reconciler leaves to its owner, is in "
+                         "flight on its instance", record.run_id, run.run_id, run.runner)
+            return True
+        if _owner_alive(run.owner):
+            return True
+    return False
+
+
+def _reaped(record: RunRecord, owned: tuple[str, ...]) -> bool:
+    """Whether the reconciler may fail ``record`` once its owner looks gone. An episode qualifies only when its owner
+    says it renews ``seen``: an episode recorded by an earlier version never renews it, so its lease lapses while it
+    still plays, and it is left to its owner."""
+    if record.runner == run_store.EPISODE_RUNNER:
+        return bool((record.owner or {}).get(run_store.OWNER_RENEWS))
+    return record.runner in owned
+
+
 def _owner_alive(owner: Optional[dict]) -> bool:
-    """Whether the process that submitted a run may still be running it: on this host, whether its pid is alive; on
-    another, whether it marked the run seen within ``OWNER_LEASE_SECONDS``. A run naming no owner predates owners."""
+    """Whether the process that submitted a run may still be running it: whether it marked the run seen within
+    ``OWNER_LEASE_SECONDS``, or, on this host, whether its pid is alive. A host name can be shared across pid
+    namespaces, as by containers on the host's network, so a pid that looks gone counts only once the lease has
+    lapsed too. A run naming no owner predates owners."""
     if not owner:
         return False
-    if owner["host"] == socket.gethostname():
-        try:
-            os.kill(owner["pid"], 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
     seen = owner.get("seen")
     lease = timedelta(seconds=LocalRunner.OWNER_LEASE_SECONDS)
-    return seen is not None and datetime.now(timezone.utc) - datetime.fromisoformat(seen) < lease
+    if seen is not None and datetime.now(timezone.utc) - datetime.fromisoformat(seen) < lease:
+        return True
+    if owner["host"] != socket.gethostname():
+        return False
+    try:
+        os.kill(owner["pid"], 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True

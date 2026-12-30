@@ -9,7 +9,6 @@ throwaway local registry.
 import re
 import shutil
 import socket
-import subprocess
 import tempfile
 import time
 import uuid
@@ -30,12 +29,13 @@ from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.verifiers.verify_sandbox import VerifySandboxTaskStep
 from tst.integration.utils.registry import REGISTRY_IMAGE
 from tst.util.a2a_test_agent import put_test_agent
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 def _free_port() -> int:
@@ -126,7 +126,7 @@ async def test_a_container_mode_deploy_sandbox(local_registry):
     with tempfile.TemporaryDirectory() as d:
         # A non-root image user and a root-only probe dir: the steps only reach the loaded files as root.
         (Path(d) / "Dockerfile").write_text(
-            f"FROM python:3.12-slim\nRUN mkdir -m 700 {probe_dir}\nUSER nobody\n"
+            f"FROM mirror.gcr.io/library/python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf\nRUN mkdir -m 700 {probe_dir}\nUSER nobody\n"
             f'CMD ["python", "-m", "http.server", "{port}"]\n'
         )
         built = _docker("build", "-t", f"files-local-box-{suffix}", d)

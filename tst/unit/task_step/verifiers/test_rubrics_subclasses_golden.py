@@ -13,6 +13,8 @@ from agent_env.task_step.task_steps.agent.deploy_user_sim_agent import USER_SIMS
 from agent_env.task_step.task_steps.verifiers import user_sim_judge as usj
 from agent_env.task_step.task_steps.verifiers import user_sim_judge_core as core
 from tst.unit.task_step import test_always_on_agent_verifier as A
+from tst.unit.task_step import test_always_on_failed_turns as F
+from tst.unit.task_step.always_on_harness import Fail
 from tst.unit.task_step.verifiers import test_user_sim_judge as T
 from tst.util import verifier_golden
 
@@ -129,17 +131,58 @@ async def test_an_unstaged_always_on_grade_with_its_harness_leaves_the_entry_its
 @pytest.mark.usefixtures("local_stores")
 @pytest.mark.asyncio
 async def test_an_always_on_prompt_error_the_gate_fails_leaves_the_entry_its_golden_file_holds(monkeypatch, tmp_path):
-    def fails(n, texts, rig):
-        raise TimeoutError("no answer")
-
-    rig = A.Rig(monkeypatch, tmp_path, agent=fails)
+    """A run its user sim broke is still scored 0 unjudged; one its agent's own failure ended is judged."""
+    rig = A.Rig(monkeypatch, tmp_path)
     await rig.arm()
     context = await rig.run(rig.step())
+    rig.record(context).update(end_reason="user_sim_error", error_type="user_sim_error")
+    context.prompt_responses[0].error_type = "user_sim_error"
     context.prompt_responses[0].agent_name = "assistant"
     verifier = A._verifier(fail_task_when_not_passing=True, default_model=JUDGE_MODEL)
     A._capture(monkeypatch, verifier)
 
     verifier_golden.check(FILE, "ao_a_prompt_error_the_gate_fails", await _ran(verifier, context))
+
+
+_DEAD = Fail("ContextWindowExceededError", error_type="agent_error", error_code="psi.context_full")
+
+
+@pytest.mark.usefixtures("local_stores")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("case", "fails", "end_reason", "error_type"), [
+    ("ao_judged_after_a_turn_agent_env_gave_up_waiting_on", {1: TimeoutError("no answer")}, "agent_turn_timeout",
+     "agent_turn_timeout"),
+    ("ao_judged_after_failed_turns_in_a_row", {2: _DEAD, 3: _DEAD, 4: _DEAD}, "agent_turn_failed", "agent_error"),
+])
+async def test_an_always_on_run_its_agent_s_own_failure_ended_is_judged_leaving_the_entry_its_golden_file_holds(
+        monkeypatch, tmp_path, case, fails, end_reason, error_type):
+    rig, context = await F._run(monkeypatch, tmp_path, fails)
+    assert (rig.record(context)["end_reason"], context.prompt_responses[0].error_type) == (end_reason, error_type)
+    context.prompt_responses[0].agent_name = "assistant"
+    verifier = A._verifier(fail_task_when_not_passing=True, default_model=JUDGE_MODEL)
+    A._capture(monkeypatch, verifier)
+
+    verifier_golden.check(FILE, case, await _ran(verifier, context))
+
+
+@pytest.mark.usefixtures("local_stores")
+@pytest.mark.asyncio
+async def test_an_always_on_run_its_agent_s_failed_turns_ended_is_judged_by_the_user_sim_judge_as_its_golden_file_holds(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(F.ao, "FAILED_TURNS_IN_A_ROW_MAX", 2)  # wake 2 and the final check-in
+
+    def agent(n, texts, rig):
+        if n == 1:
+            rig.message("Saturday is Saltwater Shack, a seafood place. Keep it?")
+            return "sent"
+        return Fail("Max turns (150) exceeded", error_type="agent_error", error_code="psi.model")
+
+    rig, context, _ = await T._always_on(monkeypatch, tmp_path, agent=agent)
+    assert rig.record(context)["end_reason"] == "agent_turn_failed"
+
+    got = await _ran(T._step(T.FakeModel(), monkeypatch, run_step_id="week"), context)
+
+    verifier_golden.check(FILE, "us_an_always_on_run_its_agent_s_failed_turns_ended", got)
 
 
 @pytest.mark.usefixtures("local_stores")

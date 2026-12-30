@@ -14,6 +14,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from agentenv_protocol.client import control_headers
 from agentenv_protocol.computer import COMPUTER
 
 from agent_env.env.env import DeployedGatewayEnv
@@ -76,7 +77,7 @@ async def test_a_command_runs_in_the_home_as_given_with_the_computers_token_and_
     record = ctx.metadata[RECORDS_KEY]["exec"]
     assert record["exit_code"] == 0 and not record["timed_out"]
     assert record["stdout"] == f"{computer.home}\nout\n" and record["stderr"] == "err\n"
-    assert computer.headers == [{"Authorization": f"Bearer {TOKEN}"}]
+    assert computer.headers == [control_headers(TOKEN)]
     _, params, _ = computer.calls[0]
     assert params["argv"] == ["sh", "-c", "pwd; echo out; echo err >&2"] and params["timeout_s"] == 120.0
 
@@ -233,6 +234,8 @@ async def test_a_system_command_is_refused_on_a_disk_computer_and_on_a_sandbox_w
         computer, sandbox):
     with pytest.raises(RuntimeError, match="boots from a disk"):
         await _step("true", scope="system").execute(_context(computer.deployed(form="disk")))
+    with pytest.raises(RuntimeError, match="Android emulator"):
+        await _step("true", scope="system").execute(_context(computer.deployed(form="emulator")))
 
     sandbox.uid = "1000"
     with pytest.raises(RuntimeError, match="as uid 1000; deploy it on a VM sandbox"):

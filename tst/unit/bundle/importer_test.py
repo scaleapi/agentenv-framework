@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from agent_env.a2a_agent import A2AAgent
-from agent_env.artifact import FileArtifact
+from agent_env.artifact import Artifact, FileArtifact, FileArtifactUniverse
 from agent_env.artifact.artifacts.skill import SkillArtifact
 from agent_env.bundle import BundleError, BundleKind, parse_bundle
 from agent_env.bundle import importer as importer_module
@@ -181,6 +181,22 @@ def test_a_credential_by_its_shape_is_dropped_from_an_env_var_and_masked_anywher
     assert not any(token in path.read_text() for path in imported.root.rglob("*") if path.is_file())
 
 
+def test_model_headers_that_name_or_hold_a_secret_are_left_out_and_the_rest_kept(store):
+    _task("headers", [{"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"},
+                      {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver",
+                       "agent_name": "installed", "model_headers": {
+                           "Authorization": "Bearer abc", "X-Key": TOKENS["an API key"],
+                           "x-litellm-tags": "useCase:triage"}}])
+
+    imported = import_task("headers", store / "headers", include_scopes=[FieldScope.USER])
+
+    assert _steps(imported.root, "headers")[1]["model_headers"] == {"x-litellm-tags": "useCase:triage"}
+    assert [(drop.where, drop.why) for drop in imported.dropped] == [
+        ("tasks/headers.json: step 'install': model_headers.Authorization", "dropped: its name looks like a secret"),
+        ("tasks/headers.json: step 'install': model_headers.X-Key", "dropped: its value holds an API key"),
+    ]
+
+
 def test_text_that_only_resembles_a_credential_is_kept(store):
     kept = ["sk-learn-is-a-python-library", "max_tokens=4096", "eyJ is how a JWT starts", "ssh://git@github.com/o/r",
             "commit 5a3c2bf0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6"]
@@ -293,6 +309,34 @@ def test_an_env_a_reference_names_with_no_version_is_written_at_its_latest(store
     assert _steps(imported.root, "live")[0]["env_ids"] == ["crm-env"]
     assert [(ref.kind.value, ref.id, ref.where) for ref in imported.floating] == [
         ("agent", DEFAULT_AGENT, "tasks/live.json: step 'agent': a2a_agent_id")]
+
+
+def test_a_container_verifiers_hidden_tests_import_at_their_pinned_version_and_run_from_the_folder(store):
+    for reward in ("1", "0"):
+        (store / "tests" / "lib").mkdir(parents=True, exist_ok=True)
+        (store / "tests" / "test.sh").write_text("cp lib/reward.txt /logs/verifier/reward.txt\n")
+        (store / "tests" / "lib" / "reward.txt").write_text(reward)
+        FileArtifactUniverse.put_bundled("harbor-tests", files={
+            "test.sh": store / "tests" / "test.sh", "lib/reward.txt": store / "tests" / "lib" / "reward.txt"})
+    _task("graded", [{"id": "grade", "type": "run_container_unit_tests_verifier", "sandbox_name": "box",
+                      "container_name": "task", "command": "bash /tests/test.sh",
+                      "hidden_tests": {"id": "harbor-tests", "version": 1, "path": "/tests"}}])
+
+    imported = import_task("graded", store / "graded")
+    bundle = parse_bundle(imported.root)
+    with namespace_routing():
+        materialization = materialize(plan_bundle(resolve_bundle(bundle)))
+        written = Task.get(f"{bundle.id_root}/graded", materialization.version_of("task", f"{bundle.id_root}/graded"))
+        hidden = written.to_dict()["steps"][0]["hidden_tests"]
+        files = Artifact.get(hidden["id"], hidden.get("version")).get_file_artifacts()
+
+    assert [(entity.folder, entity.id, entity.version) for entity in imported.written] == [
+        ("artifacts/harbor-tests", "harbor-tests", 1)]
+    assert _steps(imported.root, "graded")[0]["hidden_tests"] == {
+        "id": "harbor-tests", "version": None, "path": "/tests"}
+    assert (hidden["id"], hidden["path"]) == (f"{bundle.id_root}/harbor-tests", "/tests")
+    assert {name: file.load() for name, file in files.items()} == {
+        "test.sh": b"cp lib/reward.txt /logs/verifier/reward.txt\n", "lib/reward.txt": b"1"}
 
 
 def test_a_pin_the_task_has_writes_that_version_and_is_dropped_and_one_the_store_doesnt_hold_is_refused(store):
@@ -601,7 +645,8 @@ SCOPED = [
     {"id": "judge", "type": "rubrics_verifier", "verifier_id": "judge", "prompt_id": "prompt",
      "judge_sandbox_type": "modal", "criteria": [{"id": "c1", "description": "closed every duplicate"}]},
     {"id": "box", "type": "deploy_sandbox", "sandbox_name": "box", "sandbox_mode": "vm"},
-    {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver", "agent_name": "installed"},
+    {"id": "install", "type": "install_agent", "sandbox_name": "box", "a2a_agent_id": "solver", "agent_name": "installed",
+     "model_headers": {"x-litellm-tags": "useCase:triage"}},
     {"id": "fetch", "type": "load_artifact", "sandbox_name": "box", "urls": ["s3://their-bucket/rows.csv"],
      "destination_path": "/data"},
     {"id": "build", "type": "run_docker_container", "sandbox_name": "box", "docker_context_url": "s3://their-bucket/ctx.zip"},
@@ -613,7 +658,7 @@ SCOPED_FIELDS = {"env": ["sandbox_type", "metadata.attribution"],
                  "prompt": ["trajectory_output_prefix", "max_thinking_tokens"],  # a set zero is set
                  # The judge's author named no model, so none was stored and none is dropped.
                  "judge": ["judge_sandbox_type"],
-                 "install": ["a2a_agent_id"],
+                 "install": ["a2a_agent_id", "model_headers"],
                  "fetch": ["urls"],
                  "build": ["docker_context_url"],
                  # A skill is stored under both spellings of its object_url.

@@ -10,6 +10,7 @@ from agent_env.task.task import substitute_seed_in_steps
 from agent_env.task_step.registry import _builtin_registry
 from agent_env.task_step.task_steps.deploy_agent import DeployAgentTaskStep
 from agent_env.task_step.task_steps.prompt_agent import PromptAgentTaskStep
+from agent_env.task_step.task_step import RetryConfig
 
 ENV = {"id": "env", "type": "deploy_env", "env_id": "portsim"}
 LOAD = {"id": "load", "type": "load_artifact", "env_id": "portsim", "artifact_id": "week-<week>"}
@@ -337,3 +338,38 @@ def test_the_seed_pass_rebuilds_each_step_as_its_own_class():
     assert [type(step) for step in seeded] == [type(step) for step in steps]
     assert (seeded[2].role, seeded[3].prompt, seeded[-1].prompt) == (
         "planner@Valencia", "Plan week 3.", "Berth at Valencia.")
+
+
+def _always_on_beside_the_played_agent():
+    """The task, with an always_on step that wakes bob, deployed in the task, beside the agent played from outside."""
+    from agent_env.task_step.task_steps.always_on import AlwaysOnTaskStep
+
+    loop = AlwaysOnTaskStep("loop", None, user_sim="linda", prompt_id="loop", agent_name="bob")
+    return Task(id="dock", version=4, steps=[*_portsim(BOB).steps, loop])
+
+
+def test_an_always_on_step_woken_on_an_agent_of_the_task_runs_without_the_retry_it_was_never_given():
+    task = _always_on_beside_the_played_agent()
+    loop = task.steps[-1]
+    assert task.retry_config_of(loop) is not None
+
+    spec = EpisodeSpec.from_task(task, trainer_agents=["default-agent"])
+
+    assert spec._copy.retry_config_of(spec._copy.steps[-1]) is None
+    assert task.retry_config_of(loop) is not None
+
+
+def test_an_always_on_task_loaded_from_its_stored_form_runs_as_an_episode_too():
+    task = Task.from_dict(_always_on_beside_the_played_agent().to_dict())
+    assert task.steps[-1].retry_config is not None and task.steps[-1].retry_config.implied
+
+    spec = EpisodeSpec.from_task(task, trainer_agents=["default-agent"])
+
+    assert spec._copy.retry_config_of(spec._copy.steps[-1]) is None
+
+
+def test_a_retry_the_author_gave_an_always_on_step_is_still_refused():
+    task = _always_on_beside_the_played_agent()
+    task.steps[-1].retry_config = RetryConfig("env")
+
+    assert "step 'loop': retry_config can replay an outside turn" in _refusal(task, ["default-agent"])

@@ -87,7 +87,7 @@ def test_watchdog_uses_the_window_it_is_given(monkeypatch):
     loop = asyncio.new_event_loop()
     try:
         started = loop.time()
-        _, _, timed_out, stalled = loop.run_until_complete(
+        _, _, timed_out, stalled, _ = loop.run_until_complete(
             codex_bridge._read_with_watchdog(
                 _SilentProc(), 30, b"prompt", None, inactivity_s=0.05
             )
@@ -100,7 +100,7 @@ def test_watchdog_uses_the_window_it_is_given(monkeypatch):
 
 def test_watchdog_falls_back_to_the_module_default(monkeypatch):
     monkeypatch.setattr(codex_bridge, "_INACTIVITY_TIMEOUT_S", 0.05)
-    _, _, timed_out, stalled = asyncio.run(
+    _, _, timed_out, stalled, _ = asyncio.run(
         codex_bridge._read_with_watchdog(_SilentProc(), 30, b"prompt")
     )
     assert stalled and not timed_out

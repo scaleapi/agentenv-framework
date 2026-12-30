@@ -11,7 +11,6 @@ import json
 import re
 import shutil
 import socket
-import subprocess
 import tempfile
 import time
 import uuid
@@ -32,6 +31,7 @@ from agent_env.task_step.task_steps.deploy_sandbox import DeploySandboxTaskStep
 from agent_env.task_step.task_steps.load_artifact import LoadArtifactTaskStep
 from agent_env.task_step.task_steps.run_code import RunCodeTaskStep
 from tst.integration.utils.registry import REGISTRY_IMAGE
+from tst.util.docker_cli import docker_cli
 
 pytestmark = pytest.mark.integration
 
@@ -139,7 +139,7 @@ async def test_a_script_builds_on_a_named_vm_sandbox_and_its_output_round_trips(
 
 
 def _docker(*args):
-    return subprocess.run(["docker", *args], capture_output=True, text=True)
+    return docker_cli(*args)
 
 
 def _free_port() -> int:
@@ -187,7 +187,7 @@ async def test_a_script_builds_in_a_named_container_sandbox_and_its_output_round
     with tempfile.TemporaryDirectory() as d:
         # A non-root image user: the steps write as root, so collect has to read as root too.
         (Path(d) / "Dockerfile").write_text(
-            f'FROM python:3.12-slim\nUSER nobody\nCMD ["python", "-m", "http.server", "{port}"]\n'
+            f'FROM mirror.gcr.io/library/python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf\nUSER nobody\nCMD ["python", "-m", "http.server", "{port}"]\n'
         )
         built = _docker("build", "-t", f"run-code-box-{suffix}", d)
         assert built.returncode == 0, built.stderr

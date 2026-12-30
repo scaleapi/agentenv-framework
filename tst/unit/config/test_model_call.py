@@ -116,6 +116,25 @@ async def test_a_call_no_one_billed_is_priced_from_litellms_map(monkeypatch, end
     assert reply.usage["completion_tokens"] == usage.get("completion_tokens", usage.get("output_tokens"))
 
 
+@pytest.mark.asyncio
+async def test_a_role_core_doesnt_name_is_recorded_by_its_name_beside_core_s(monkeypatch, endpoint):
+    """A step outside core records its calls under a role it names, as an embedder's check does, and core's roles
+    answer to their names too: each role is one entry, priced call by call."""
+    reply = await _call(monkeypatch, endpoint, "gpt-4.1-mini", billed=None, usage=_OPENAI_USAGE)
+    context = TaskStepContext()
+    usage = StepUsage(context, "check")
+
+    usage.reply("validator", reply)
+    usage.reply("validator", reply)
+    usage.reply(ModelRole.JUDGE, reply)
+    usage.reply("judge", reply)
+
+    entries = {entry["role"]: entry for entry in context.metadata["step_usage"]["check"]}
+    assert {role: entry["turns"] for role, entry in entries.items()} == {"validator": 2, "judge": 2}
+    assert entries["validator"]["cost_usd"] == pytest.approx(2 * reply.cost.usd)
+    assert entries["validator"]["input_tokens"] == 2 * _OPENAI_USAGE["prompt_tokens"]
+
+
 def _judge_entry(reply: model_call.ModelReply) -> dict:
     context = TaskStepContext()
     StepUsage(context, "grade").reply(ModelRole.JUDGE, reply)
@@ -253,6 +272,26 @@ def test_a_url_elsewhere_needs_a_key_of_its_own(monkeypatch):
     assert (own.call.api_key, own.call.api_base, own.endpoint_host) == ("own-key", "https://other.test/v1", "other.test")
     assert (configured.call.api_key, configured.call.api_base) == ("configured-key", "https://GW.test")
     assert (configured.model, configured.litellm_model) == ("claude-sonnet-4-6", "claude-sonnet-4-6")
+
+
+def test_a_url_elsewhere_is_refused_the_kept_key_however_it_is_named_and_sent_it_where_it_is_shared(monkeypatch):
+    secrets = {"own": "own-key", "configured": "configured-key"}
+    install_model_config(monkeypatch, secrets=secrets, base_url="https://gw.test/v1", api_key="configured-key")
+    shared = model_call.resolve_route("gpt-4.1-mini", api_key="secret:configured", api_base="https://other.test/v1",
+                                      who="j", key_how=_HOW)
+    assert (shared.call.api_key, shared.call.api_base) == ("configured-key", "https://other.test/v1")
+
+    install_model_config(monkeypatch, secrets=secrets, base_url="https://gw.test/v1", api_key="configured-key",
+                         share_key_with_sandboxes=False)
+    for named in ("configured-key", "secret:configured"):
+        with pytest.raises(ConfigError, match="other.test isn't the configured model endpoint.*sends nowhere else"):
+            model_call.resolve_route("gpt-4.1-mini", api_key=named, api_base="https://other.test/v1", who="j",
+                                     key_how=_HOW)
+    own = model_call.resolve_route("gpt-4.1-mini", api_key="secret:own", api_base="https://other.test/v1", who="j",
+                                   key_how=_HOW)
+    kept = model_call.resolve_route("claude-sonnet-4-6", api_key="secret:configured", api_base="https://gw.test/v1",
+                                    who="j", key_how=_HOW)
+    assert (own.call.api_key, kept.call.api_key) == ("own-key", "configured-key")
 
 
 def test_a_prefixed_name_with_no_endpoint_goes_by_its_provider(monkeypatch):

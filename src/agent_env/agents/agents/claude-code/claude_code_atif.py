@@ -36,7 +36,7 @@ from agentenv_protocol.atif import (
 
 NATIVE_FORMAT = "claude-code-stream-json/1"
 #: The CLI versions the recorded fixtures come from; a unit test holds the Dockerfile's pin to this list.
-TESTED_WITH = ("2.1.322",)
+TESTED_WITH = ("2.1.354",)
 #: The model a message the CLI wrote itself names, such as an API error's, which no model call produced.
 _SYNTHETIC_MODEL = "<synthetic>"
 #: A step's token counts as the builder takes them, and as the turn record and a session record give them.

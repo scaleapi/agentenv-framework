@@ -1,0 +1,410 @@
+{
+ "breakdowns": {
+  "agent": [
+   {
+    "mean": {
+     "basis": "runs",
+     "hi": 1.0,
+     "lo": 0.652229873263,
+     "method": "t",
+     "n": 5,
+     "value": 0.86
+    },
+    "pass_rate": {
+     "basis": "runs",
+     "hi": 0.769275718724,
+     "lo": 0.117620774233,
+     "method": "wilson",
+     "n": 5,
+     "value": 0.4
+    },
+    "tasks": 1,
+    "value": "pi"
+   }
+  ],
+  "model": {
+   "judge": [
+    {
+     "mean": {
+      "basis": "runs",
+      "hi": 1.0,
+      "lo": 0.652229873263,
+      "method": "t",
+      "n": 5,
+      "value": 0.86
+     },
+     "pass_rate": {
+      "basis": "runs",
+      "hi": 0.769275718724,
+      "lo": 0.117620774233,
+      "method": "wilson",
+      "n": 5,
+      "value": 0.4
+     },
+     "tasks": 1,
+     "value": "claude-sonnet-5-5"
+    }
+   ],
+   "solver": [
+    {
+     "mean": {
+      "basis": "runs",
+      "hi": 1.0,
+      "lo": 0.652229873263,
+      "method": "t",
+      "n": 5,
+      "value": 0.86
+     },
+     "pass_rate": {
+      "basis": "runs",
+      "hi": 0.769275718724,
+      "lo": 0.117620774233,
+      "method": "wilson",
+      "n": 5,
+      "value": 0.4
+     },
+     "tasks": 1,
+     "value": "claude-opus-5-5"
+    }
+   ],
+   "user_simulator": [
+    {
+     "mean": {
+      "basis": "runs",
+      "hi": 1.0,
+      "lo": 0.652229873263,
+      "method": "t",
+      "n": 5,
+      "value": 0.86
+     },
+     "pass_rate": {
+      "basis": "runs",
+      "hi": 0.769275718724,
+      "lo": 0.117620774233,
+      "method": "wilson",
+      "n": 5,
+      "value": 0.4
+     },
+     "tasks": 1,
+     "value": null
+    }
+   ]
+  }
+ },
+ "coverage": {
+  "graded_tasks": 1,
+  "headline_tasks": 1,
+  "no_graded_run": [],
+  "total_tasks": 1,
+  "without_headline": []
+ },
+ "grades": [
+  {
+   "counts": {
+    "failed": 0,
+    "invalid_score": 0,
+    "runs_without_grade": 0,
+    "skipped": 0,
+    "values": 5,
+    "zero_after_agent_failure": 0
+   },
+   "grade": "tests",
+   "mean": {
+    "basis": "runs",
+    "hi": 1.0,
+    "lo": 0.652229873263,
+    "method": "t",
+    "n": 5,
+    "value": 0.86
+   },
+   "min_passing_score": 1.0,
+   "pass_at_k": {
+    "1": {
+     "basis": "runs",
+     "hi": 0.769275718724,
+     "left_out": 0,
+     "lo": 0.117620774233,
+     "method": "wilson",
+     "n": 5,
+     "tasks": 1,
+     "value": 0.4
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 0.7
+    },
+    "3": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 0.9
+    },
+    "4": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 1.0
+    },
+    "5": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 1.0
+    }
+   },
+   "pass_hat_k": {
+    "1": {
+     "basis": "runs",
+     "hi": 0.769275718724,
+     "left_out": 0,
+     "lo": 0.117620774233,
+     "method": "wilson",
+     "n": 5,
+     "tasks": 1,
+     "value": 0.4
+    },
+    "2": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 0.1
+    },
+    "3": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 0.0
+    },
+    "4": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 0.0
+    },
+    "5": {
+     "basis": "tasks",
+     "hi": null,
+     "left_out": 0,
+     "lo": null,
+     "method": "none",
+     "n": 1,
+     "tasks": 1,
+     "value": 0.0
+    }
+   },
+   "pass_rate": {
+    "basis": "runs",
+    "hi": 0.769275718724,
+    "lo": 0.117620774233,
+    "method": "wilson",
+    "n": 5,
+    "value": 0.4
+   },
+   "recorded_by": 1,
+   "tasks": 1
+  }
+ ],
+ "headline": {
+  "counts": {
+   "failed": 0,
+   "invalid_score": 0,
+   "runs_without_grade": 0,
+   "skipped": 0,
+   "values": 5,
+   "zero_after_agent_failure": 0
+  },
+  "grade": "tests",
+  "mean": {
+   "basis": "runs",
+   "hi": 1.0,
+   "lo": 0.652229873263,
+   "method": "t",
+   "n": 5,
+   "value": 0.86
+  },
+  "min_passing_score": 1.0,
+  "pass_at_k": {
+   "1": {
+    "basis": "runs",
+    "hi": 0.769275718724,
+    "left_out": 0,
+    "lo": 0.117620774233,
+    "method": "wilson",
+    "n": 5,
+    "tasks": 1,
+    "value": 0.4
+   },
+   "2": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 0.7
+   },
+   "3": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 0.9
+   },
+   "4": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 1.0
+   },
+   "5": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 1.0
+   }
+  },
+  "pass_hat_k": {
+   "1": {
+    "basis": "runs",
+    "hi": 0.769275718724,
+    "left_out": 0,
+    "lo": 0.117620774233,
+    "method": "wilson",
+    "n": 5,
+    "tasks": 1,
+    "value": 0.4
+   },
+   "2": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 0.1
+   },
+   "3": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 0.0
+   },
+   "4": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 0.0
+   },
+   "5": {
+    "basis": "tasks",
+    "hi": null,
+    "left_out": 0,
+    "lo": null,
+    "method": "none",
+    "n": 1,
+    "tasks": 1,
+    "value": 0.0
+   }
+  },
+  "pass_rate": {
+   "basis": "runs",
+   "hi": 0.769275718724,
+   "lo": 0.117620774233,
+   "method": "wilson",
+   "n": 5,
+   "value": 0.4
+  },
+  "picked": false,
+  "recorded_by": 1,
+  "single": true,
+  "tasks": 1
+ },
+ "partial": false,
+ "per_task": [
+  {
+   "grade": "tests",
+   "graded": 5,
+   "mean": 0.86,
+   "passed": 2,
+   "task_id": "fix-flaky-test",
+   "version": 3
+  }
+ ],
+ "runs": {
+  "graded": 5,
+  "not_run_by_reason": {},
+  "pending": 0,
+  "slots": 5,
+  "ungraded_by_cause": {}
+ },
+ "settings": {
+  "grade": null,
+  "min_passing_score": null
+ },
+ "stats_version": 1,
+ "tasks_independent": true,
+ "variance_split": {
+  "mean": {
+   "of": "mean",
+   "reason": "too_few_tasks",
+   "tasks": 1
+  },
+  "pass_rate": {
+   "of": "pass_rate",
+   "reason": "too_few_tasks",
+   "tasks": 1
+  }
+ },
+ "view": false
+}

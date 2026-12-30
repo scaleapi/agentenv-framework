@@ -69,7 +69,12 @@ terminal state, `completed`, `failed` or `canceled`. Your `run()` is one turn.
   `requirements.txt` protocol floor at the first release that has them.
 - **Errors:** `agent_error`, the default, means the agent tried and failed; `infra_error` means the run couldn't
   happen, and agent-env may retry it. An exception that escapes `run()` becomes an opaque `infra_error`, its text
-  never sent.
+  never sent. prompt_agent fails its step on either. always_on goes on past an `agent_error` turn, which ends only
+  its wake (three in a row end the run), and judges the whole run, the failed turns counted against the agent: an
+  `infra_error` turn ends the run and fails the step once the run is recorded (`AgentTurnInfraError`), so no verifier
+  grades it. always_on's default `retry_config`, which a task's own replaces, redoes a failed step once from its env
+  deploy, whatever failed it. So a failure that may be the model's (a limit it ran into, a refusal, a malformed call)
+  is an `agent_error`, not an `infra_error`.
 - **Context and sessions:** turns of one `context_id` run one at a time; different contexts run concurrently, and the
   validator relies on it, so don't serialize them. Return your runtime's conversation id as `session_ref` and the next
   turn in that context gets it back; bind it before the runtime starts, so a live trajectory read or a mid-turn
@@ -158,6 +163,12 @@ serve `atif/1` too, built from your log as you append it: write the adapter (`ag
 `request.trajectory.aux(name, record)`, and append or return a native trajectory, not both. Its reads leave out the
 secrets the SDK holds and is handed (the model key, write-only config, MCP and CDP credentials, grants); register any
 other with `self.register_secret(value)`, in `run` or later, and the SDK writes it `[redacted:<length>]` there.
+The SDK also serves the trajectory extension's `convert` for you, running the adapter offline: recorded tasks to the
+document a live read serves, and a document back through `from_atif`. If your `from_atif` gives back the files your CLI
+resumes a session from (`Native(log, session)`), declare `@atif_adapter(..., session=True)` so the card says a document
+can seed one; that needs a protocol floor that has `session`. agent-env reaches `convert` through your image alone
+(`agent_env.a2a_agent.offline`), and `tst/integration/agent/atif_offline_test.py` converts each of your recorded runs
+(`tst/data/<agent>_atif`) through it, expecting the document you served live; it needs a protocol floor with `convert`.
 
 Reference: `enable(TRAJECTORY_V1, live=True, ...)`, `ClaudeCodeAgent.run` passing
 `event_callback=request.trajectory.append`, and `get_context_trajectory` / `upload_context_trajectory`. Its adapter,

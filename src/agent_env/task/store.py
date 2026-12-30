@@ -18,6 +18,7 @@ from agent_env.store.base import NotFoundError
 from agent_env.config import get_config
 from agent_env.store.document_store import DocumentStore, DuplicateKeyError, Filter, Lte, Ne, Sort, SortKey, UnknownDocumentTypeError, UpdateSpec, VersionedEntityStore, VersionedEntityStoreCache, compare_and_swap
 from agent_env.store.query import QueryBuilder, to_document_query
+from agent_env.task_step.usage import EXECUTOR_ROLE
 from agent_env.task.step_journal import (
     _RESERVED_STEP_IDS,
     _SCHEDULER_STEP_ID,
@@ -28,6 +29,7 @@ from agent_env.task.step_journal import (
     commit_ordered,
     replay_context,
 )
+from agent_env.task.outcome import error_text
 from agent_env.task.run_records import RunLock, RunRuntime, Stage
 from agent_env.task.usage.ledger import LEDGER_KEY, TOTAL_KEY, ahead, entries_of, ledger_fields, total
 from agent_env.task_step.context import TaskStepContext
@@ -366,10 +368,21 @@ def _owns_attempt(doc: dict, attempt_epoch: int | None) -> bool:
 
 _STEP_USAGE_PATH = f"context.metadata.{STEP_USAGE_KEY}"
 
+#: ``context.metadata[TORN_DOWN_KEY]``: the sandboxes a run has terminated, by ``RecordedSandbox.key``, since its
+#: ``deployed_*`` records stay (context list fields persist additions only). An undo keeps them: a sandbox stays terminated.
+TORN_DOWN_KEY = "torn_down_sandbox_ids"
+_TORN_DOWN_PATH = f"context.metadata.{TORN_DOWN_KEY}"
+
+
+def _torn_down(*contexts: dict | None) -> list[str]:
+    """The sandbox ids ``contexts`` record as torn down, once each, in order."""
+    return list(dict.fromkeys(i for c in contexts for i in ((c or {}).get("metadata") or {}).get(TORN_DOWN_KEY) or []))
+
 
 def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[dict]:
-    """``step_id``'s ledger entries as its completion leaves them in the stored context: the document's step usage
-    with the step's diff applied, the diff's writes to it or to a parent of it."""
+    """``step_id``'s ledger entries as its completion leaves them in the stored context, the document's step usage with
+    the step's diff applied (the diff's writes to it or to a parent of it), and the context's executor entries, which
+    a step records under the step that set its env's executors up (``register_env_triggers.record_executor_usage``)."""
     def touches(path: str) -> bool:
         return path == _STEP_USAGE_PATH or path.startswith(_STEP_USAGE_PATH + ".") or _STEP_USAGE_PATH.startswith(
             path + ".")
@@ -382,7 +395,10 @@ def _step_usage_after(doc: dict, ops: "ContextUpdateOps", step_id: str) -> list[
         add_to_sets={p: v for p, v in ops.add_to_sets.items() if touches(p)},
     ))
     step_usage = _get_path(scratch, _STEP_USAGE_PATH)
-    return entries_of({step_id: step_usage.get(step_id)} if isinstance(step_usage, dict) else None)
+    if not isinstance(step_usage, dict):
+        return []
+    executors = [entry for entry in entries_of(step_usage) if entry.get("role") == EXECUTOR_ROLE]
+    return [*entries_of({step_id: step_usage.get(step_id)}), *executors]
 
 
 class TaskInstanceStore:
@@ -673,7 +689,8 @@ class TaskInstanceStore:
         undone. ``bump_epoch`` advances ``attempt_epoch`` in the same write, so a completion
         still in flight from the undone attempt is fenced (``record_step_complete_sync``).
         ``usage``, the rolled-back steps' entries from the live context, joins the ledger in the same write: the replay
-        drops them from the context, but they were spent.
+        drops them from the context, but they were spent. So do the sandboxes the run has torn down
+        (``TORN_DOWN_KEY``): a step's record of them may go with it, but they stay terminated.
         """
         step_ids = set(step_ids) - _RESERVED_STEP_IDS
         undone_seqs: dict[str, int] = {}
@@ -722,6 +739,8 @@ class TaskInstanceStore:
                 ops = extra_ops(copy.deepcopy(doc.get("context") or {}), copy.deepcopy(replayed["context"]))
                 _apply_forward(replayed, ops)
                 applied_extra.append(ops)
+            if torn_down := _torn_down(doc.get("context"), replayed["context"]):
+                replayed["context"].setdefault("metadata", {})[TORN_DOWN_KEY] = torn_down
             fields: dict = {
                 "context": replayed["context"],
                 "completed_steps": completed,
@@ -889,7 +908,7 @@ class TaskInstanceStore:
 
         def fields(doc: dict) -> dict:
             completed = doc.get("completed_steps", [])
-            return {"status": "failed", "error": str(error), "context": safe, "completed_at_utc": completed_at_utc,
+            return {"status": "failed", "error": error_text(error), "context": safe, "completed_at_utc": completed_at_utc,
                     **({"completed_steps": completed + [failed]} if failed is not None and failed not in completed
                        else {})}
 
@@ -945,6 +964,22 @@ class TaskInstanceStore:
         return compare_and_swap(docs or self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id),
                                 _mutate, counter_field=_RUN_RECORDS_REV) is not None
 
+    def fail_unless_held_sync(self, instance_id: str, error: str, completed_at_utc: str, *,
+                              held: Callable[[], bool]) -> bool:
+        """End a ``running`` instance ``failed``, unless ``held()`` says a live run may hold it. ``held()`` is asked
+        first, then again on each read of the document the write would land on. Whether no live run held it."""
+        free = not held()
+
+        def owns(doc: dict) -> bool:
+            nonlocal free
+            free = not held()
+            return free and doc.get("status") == "running"
+
+        if free:
+            self._end_write(instance_id, [], lambda doc: {"status": "failed", "error": error,
+                                                          "completed_at_utc": completed_at_utc}, owns=owns)
+        return free
+
     def record_teardown_sync(self, instance_id: str, context: "TaskStepContext", attempt_epoch: int) -> None:
         """Keep the context a run's teardown ended with: what the run deployed, writes of a step a signal cut short
         included, and what the teardown took down and left up, unless an attempt later than ``attempt_epoch``, the
@@ -964,6 +999,28 @@ class TaskInstanceStore:
         def _mutate(doc: dict) -> UpdateSpec | None:
             spent = ledger_fields(doc, ahead(doc.get(LEDGER_KEY) or [], running))
             return UpdateSpec(set=spent) if spent else None
+
+        compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
+                         counter_field=_REV)
+
+    def record_usage_sync(self, instance_id: str, entries: list[dict]) -> None:
+        """Merge ``entries``, finished usage entries each naming its ``step_id``, into ``instance_id``'s ledger alone,
+        by attempt, step and role (``ledger.merged``), so one sent again replaces itself: usage a run spent outside
+        its steps' own writes, as its executors' (``record_executor_usage``) or usage an embedder records under a role of its own."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            spent = ledger_fields(doc, entries)
+            return UpdateSpec(set=spent) if spent else None
+
+        compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
+                         counter_field=_REV)
+
+    def record_torn_down_sync(self, instance_id: str, sandbox_ids: list[str]) -> None:
+        """Add ``sandbox_ids`` to the sandboxes ``instance_id``'s run has torn down (``TORN_DOWN_KEY``), whatever
+        attempt owns it, since they're gone either way: what a retry's rollback terminated, which no step records."""
+        def _mutate(doc: dict) -> UpdateSpec | None:
+            kept = _torn_down(doc.get("context"))
+            added = [i for i in sandbox_ids if i not in kept]
+            return UpdateSpec(set={_TORN_DOWN_PATH: kept + added}) if added else None
 
         compare_and_swap(self._doc_store, TASK_INSTANCES_COLLECTION, Filter.of(instance_id=instance_id), _mutate,
                          counter_field=_REV)
@@ -1139,6 +1196,28 @@ async def record_running_usage(instance_id: str, usage: list[dict]) -> bool:
         return True
     except Exception:
         logger.warning("Failed to record running usage for instance_id=%s", instance_id, exc_info=True)
+        return False
+
+
+async def record_usage(instance_id: str, entries: list[dict]) -> bool:
+    """Async ``TaskInstanceStore.record_usage_sync``; whether it was written. A store error is logged, not raised."""
+    try:
+        await asyncio.to_thread(get_task_instance_store().record_usage_sync, instance_id, entries)
+        return True
+    except Exception:
+        logger.warning("Failed to record usage for instance_id=%s", instance_id, exc_info=True)
+        return False
+
+
+async def record_torn_down(instance_id: str, sandbox_ids: list[str]) -> bool:
+    """Async ``TaskInstanceStore.record_torn_down_sync``; whether it was written. A store error is logged, not raised:
+    the live context still holds those sandboxes, and ``Task.run``'s next undo writes them."""
+    try:
+        await asyncio.to_thread(get_task_instance_store().record_torn_down_sync, instance_id, sandbox_ids)
+        return True
+    except Exception:
+        logger.warning("Failed to record torn-down sandboxes %s for instance_id=%s", sandbox_ids, instance_id,
+                       exc_info=True)
         return False
 
 

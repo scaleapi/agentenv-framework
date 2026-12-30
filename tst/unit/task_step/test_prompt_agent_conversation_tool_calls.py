@@ -21,8 +21,8 @@ def _wire(monkeypatch, solver_tool_calls: list):
     cfg.get_model_params.return_value = {}
     cfg.get_default_human_a2a_url.return_value = "http://hub/a2a/human"
     monkeypatch.setattr(pa_mod, "get_config", lambda: cfg)
-    for fn in ("create_conversation", "add_a2a_task", "complete_a2a_task", "mark_closed", "get_conversation"):
-        monkeypatch.setattr(pa_mod.conversation_store, fn, lambda *a, **kw: None)
+    for fn in ("reopen", "create_conversation", "add_a2a_task", "complete_a2a_task", "mark_closed", "get_conversation"):
+        monkeypatch.setattr(pa_mod.conversation_store, fn, lambda *a, **kw: {})
     solver_turns = iter(solver_tool_calls)
 
     async def post_agent_config(url, fields, headers=None):

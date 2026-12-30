@@ -38,6 +38,7 @@ from agentenv_protocol.computer import (  # noqa: E402
 from agentenv_protocol.computer.conformance import CheckResult, ProbeReport, run_probe  # noqa: E402
 from agentenv_protocol.computer import _linux  # noqa: E402
 from agentenv_protocol.computer.conformance import checks  # noqa: E402
+from agentenv_protocol.computer.recording import Recording  # noqa: E402
 from agentenv_protocol.computer.conformance.client import Driver  # noqa: E402
 from agentenv_protocol import CONTROL_TOKEN_ENV  # noqa: E402
 from agentenv_protocol.tool_access import DISABLE_TOOL_EXTENSION_URI  # noqa: E402
@@ -120,6 +121,57 @@ async def test_a_drag_tried_again_is_judged_by_its_own_stroke_not_the_one_before
     [check] = [c for c in report.checks if c.name == DRAG_CHECK]
     assert check.status == "passed" and check.detail.startswith("passed on try 2 of 2; before: "), check
     assert "in 3 points" in check.detail
+
+
+class StarvedTyping(FixtureDriver):
+    """A desk starved through its first typing of text over several lines, which loses that text's last two
+    characters."""
+
+    starved = False
+
+    @type_text
+    async def type_in(self, text):
+        if "\n" in text and not self.starved:
+            self.starved, text = True, text[:-2]
+        await super().type_in(text)
+
+
+@pytest.mark.asyncio
+async def test_typing_a_starved_desk_cut_short_is_tried_again(home, monkeypatch):
+    monkeypatch.setattr(checks, "SETTLE_S", 0.5)
+    report = await _probe(StarvedTyping())
+
+    [check] = [c for c in report.checks if c.name == "tabs and newlines arrive as typed"]
+    assert check.status == "passed", check
+    assert check.detail.startswith("passed on try 2 of 2; before: the fixture shows 'one\\ttwo\\nthr'"), check
+
+
+class OneRecordingAtATime(FixtureDriver):
+    recording = Recording(max_concurrent=1)
+
+
+@pytest.mark.asyncio
+async def test_an_annotated_try_that_fails_ends_its_recording_so_the_next_try_can_start(monkeypatch):
+    real_invoke, real_act, annotating = Driver.invoke, checks.Probe.act, []
+
+    async def invoke(self, uri, method, params=None):
+        if method == "start" and "annotate" in (params or {}):
+            annotating.append(True)
+        return await real_invoke(self, uri, method, params)
+
+    async def act(self, name, args):
+        if name == "computer_click" and annotating == [True]:
+            annotating.append(False)
+            raise AssertionError("the desk was busy")
+        return await real_act(self, name, args)
+
+    monkeypatch.setattr(Driver, "invoke", invoke)
+    monkeypatch.setattr(checks.Probe, "act", act)
+    report = await _probe(OneRecordingAtATime())
+
+    [check] = [c for c in report.checks if c.name.startswith("an annotated recording draws a click")]
+    assert check.status == "passed", check
+    assert check.detail.startswith("passed on try 2 of 2; before: AssertionError: the desk was busy"), check
 
 
 class StaleFrame(FixtureDriver):

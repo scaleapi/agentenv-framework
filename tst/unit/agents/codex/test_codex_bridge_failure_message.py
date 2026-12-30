@@ -282,7 +282,7 @@ def test_a_timeout_names_its_budget_in_whole_seconds(monkeypatch, tmp_path):
         return _Proc(b"", b"", -9)
 
     async def deadline_passed(*args, **kwargs):
-        return [THREAD_STARTED, TURN_STARTED], b"", True, False
+        return [THREAD_STARTED, TURN_STARTED], b"", True, False, False
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(codex_bridge, "_read_with_watchdog", deadline_passed)

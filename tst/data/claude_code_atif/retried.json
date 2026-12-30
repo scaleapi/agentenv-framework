@@ -1,17 +1,17 @@
 {
  "scenario": "retried",
- "cli": "2.1.322",
+ "cli": "2.1.354",
  "turns": [
   {
    "turn": {
     "index": 0,
     "context_id": "ctx-retried",
-    "task_id": "34208166-b7ef-4867-95c1-8d8c01976354",
-    "message_id": "fbb1d6b51eac4a83bfe670b500967074",
+    "task_id": "fd676cb2-de8c-4571-b015-51dd21b343b2",
+    "message_id": "5903f9a0a5304a3b8fe2317b9493e73f",
     "agent_name": "Claude Code",
     "agent_version": "1.0.0",
     "agent_model": "anthropic/claude-sonnet-5-5",
-    "started_at": "2026-11-22T02:48:56.442862Z",
+    "started_at": "2026-12-21T20:48:58.192966Z",
     "inbound": [
      "Run `echo first` with your Bash tool, then run `echo second` with it, then reply with both outputs on one line."
     ],
@@ -19,7 +19,7 @@
     "final": [
      "first second"
     ],
-    "ended_at": "2026-11-22T02:54:48.102734Z",
+    "ended_at": "2026-12-21T20:54:48.752435Z",
     "data": [
      {
       "data": {
@@ -34,7 +34,7 @@
      "type": "system",
      "subtype": "init",
      "cwd": "/app",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
      "tools": [
       "Task",
       "Bash",
@@ -74,17 +74,23 @@
      "model": "anthropic/claude-sonnet-5-5",
      "permissionMode": "bypassPermissions",
      "slash_commands": [
+      "compact",
+      "clear",
+      "goal",
+      "usage",
+      "code-review",
+      "context",
+      "loop",
+      "reload-skills",
       "deep-research",
       "dataviz",
       "update-config",
       "verify",
       "debug",
-      "code-review",
       "simplify",
       "batch",
       "fewer-permission-prompts",
       "doctor",
-      "loop",
       "claude-api",
       "workflow-authoring",
       "run",
@@ -93,12 +99,9 @@
       "agents",
       "auto-mode-setup",
       "autocompact",
-      "clear",
       "color",
-      "compact",
       "config",
       "output-style",
-      "context",
       "effort",
       "fast",
       "focus",
@@ -109,13 +112,10 @@
       "__remote-workflow",
       "workflow-launch-exec",
       "reload-plugins",
-      "reload-skills",
       "rename",
       "security-review",
-      "usage",
       "insights",
       "recap",
-      "goal",
       "list-agents",
       "team-onboarding"
      ],
@@ -126,7 +126,7 @@
       "reload-plugins"
      ],
      "apiKeySource": "none",
-     "claude_code_version": "2.1.322",
+     "claude_code_version": "2.1.354",
      "output_style": "default",
      "agents": [
       "claude",
@@ -168,6 +168,21 @@
        "name": "cc-plugin-plugin-authoring",
        "path": "builtin",
        "source": "cc-plugin-plugin-authoring@builtin"
+      },
+      {
+       "name": "cc-plugin-flag-gate",
+       "path": "builtin",
+       "source": "cc-plugin-flag-gate@builtin"
+      },
+      {
+       "name": "cc-plugin-flag",
+       "path": "builtin",
+       "source": "cc-plugin-flag@builtin"
+      },
+      {
+       "name": "cc-plugin-verbs",
+       "path": "builtin",
+       "source": "cc-plugin-verbs@builtin"
       }
      ],
      "capabilities": [
@@ -185,35 +200,57 @@
       "mcp_tool_ui_meta_v1",
       "ui_surface_v1",
       "mcp_call_result_not_for_model_v1",
-      "mcp_call_check_permissions_v1"
+      "mcp_call_soft_error_result_v1",
+      "mcp_call_check_permissions_v1",
+      "voice_call_talk_line_v1",
+      "voice_call_talk_line_v1:next",
+      "withdrawn_files_note_v2",
+      "withdrawn_tools_v1",
+      "file_attachments_keep_existing_v1",
+      "ui_pane_widget_v1",
+      "reload_plugins_refuse_if_busy_v1",
+      "get_usage_detached_v1",
+      "ask_remote_control_permission_v1",
+      "mcp_set_servers_starts_in_v1",
+      "rewind_replaces_restart_v1",
+      "rewind_replaces_restart_v2",
+      "rewind_refuse_if_open_elsewhere_v1",
+      "draft_activity_no_model_request_v1",
+      "notification_turn_card_host_v1",
+      "lifecycle_idle_v1",
+      "comment_images_v1",
+      "rewind_if_unanswered_v1"
      ],
      "analytics_disabled": true,
      "product_feedback_disabled": true,
-     "uuid": "395122cc-b7fb-4891-ac96-cdb5e23521c8",
+     "served_by_anthropic": false,
+     "uuid": "b8ffed40-feb1-40b8-9b80-22dbce00e7a1",
+     "sandbox_enabled": false,
      "memory_paths": {
       "auto": "/home/agent/.claude/projects/-app/memory/"
      },
      "original_cwd": "/app",
      "additional_directories": [],
-     "messaging_socket_path": "/tmp/cc-socks/1098.sock",
+     "messaging_socket_path": "/tmp/cc-socks/1101.sock",
      "fast_mode_state": "off",
      "fast_mode_disabled_reason": "sdk_opt_in_required",
      "per_turn_effort_active": true,
      "ultrathink_available": false,
      "ultrathink_typed_raises": false,
-     "view_mode": "default"
+     "view_mode": "default",
+     "written_at": "2026-12-21T20:48:58.330Z"
     },
     {
      "type": "assistant",
      "message": {
       "model": "claude-sonnet-5-5",
-      "id": "msg_vrtx_011ChHCpz7v9NXmukuNfG2ty",
+      "id": "msg_vrtx_011CiFXeLuvYwZnQqnPFpfAk",
       "type": "message",
       "role": "assistant",
       "content": [
        {
         "type": "tool_use",
-        "id": "toolu_vrtx_01TCVJdf21oHBzRXBaHTPtGn",
+        "id": "toolu_vrtx_01BNmJBYnHZ3qWGUkQ223HHX",
         "name": "Bash",
         "input": {
          "command": "echo first"
@@ -226,10 +263,10 @@
       "stop_details": null,
       "usage": {
        "input_tokens": 2,
-       "cache_creation_input_tokens": 3394,
-       "cache_read_input_tokens": 25110,
+       "cache_creation_input_tokens": 3518,
+       "cache_read_input_tokens": 26357,
        "cache_creation": {
-        "ephemeral_5m_input_tokens": 3394,
+        "ephemeral_5m_input_tokens": 3518,
         "ephemeral_1h_input_tokens": 0
        },
        "output_tokens": 16,
@@ -238,10 +275,10 @@
       "context_management": null
      },
      "parent_tool_use_id": null,
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "77d2fc3a-9b56-46bb-92d7-d874d7fe8544",
-     "timestamp": "2026-11-22T02:48:57.645Z",
-     "request_id": "req_vrtx_011ChHCpz6RffqgBRMEkQrmP"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "57b140e1-4c68-4352-9f55-b8b16c5e177e",
+     "timestamp": "2026-12-21T20:48:59.620Z",
+     "request_id": "req_vrtx_011CiFXeLrhwZsWjfSEHeyrP"
     },
     {
      "type": "user",
@@ -249,7 +286,7 @@
       "role": "user",
       "content": [
        {
-        "tool_use_id": "toolu_vrtx_01TCVJdf21oHBzRXBaHTPtGn",
+        "tool_use_id": "toolu_vrtx_01BNmJBYnHZ3qWGUkQ223HHX",
         "type": "tool_result",
         "content": "first",
         "is_error": false
@@ -257,9 +294,9 @@
       ]
      },
      "parent_tool_use_id": null,
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "32029983-687e-48f4-9fd1-4238b35ad395",
-     "timestamp": "2026-11-22T02:48:57.677Z",
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "6bd318d3-f2a2-49b9-9ee4-58981f1d22c3",
+     "timestamp": "2026-12-21T20:48:59.645Z",
      "tool_use_result": {
       "stdout": "first",
       "stderr": "",
@@ -269,7 +306,7 @@
      },
      "tool_result_meta": [
       {
-       "id": "toolu_vrtx_01TCVJdf21oHBzRXBaHTPtGn",
+       "id": "toolu_vrtx_01BNmJBYnHZ3qWGUkQ223HHX",
        "permission_decision": {
         "decision": "accept",
         "source": "config",
@@ -283,116 +320,126 @@
      "subtype": "api_retry",
      "attempt": 1,
      "max_retries": 10,
-     "retry_delay_ms": 595,
+     "retry_delay_ms": 506,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "27b59af3-93bc-44f8-af0f-2bd3cd417e7f"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "9a4b0368-a2da-4475-883c-c101f08608a8",
+     "written_at": "2026-12-21T20:49:14.653Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 2,
      "max_retries": 10,
-     "retry_delay_ms": 1097,
+     "retry_delay_ms": 1196,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "05a21f23-2c6f-4330-9992-4114cac2194f"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "4dff4fc9-b5f1-403e-a03a-9e5122b84e74",
+     "written_at": "2026-12-21T20:49:30.163Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 3,
      "max_retries": 10,
-     "retry_delay_ms": 2463,
+     "retry_delay_ms": 2126,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "01898b9e-4997-4b4a-84d0-438c5795bd55"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "1a04fb47-8526-4975-8bbb-0d3e972a6363",
+     "written_at": "2026-12-21T20:49:46.362Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 4,
      "max_retries": 10,
-     "retry_delay_ms": 4374,
+     "retry_delay_ms": 4185,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "49ea60c4-77e7-42ca-abb4-ca543fa203b5"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "35166b16-1f81-4df4-b78f-2b0e0b3ca3f1",
+     "written_at": "2026-12-21T20:50:03.490Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 5,
      "max_retries": 10,
-     "retry_delay_ms": 8974,
+     "retry_delay_ms": 9767,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "8881257e-6c2b-46e7-a096-f68521babf47"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "3f78f7e5-ada3-4a14-bc50-a8932b6a1497",
+     "written_at": "2026-12-21T20:50:22.678Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 6,
      "max_retries": 10,
-     "retry_delay_ms": 17977,
+     "retry_delay_ms": 19848,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "3edcc61f-e9fb-464b-95a0-88bade97a8cb"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "c3c974af-6e91-4ce8-904a-476c9d842374",
+     "written_at": "2026-12-21T20:50:47.449Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 7,
      "max_retries": 10,
-     "retry_delay_ms": 33369,
+     "retry_delay_ms": 33911,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "2bfdc900-de8d-49ea-a2e4-ec3e72b8ad31"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "a8abba95-c8cc-4875-8c06-4b50811494f8",
+     "written_at": "2026-12-21T20:51:22.300Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 8,
      "max_retries": 10,
-     "retry_delay_ms": 33833,
+     "retry_delay_ms": 32856,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "620b6bc6-9ed2-4adf-8ccd-94503f53d064"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "90299394-c4cd-4fae-8b8e-4501471c4ff7",
+     "written_at": "2026-12-21T20:52:11.215Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 9,
      "max_retries": 10,
-     "retry_delay_ms": 39569,
+     "retry_delay_ms": 33659,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "6c2c3bab-fade-47e7-a4d2-b3693099fea3"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "63e7ccfb-1468-4706-9c08-8dd0853ec692",
+     "written_at": "2026-12-21T20:52:59.075Z"
     },
     {
      "type": "system",
      "subtype": "api_retry",
      "attempt": 10,
      "max_retries": 10,
-     "retry_delay_ms": 35989,
+     "retry_delay_ms": 38062,
      "error_status": null,
      "error": "unknown",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "1c16a1c0-22ac-49a2-9560-d254f0cece98"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "15af71c1-9b92-413e-8722-263cd83d2ca0",
+     "written_at": "2026-12-21T20:53:47.737Z"
     },
     {
      "type": "assistant",
      "message": {
       "diagnostics": null,
-      "id": "f069148e-37c2-4e41-b435-7935317e9c04",
+      "id": "ef8c00e7-c030-48c5-aa95-5c3bd2dff63d",
       "container": null,
       "model": "<synthetic>",
       "role": "assistant",
@@ -423,23 +470,24 @@
       "content": [
        {
         "type": "text",
-        "text": "Request timed out"
+        "text": "Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 15000."
        }
       ],
       "context_management": null
      },
      "parent_tool_use_id": null,
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "be7c7570-745c-4793-8870-004fdd94c4a4",
-     "timestamp": "2026-11-22T02:54:40.974Z",
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "a893f316-89ef-4cff-92ca-06e04eccb805",
+     "timestamp": "2026-12-21T20:54:40.803Z",
      "error": "server_error",
-     "is_api_error_message": true
+     "is_api_error_message": true,
+     "api_error": "request_timeout"
     },
     {
      "type": "system",
      "subtype": "init",
      "cwd": "/app",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
      "tools": [
       "Task",
       "Bash",
@@ -479,17 +527,23 @@
      "model": "anthropic/claude-sonnet-5-5",
      "permissionMode": "bypassPermissions",
      "slash_commands": [
+      "compact",
+      "clear",
+      "goal",
+      "usage",
+      "code-review",
+      "context",
+      "loop",
+      "reload-skills",
       "deep-research",
       "dataviz",
       "update-config",
       "verify",
       "debug",
-      "code-review",
       "simplify",
       "batch",
       "fewer-permission-prompts",
       "doctor",
-      "loop",
       "claude-api",
       "workflow-authoring",
       "run",
@@ -498,12 +552,9 @@
       "agents",
       "auto-mode-setup",
       "autocompact",
-      "clear",
       "color",
-      "compact",
       "config",
       "output-style",
-      "context",
       "effort",
       "fast",
       "focus",
@@ -514,13 +565,10 @@
       "__remote-workflow",
       "workflow-launch-exec",
       "reload-plugins",
-      "reload-skills",
       "rename",
       "security-review",
-      "usage",
       "insights",
       "recap",
-      "goal",
       "list-agents",
       "team-onboarding"
      ],
@@ -531,7 +579,7 @@
       "reload-plugins"
      ],
      "apiKeySource": "none",
-     "claude_code_version": "2.1.322",
+     "claude_code_version": "2.1.354",
      "output_style": "default",
      "agents": [
       "claude",
@@ -573,6 +621,21 @@
        "name": "cc-plugin-plugin-authoring",
        "path": "builtin",
        "source": "cc-plugin-plugin-authoring@builtin"
+      },
+      {
+       "name": "cc-plugin-flag-gate",
+       "path": "builtin",
+       "source": "cc-plugin-flag-gate@builtin"
+      },
+      {
+       "name": "cc-plugin-flag",
+       "path": "builtin",
+       "source": "cc-plugin-flag@builtin"
+      },
+      {
+       "name": "cc-plugin-verbs",
+       "path": "builtin",
+       "source": "cc-plugin-verbs@builtin"
       }
      ],
      "capabilities": [
@@ -590,35 +653,57 @@
       "mcp_tool_ui_meta_v1",
       "ui_surface_v1",
       "mcp_call_result_not_for_model_v1",
-      "mcp_call_check_permissions_v1"
+      "mcp_call_soft_error_result_v1",
+      "mcp_call_check_permissions_v1",
+      "voice_call_talk_line_v1",
+      "voice_call_talk_line_v1:next",
+      "withdrawn_files_note_v2",
+      "withdrawn_tools_v1",
+      "file_attachments_keep_existing_v1",
+      "ui_pane_widget_v1",
+      "reload_plugins_refuse_if_busy_v1",
+      "get_usage_detached_v1",
+      "ask_remote_control_permission_v1",
+      "mcp_set_servers_starts_in_v1",
+      "rewind_replaces_restart_v1",
+      "rewind_replaces_restart_v2",
+      "rewind_refuse_if_open_elsewhere_v1",
+      "draft_activity_no_model_request_v1",
+      "notification_turn_card_host_v1",
+      "lifecycle_idle_v1",
+      "comment_images_v1",
+      "rewind_if_unanswered_v1"
      ],
      "analytics_disabled": true,
      "product_feedback_disabled": true,
-     "uuid": "eca270e4-9edc-4a8a-b58e-8df1c32783e4",
+     "served_by_anthropic": false,
+     "uuid": "a0843ae9-3235-432a-b4dd-34804c7d34c3",
+     "sandbox_enabled": false,
      "memory_paths": {
       "auto": "/home/agent/.claude/projects/-app/memory/"
      },
      "original_cwd": "/app",
      "additional_directories": [],
-     "messaging_socket_path": "/tmp/cc-socks/1225.sock",
+     "messaging_socket_path": "/tmp/cc-socks/1130.sock",
      "fast_mode_state": "off",
      "fast_mode_disabled_reason": "sdk_opt_in_required",
      "per_turn_effort_active": true,
      "ultrathink_available": false,
      "ultrathink_typed_raises": false,
-     "view_mode": "default"
+     "view_mode": "default",
+     "written_at": "2026-12-21T20:54:45.932Z"
     },
     {
      "type": "assistant",
      "message": {
       "model": "claude-sonnet-5-5",
-      "id": "msg_vrtx_011ChHDGkAjxphhe9HkQJN5b",
+      "id": "msg_vrtx_011CiFY5xx4BRKVf6yQN2mfw",
       "type": "message",
       "role": "assistant",
       "content": [
        {
         "type": "tool_use",
-        "id": "toolu_vrtx_01P9o2MfcZNvtxrNXRzFiim1",
+        "id": "toolu_vrtx_01RMawjBg4X3182u6vhwMapp",
         "name": "Bash",
         "input": {
          "command": "echo second"
@@ -631,10 +716,10 @@
       "stop_details": null,
       "usage": {
        "input_tokens": 4,
-       "cache_creation_input_tokens": 28621,
+       "cache_creation_input_tokens": 29992,
        "cache_read_input_tokens": 0,
        "cache_creation": {
-        "ephemeral_5m_input_tokens": 28621,
+        "ephemeral_5m_input_tokens": 29992,
         "ephemeral_1h_input_tokens": 0
        },
        "output_tokens": 16,
@@ -643,10 +728,10 @@
       "context_management": null
      },
      "parent_tool_use_id": null,
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "4085c75b-0c62-4bd5-93ff-c1bcc2d8c28d",
-     "timestamp": "2026-11-22T02:54:47.240Z",
-     "request_id": "req_vrtx_011ChHDGk91W8A119tErPcF5"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "eb98aaae-451e-49e5-a942-97df29a3b685",
+     "timestamp": "2026-12-21T20:54:47.232Z",
+     "request_id": "req_vrtx_011CiFY5xvKY8aCi9YjeP9H1"
     },
     {
      "type": "user",
@@ -654,7 +739,7 @@
       "role": "user",
       "content": [
        {
-        "tool_use_id": "toolu_vrtx_01P9o2MfcZNvtxrNXRzFiim1",
+        "tool_use_id": "toolu_vrtx_01RMawjBg4X3182u6vhwMapp",
         "type": "tool_result",
         "content": "second",
         "is_error": false
@@ -662,9 +747,9 @@
       ]
      },
      "parent_tool_use_id": null,
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "66f1db9c-7f8f-41fc-afd1-0964a6bf6aac",
-     "timestamp": "2026-11-22T02:54:47.283Z",
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "01cea62b-2eb8-4a5b-9d87-d066298b1e9d",
+     "timestamp": "2026-12-21T20:54:47.255Z",
      "tool_use_result": {
       "stdout": "second",
       "stderr": "",
@@ -674,7 +759,7 @@
      },
      "tool_result_meta": [
       {
-       "id": "toolu_vrtx_01P9o2MfcZNvtxrNXRzFiim1",
+       "id": "toolu_vrtx_01RMawjBg4X3182u6vhwMapp",
        "permission_decision": {
         "decision": "accept",
         "source": "config",
@@ -687,7 +772,7 @@
      "type": "assistant",
      "message": {
       "model": "claude-sonnet-5-5",
-      "id": "msg_vrtx_011ChHDGpwVBhfiHrAFvb9Wx",
+      "id": "msg_vrtx_011CiFY657dxgfE9FH19zoDk",
       "type": "message",
       "role": "assistant",
       "content": [
@@ -703,7 +788,7 @@
       "usage": {
        "input_tokens": 2,
        "cache_creation_input_tokens": 57,
-       "cache_read_input_tokens": 28621,
+       "cache_read_input_tokens": 29992,
        "cache_creation": {
         "ephemeral_5m_input_tokens": 57,
         "ephemeral_1h_input_tokens": 0
@@ -714,20 +799,20 @@
       "context_management": null
      },
      "parent_tool_use_id": null,
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "uuid": "2bc477b7-7824-4afb-bb15-6d484195c99a",
-     "timestamp": "2026-11-22T02:54:48.079Z",
-     "request_id": "req_vrtx_011ChHDGpvFSyLKW5fQ6t9iZ"
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "uuid": "b86dce97-e605-496a-bbd4-962faf5f5605",
+     "timestamp": "2026-12-21T20:54:48.738Z",
+     "request_id": "req_vrtx_011CiFY654fAYXVSTHGrtb4B"
     },
     {
-     "duration_api_ms": 2717,
+     "duration_api_ms": 4076,
      "stop_reason": "end_turn",
-     "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-     "total_cost_usd": 0.0865891,
+     "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+     "total_cost_usd": 0.0905884,
      "usage": {
       "input_tokens": 6,
-      "cache_creation_input_tokens": 28678,
-      "cache_read_input_tokens": 28621,
+      "cache_creation_input_tokens": 30049,
+      "cache_read_input_tokens": 29992,
       "output_tokens": 53,
       "output_tokens_details": {
        "thinking_tokens": 0
@@ -739,7 +824,7 @@
       "service_tier": "standard",
       "cache_creation": {
        "ephemeral_1h_input_tokens": 0,
-       "ephemeral_5m_input_tokens": 28678
+       "ephemeral_5m_input_tokens": 30049
       },
       "inference_geo": "",
       "iterations": [],
@@ -751,12 +836,12 @@
        "inputTokens": 8,
        "outputTokens": 102,
        "thinkingTokens": 0,
-       "cacheReadInputTokens": 53731,
-       "cacheCreationInputTokens": 32072,
-       "cacheCreationEphemeral5mInputTokens": 32072,
+       "cacheReadInputTokens": 56349,
+       "cacheCreationInputTokens": 33567,
+       "cacheCreationEphemeral5mInputTokens": 33567,
        "cacheCreationEphemeral1hInputTokens": 0,
        "webSearchRequests": 0,
-       "costUSD": 0.0865891,
+       "costUSD": 0.0905884,
        "contextWindow": 1000000,
        "maxOutputTokens": 128000,
        "canonicalModel": "claude-sonnet-5-5",
@@ -798,33 +883,34 @@
      "subtype": "success",
      "api_error_status": null,
      "result": "first second",
-     "ttft_ms": 1021,
+     "ttft_ms": 1309,
      "type": "result",
-     "duration_ms": 1863,
-     "uuid": "54968673-3878-493e-b507-0034f2b2667f",
-     "ttft_stream_ms": 880,
-     "time_to_request_ms": 46,
-     "first_content_frame_ms": 880,
+     "duration_ms": 2817,
+     "uuid": "66e21d41-b770-4f0e-9491-12423cb73a25",
+     "ttft_stream_ms": 1151,
+     "time_to_request_ms": 18,
+     "first_content_frame_ms": 1151,
      "queued_turn_count": 0,
      "result_index": 0,
      "model_usage_since_last_result": {
       "anthropic/claude-sonnet-5-5": {
        "inputTokens": 6,
        "outputTokens": 53,
-       "cacheReadInputTokens": 28621,
-       "cacheCreationInputTokens": 28678,
+       "cacheReadInputTokens": 29992,
+       "cacheCreationInputTokens": 30049,
        "webSearchRequests": 0,
-       "costUSD": 0.0750991,
+       "costUSD": 0.0786637,
        "contextWindow": 1000000,
        "maxOutputTokens": 128000,
        "thinkingTokens": 0,
-       "cacheCreationEphemeral5mInputTokens": 28678,
+       "cacheCreationEphemeral5mInputTokens": 30049,
        "cacheCreationEphemeral1hInputTokens": 0,
        "canonicalModel": "claude-sonnet-5-5",
        "provider": "firstParty",
        "costBasis": "list"
       }
-     }
+     },
+     "written_at": "2026-12-21T20:54:48.741Z"
     }
    ],
    "aux": [
@@ -832,8 +918,8 @@
      "name": "session",
      "record": {
       "type": "user",
-      "uuid": "21ab8591-90c5-494e-953f-7d3daf1b9536",
-      "timestamp": "2026-11-22T02:48:56.703Z",
+      "uuid": "b46bda51-02a5-49ca-a8e3-f80fe50ab1f1",
+      "timestamp": "2026-12-21T20:48:58.325Z",
       "isSidechain": false,
       "message": {}
      },
@@ -843,9 +929,9 @@
      "name": "tools",
      "record": {
       "type": "api-request-shape",
-      "shapeHash": "a2f232fa81dcec0661a1b2e451f9adb1ffb7e776608fcb58b6fd742b58d640d0",
+      "shapeHash": "9302ee4c4cf6ef482e858bea7649a44e017d176f33e1542da77dd0912ed1789b",
       "tools": {
-       "shared": "tools/a2f232fa81dcec06.json"
+       "shared": "tools/9302ee4c4cf6ef48.json"
       }
      },
      "after": 1
@@ -854,16 +940,16 @@
      "name": "session",
      "record": {
       "type": "assistant",
-      "uuid": "77d2fc3a-9b56-46bb-92d7-d874d7fe8544",
-      "timestamp": "2026-11-22T02:48:57.645Z",
+      "uuid": "57b140e1-4c68-4352-9f55-b8b16c5e177e",
+      "timestamp": "2026-12-21T20:48:59.620Z",
       "isSidechain": false,
       "message": {
-       "id": "msg_vrtx_011ChHCpz7v9NXmukuNfG2ty",
+       "id": "msg_vrtx_011CiFXeLuvYwZnQqnPFpfAk",
        "model": "claude-sonnet-5-5",
        "usage": {
         "input_tokens": 2,
-        "cache_creation_input_tokens": 3394,
-        "cache_read_input_tokens": 25110,
+        "cache_creation_input_tokens": 3518,
+        "cache_read_input_tokens": 26357,
         "output_tokens": 49,
         "output_tokens_details": {
          "thinking_tokens": 0
@@ -875,7 +961,7 @@
         "service_tier": "standard",
         "cache_creation": {
          "ephemeral_1h_input_tokens": 0,
-         "ephemeral_5m_input_tokens": 3394
+         "ephemeral_5m_input_tokens": 3518
         },
         "inference_geo": "",
         "iterations": [],
@@ -891,8 +977,8 @@
      "name": "session",
      "record": {
       "type": "user",
-      "uuid": "32029983-687e-48f4-9fd1-4238b35ad395",
-      "timestamp": "2026-11-22T02:48:57.677Z",
+      "uuid": "6bd318d3-f2a2-49b9-9ee4-58981f1d22c3",
+      "timestamp": "2026-12-21T20:48:59.645Z",
       "isSidechain": false,
       "message": {}
      },
@@ -902,12 +988,12 @@
      "name": "session",
      "record": {
       "type": "assistant",
-      "uuid": "be7c7570-745c-4793-8870-004fdd94c4a4",
-      "timestamp": "2026-11-22T02:54:40.974Z",
+      "uuid": "a893f316-89ef-4cff-92ca-06e04eccb805",
+      "timestamp": "2026-12-21T20:54:40.803Z",
       "isSidechain": false,
       "isApiErrorMessage": true,
       "message": {
-       "id": "f069148e-37c2-4e41-b435-7935317e9c04",
+       "id": "ef8c00e7-c030-48c5-aa95-5c3bd2dff63d",
        "model": "<synthetic>",
        "usage": {
         "output_tokens_details": null,
@@ -937,14 +1023,14 @@
     {
      "name": "attempt",
      "record": {
-      "duration_api_ms": 928,
+      "duration_api_ms": 1291,
       "stop_reason": "stop_sequence",
-      "session_id": "db19ad27-b4d1-40c0-87a0-2e33295862a9",
-      "total_cost_usd": 0.01149,
+      "session_id": "d5a31a89-7af2-466c-82ac-fe5bc01c99f1",
+      "total_cost_usd": 0.0119247,
       "usage": {
        "input_tokens": 2,
-       "cache_creation_input_tokens": 3394,
-       "cache_read_input_tokens": 25110,
+       "cache_creation_input_tokens": 3518,
+       "cache_read_input_tokens": 26357,
        "output_tokens": 49,
        "output_tokens_details": {
         "thinking_tokens": 0
@@ -956,7 +1042,7 @@
        "service_tier": "standard",
        "cache_creation": {
         "ephemeral_1h_input_tokens": 0,
-        "ephemeral_5m_input_tokens": 3394
+        "ephemeral_5m_input_tokens": 3518
        },
        "inference_geo": "",
        "iterations": [],
@@ -967,14 +1053,14 @@
        "anthropic/claude-sonnet-5-5": {
         "inputTokens": 2,
         "outputTokens": 49,
-        "cacheReadInputTokens": 25110,
-        "cacheCreationInputTokens": 3394,
+        "cacheReadInputTokens": 26357,
+        "cacheCreationInputTokens": 3518,
         "webSearchRequests": 0,
-        "costUSD": 0.01149,
+        "costUSD": 0.0119247,
         "contextWindow": 1000000,
         "maxOutputTokens": 128000,
         "thinkingTokens": 0,
-        "cacheCreationEphemeral5mInputTokens": 3394,
+        "cacheCreationEphemeral5mInputTokens": 3518,
         "cacheCreationEphemeral1hInputTokens": 0,
         "canonicalModel": "claude-sonnet-5-5",
         "provider": "firstParty",
@@ -1014,30 +1100,32 @@
       "num_turns": 2,
       "subtype": "success",
       "api_error_status": null,
-      "result": "Request timed out",
+      "api_error": "request_timeout",
+      "result": "Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 15000.",
       "type": "result",
-      "duration_ms": 344290,
-      "uuid": "166de0c3-b32c-4d6b-b6db-854af582d831",
+      "duration_ms": 342484,
+      "uuid": "e6c6f651-aa96-46f5-8dcf-2fbb3df3d896",
       "queued_turn_count": 0,
       "result_index": 0,
       "model_usage_since_last_result": {
        "anthropic/claude-sonnet-5-5": {
         "inputTokens": 2,
         "outputTokens": 49,
-        "cacheReadInputTokens": 25110,
-        "cacheCreationInputTokens": 3394,
+        "cacheReadInputTokens": 26357,
+        "cacheCreationInputTokens": 3518,
         "webSearchRequests": 0,
-        "costUSD": 0.01149,
+        "costUSD": 0.0119247,
         "contextWindow": 1000000,
         "maxOutputTokens": 128000,
         "thinkingTokens": 0,
-        "cacheCreationEphemeral5mInputTokens": 3394,
+        "cacheCreationEphemeral5mInputTokens": 3518,
         "cacheCreationEphemeral1hInputTokens": 0,
         "canonicalModel": "claude-sonnet-5-5",
         "provider": "firstParty",
         "costBasis": "list"
        }
-      }
+      },
+      "written_at": "2026-12-21T20:54:40.805Z"
      },
      "after": 14
     },
@@ -1045,8 +1133,8 @@
      "name": "session",
      "record": {
       "type": "user",
-      "uuid": "50f55952-51f2-4830-9ec2-22cb9235b19f",
-      "timestamp": "2026-11-22T02:54:46.233Z",
+      "uuid": "b2126874-26cf-4d77-a99c-9a83a9e87ac2",
+      "timestamp": "2026-12-21T20:54:45.928Z",
       "isSidechain": false,
       "message": {}
      },
@@ -1056,15 +1144,15 @@
      "name": "session",
      "record": {
       "type": "assistant",
-      "uuid": "4085c75b-0c62-4bd5-93ff-c1bcc2d8c28d",
-      "timestamp": "2026-11-22T02:54:47.240Z",
+      "uuid": "eb98aaae-451e-49e5-a942-97df29a3b685",
+      "timestamp": "2026-12-21T20:54:47.232Z",
       "isSidechain": false,
       "message": {
-       "id": "msg_vrtx_011ChHDGkAjxphhe9HkQJN5b",
+       "id": "msg_vrtx_011CiFY5xx4BRKVf6yQN2mfw",
        "model": "claude-sonnet-5-5",
        "usage": {
         "input_tokens": 4,
-        "cache_creation_input_tokens": 28621,
+        "cache_creation_input_tokens": 29992,
         "cache_read_input_tokens": 0,
         "output_tokens": 49,
         "output_tokens_details": {
@@ -1077,7 +1165,7 @@
         "service_tier": "standard",
         "cache_creation": {
          "ephemeral_1h_input_tokens": 0,
-         "ephemeral_5m_input_tokens": 28621
+         "ephemeral_5m_input_tokens": 29992
         },
         "inference_geo": "",
         "iterations": [],
@@ -1093,8 +1181,8 @@
      "name": "session",
      "record": {
       "type": "user",
-      "uuid": "66f1db9c-7f8f-41fc-afd1-0964a6bf6aac",
-      "timestamp": "2026-11-22T02:54:47.283Z",
+      "uuid": "01cea62b-2eb8-4a5b-9d87-d066298b1e9d",
+      "timestamp": "2026-12-21T20:54:47.255Z",
       "isSidechain": false,
       "message": {}
      },
@@ -1104,16 +1192,16 @@
      "name": "session",
      "record": {
       "type": "assistant",
-      "uuid": "2bc477b7-7824-4afb-bb15-6d484195c99a",
-      "timestamp": "2026-11-22T02:54:48.079Z",
+      "uuid": "b86dce97-e605-496a-bbd4-962faf5f5605",
+      "timestamp": "2026-12-21T20:54:48.738Z",
       "isSidechain": false,
       "message": {
-       "id": "msg_vrtx_011ChHDGpwVBhfiHrAFvb9Wx",
+       "id": "msg_vrtx_011CiFY657dxgfE9FH19zoDk",
        "model": "claude-sonnet-5-5",
        "usage": {
         "input_tokens": 2,
         "cache_creation_input_tokens": 57,
-        "cache_read_input_tokens": 28621,
+        "cache_read_input_tokens": 29992,
         "output_tokens": 4,
         "output_tokens_details": {
          "thinking_tokens": 0
@@ -1141,33 +1229,45 @@
      "name": "turn",
      "record": {
       "type": "turn",
-      "cost_usd": 0.0865891
+      "cost_usd": 0.0905884,
+      "input_tokens": 8,
+      "output_tokens": 102,
+      "cache_read_tokens": 56349,
+      "cache_write_tokens": 33567,
+      "model": "anthropic/claude-sonnet-5-5"
      },
      "after": 19
     }
    ],
    "usage": {
     "tool_call_count": 2,
-    "input_tokens": 85811,
+    "input_tokens": 89924,
     "output_tokens": 102,
-    "total_tokens": 85913,
-    "cache_read_tokens": 53731,
-    "cache_write_tokens": 32072,
+    "total_tokens": 90026,
+    "cache_read_tokens": 56349,
+    "cache_write_tokens": 33567,
+    "cache_write_ttl_tokens": {
+     "5m": 33567
+    },
     "input_includes_cache": true,
-    "cost_usd": 0.0865891,
+    "cost_usd": 0.0905884,
+    "service_tier": "standard",
+    "speed": "standard",
+    "models": [
+     {
+      "model": "anthropic/claude-sonnet-5-5",
+      "input_tokens": 89924,
+      "output_tokens": 102,
+      "cache_read_tokens": 56349,
+      "cache_write_tokens": 33567,
+      "input_includes_cache": true,
+      "cost_usd": 0.0905884
+     }
+    ],
     "provider_details": {
      "cache_creation": {
-      "ephemeral_5m_input_tokens": 32072,
+      "ephemeral_5m_input_tokens": 33567,
       "ephemeral_1h_input_tokens": 0
-     },
-     "models": {
-      "anthropic/claude-sonnet-5-5": {
-       "input_tokens": 85811,
-       "output_tokens": 102,
-       "cache_read_tokens": 53731,
-       "cache_write_tokens": 32072,
-       "cost_usd": 0.0865891
-      }
      }
     }
    }

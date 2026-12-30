@@ -1,0 +1,15 @@
+# What prepare-android signs a driver's APKs with before installing them, each pinned by sha256: Android installs only
+# signed APKs, and the ones this repository ships are committed unsigned, so they rebuild to the same bytes. Laid out on
+# the composing machine and mounted into the container that readies the device; never put in an image.
+
+# Google's build-tools 37.0.0 (stable channel), for apksigner. Google lists its sha1,
+# 70954e99f4c3d9d46ee70fa32624672fe7cd6ebe, in repository2-3.xml.
+[build_tools]
+url = "https://dl.google.com/android/repository/build-tools_r37_linux.zip"
+sha256 = "01af179347cbcd9c208b7f8171f7b21f6dd1d2f85bcd15e88caa51d5d7b86060"
+
+# The Java apksigner runs on, with keytool for the throwaway key: Eclipse Temurin's 17.0.13+11 JRE for x86_64 Linux,
+# the release scripts/android/Dockerfile builds the APKs with. Its sha256 is the one Adoptium publishes beside it.
+[java]
+url = "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.13%2B11/OpenJDK17U-jre_x64_linux_hotspot_17.0.13_11.tar.gz"
+sha256 = "4086cc7cb2d9e7810141f255063caad10a8a018db5e6b47fa5394c506ab65bff"

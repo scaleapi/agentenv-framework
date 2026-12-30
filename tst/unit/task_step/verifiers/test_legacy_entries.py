@@ -2,7 +2,8 @@
 VerifierTaskStep base write the legacy ``verifications`` entry their golden file holds, byte for byte with its key
 order, and raise what it holds (``tst/data/verifier_golden/legacy_entries.json``, recorded on main at 25b862bc6 but for
 the base's two deliberate changes: an aggregate's entry has its empty ``results``, and a check script that returns None
-is told so); and each writes its named grade beside it."""
+is told so; the reward files that aren't numbers, that hold JSON, NaN or infinity, recorded on main at a1168e0cc); and
+each writes the named grade ``grades.json`` holds beside it, recorded on main at a1168e0cc."""
 import asyncio
 import itertools
 import json
@@ -30,6 +31,7 @@ from tst.unit.computer_home import Computer
 from tst.util import verifier_golden
 
 REWARD = "/logs/verifier/reward.txt"
+REWARD_JSON = "/logs/verifier/reward.json"
 SCENARIOS = {}
 
 
@@ -104,10 +106,10 @@ def _tests(**fields):
                         **{"command": "bash /tests/test.sh", **fields})
 
 
-def _writes_reward(value, exit_code=0):
+def _writes_reward(value, exit_code=0, path=REWARD):
     def test_sh(files):
         if value is not None:
-            files[REWARD] = value
+            files[path] = value
         return exit_code, "3 passed", ""
     return test_sh
 
@@ -163,6 +165,39 @@ def reward_not_a_number(monkeypatch, tmp_path):
 def reward_then_time_out(monkeypatch, tmp_path):
     return _tests(reward_path=REWARD), _in_container(monkeypatch, _ContainerSandbox(
         {}, _writes_reward("1", exit_code=124)))
+
+
+@scenario
+def reward_empty(monkeypatch, tmp_path):
+    return _tests(reward_path=REWARD), _in_container(monkeypatch, _ContainerSandbox({}, _writes_reward("")))
+
+
+@scenario
+def reward_nan_reads_as_a_pass(monkeypatch, tmp_path):
+    return _tests(reward_path=REWARD), _in_container(monkeypatch, _ContainerSandbox({}, _writes_reward("nan")))
+
+
+@scenario
+def reward_infinity_reads_as_a_pass(monkeypatch, tmp_path):
+    return _tests(reward_path=REWARD), _in_container(monkeypatch, _ContainerSandbox({}, _writes_reward("inf")))
+
+
+@scenario
+def reward_json_with_one_key_scores_0(monkeypatch, tmp_path):
+    return _tests(reward_path=REWARD_JSON), _in_container(monkeypatch, _ContainerSandbox(
+        {}, _writes_reward('{"reward": 1}', path=REWARD_JSON)))
+
+
+@scenario
+def reward_json_with_two_keys_scores_0(monkeypatch, tmp_path):
+    return _tests(reward_path=REWARD_JSON), _in_container(monkeypatch, _ContainerSandbox(
+        {}, _writes_reward('{"a": 1, "b": 0}', path=REWARD_JSON)))
+
+
+@scenario
+def reward_json_number(monkeypatch, tmp_path):
+    return _tests(reward_path=REWARD_JSON), _in_container(monkeypatch, _ContainerSandbox(
+        {}, _writes_reward("1", path=REWARD_JSON)))
 
 
 @scenario
@@ -490,6 +525,18 @@ def test_each_path_writes_its_named_grade(name, local_stores, monkeypatch, tmp_p
         assert status == ("graded", score, score >= 1.0) and grade["verifier_error_reasoning"] is None
         assert len(grade["verifier_criteria"]) == max(len(entry["results"] or []), 1)
     assert "settings_error" not in grade["verifier_settings"]
+
+
+@pytest.mark.parametrize("name", list(SCENARIOS))
+def test_each_path_writes_the_grade_its_golden_file_holds(name, local_stores, monkeypatch, tmp_path):
+    step, context = SCENARIOS[name](monkeypatch, tmp_path)
+    outcome(step, context)
+
+    grade = {**context.metadata["grades"][step.id], "verifier_version": "<the release>"}
+    if ref := grade.get("verifier_output_ref"):  # a digest of the output, which holds the store's urls unnormalised
+        grade["verifier_output_ref"] = {**ref, "bytes": "<size>", "sha256": "<digest>"}
+
+    verifier_golden.check("grades.json", name, verifier_golden.normalised(grade))
 
 
 def test_a_test_runs_output_is_the_grades_and_a_large_one_goes_to_the_object_store(local_stores, monkeypatch,
