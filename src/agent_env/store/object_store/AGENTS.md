@@ -21,3 +21,17 @@ URL as written, whatever its scheme, so return None for a scheme the store does 
   once. A failure anywhere in a sandbox's own download call counts, also a copy that call makes after the download.
   The sandbox spends its own retries on the signed URL first, so a signed URL that cannot load delays the load by
   that long.
+
+## Permissions for uploads in parts on S3
+
+`snapshot_env` hands a service whose card lists `http-put-parts` a multipart upload to fill. `s3:PutObject`
+covers starting and completing one, and the part URLs. The credentials agent-env runs with also need, on
+`<artifact key prefix>agentenv-snapshots/*`:
+
+- `s3:ListMultipartUploadParts`, to check what was sent. Without it the step falls back to its other exports.
+- `s3:AbortMultipartUpload`, to discard an upload that is not completed. Without it each one stays in the bucket,
+  including the empty one a refused listing leaves.
+
+Grant both before a service lists `http-put-parts`; when the bucket is in another account, its bucket policy must
+allow them too. A process killed midway cannot abort, so also give the bucket a lifecycle rule with
+`AbortIncompleteMultipartUpload`.

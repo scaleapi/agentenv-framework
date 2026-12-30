@@ -642,7 +642,8 @@ async def run_opencode(prompt: str, context_id: str, *, aux_callback: Callable[[
     first_failure: str | None = None
     async with (model_relay(_base_url(os.environ).removesuffix("/v1"), calls,
                             rewrite=_call_rewrite(api, uncapped=not capped),
-                            resend=resend(api) if api != "chat" else None, sent=sent(api)) as relay,
+                            resend=resend(api) if api != "chat" else None, sent=sent(api),
+                            flatten=api == "chat") as relay,
                 _tool_files_relay(kwargs.get("mcp_servers")) as mcp_servers):
         kwargs["mcp_servers"] = mcp_servers
         result = await _run_opencode(prompt, context_id, base_url=relay, timeout_s=timeout_s, max_turns=max_turns,

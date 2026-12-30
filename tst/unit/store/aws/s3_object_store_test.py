@@ -9,6 +9,7 @@ from moto import mock_aws
 from agent_env.artifact.artifacts.file import FileArtifact
 from agent_env.store import S3ObjectStore, set_object_store
 from agent_env.store.base import ObjectAlreadyExistsError
+from agent_env.store.object_store import UploadedPart
 from tst.store import object_conformance
 
 BUCKET = "conformance"
@@ -108,6 +109,17 @@ def test_a_multipart_upload_assembles_its_parts_in_order(store):
     assert store.get_object_metadata("big.zip") == store.get_object_metadata_at(url)
     assert store.get_object_metadata("big.zip").size == 5 * 1024**2 + 4
     assert store.get_object_metadata("big.zip").content_type == "application/zip"
+
+
+def test_an_unfinished_upload_reports_the_parts_it_holds(store):
+    url = store.object_url("big.zip")
+    upload_id = store.start_multipart_upload(url)
+    assert store.uploaded_parts(url, upload_id) == []
+    etags = _send_parts(upload_id, "big.zip", [b"a" * 5 * 1024**2, b"tail"])
+
+    assert store.uploaded_parts(url, upload_id) == [
+        UploadedPart(number=1, size=5 * 1024**2, etag=etags[0]), UploadedPart(number=2, size=4, etag=etags[1])
+    ]
 
 
 def test_a_part_url_is_presigned_for_its_upload_and_part(store):
