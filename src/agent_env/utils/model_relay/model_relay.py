@@ -223,6 +223,96 @@ async def _chunks(answer, read: bytes | None) -> AsyncIterator[bytes]:
         yield chunk
 
 
+def _flat_parts(parts: list) -> tuple[str | None, str | None]:
+    """A message's ``content`` given as a list of parts, as Mistral's reasoning models give it, split into its text
+    and its thinking: each ``text`` part's text, and each ``thinking`` part's, which holds a string or text parts of
+    its own. A part of any other type is left out. Either is None when no part carried any."""
+    text: list[str] = []
+    thinking: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            text.append(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "thinking":
+            inner = part.get("thinking")
+            if isinstance(inner, str):
+                thinking.append(inner)
+            elif isinstance(inner, list):
+                thinking += [piece.get("text") or "" if isinstance(piece, dict) else str(piece) for piece in inner]
+        elif part.get("type") == "text" and isinstance(part.get("text"), str):
+            text.append(part["text"])
+    return ("".join(text) if text else None), ("".join(thinking) if thinking else None)
+
+
+def _flatten_message(message: Any) -> bool:
+    """Make a Chat Completions message or delta whose ``content`` is a list of parts carry its text as a string in
+    ``content`` (None when it had none) and its thinking in ``reasoning_content``, after any it carried already, as
+    OpenAI-compatible clients read a reasoning model's thinking. True when it changed; a message whose content is a
+    string, or None, is left as it is."""
+    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        return False
+    text, thinking = _flat_parts(message["content"])
+    message["content"] = text
+    if thinking is not None:
+        message["reasoning_content"] = (message.get("reasoning_content") or "") + thinking
+    return True
+
+
+def flatten_content(answer: Any) -> bool:
+    """Flatten the list ``content`` of each choice of a Chat Completions answer or stream chunk (``_flatten_message``):
+    the ``message`` of a whole answer, the ``delta`` of a chunk. True when any changed."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("choices"), list):
+        return False
+    changed = False
+    for choice in answer["choices"]:
+        if isinstance(choice, dict):
+            changed = _flatten_message(choice.get("delta")) | changed
+            changed = _flatten_message(choice.get("message")) | changed
+    return changed
+
+
+def _flattened_line(line: bytes) -> bytes:
+    """A stream's ``data:`` line with its chunk flattened (``flatten_content``); any other line, and a chunk with
+    nothing to flatten, as it came."""
+    if not line.startswith(b"data:"):
+        return line
+    try:
+        chunk = json.loads(line[5:].strip())
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return line
+    return b"data: " + json.dumps(chunk, ensure_ascii=False).encode() if flatten_content(chunk) else line
+
+
+def flattened_body(body: bytes) -> bytes:
+    """A whole JSON answer with its choices flattened (``flatten_content``); one with nothing to flatten, or that is
+    not JSON, as it came."""
+    try:
+        answer = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body
+    return json.dumps(answer, ensure_ascii=False).encode() if flatten_content(answer) else body
+
+
+async def _flattened_stream(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """A stream's bytes with each ``data:`` line flattened (``_flattened_line``), passed on a whole line at a time,
+    as each line ends; what follows the last line ending, at the stream's end."""
+    pending = b""
+    async for chunk in chunks:
+        *lines, pending = (pending + chunk).split(b"\n")
+        if lines:
+            yield b"\n".join(_flattened_line(line) for line in lines) + b"\n"
+    if pending:
+        yield _flattened_line(pending)
+
+
+async def _flattened_whole(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """A JSON answer's bytes, read whole, with its choices flattened (``flattened_body``)."""
+    body = b"".join([chunk async for chunk in chunks])
+    yield flattened_body(body)
+
+
 def answer_usage(answer: bytes) -> Usage | None:
     """The usage a whole answer carried, as ``AnswerReader`` reads it."""
     reader = AnswerReader()
@@ -239,6 +329,7 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                       pages: Mapping[str, bytes] | None = None,
                       resend: Callable[[int, bytes, bytes], bytes | None] | None = None,
                       sent: Callable[[bytes], dict[str, Any]] | None = None,
+                      flatten: bool = False,
                       ) -> AsyncIterator[str]:
     """Serve a relay to ``upstream``, the endpoint's API root, on loopback, and yield its root, which takes the
     endpoint's paths after it (``<root>/v1/chat/completions``). Its path names a token of its own, so a process left
@@ -259,7 +350,10 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
     the body sent and the refusal, and gives a body to send in its place, or None to answer the refusal, up to
     ``_RESENDS`` times; the CLI sees only the last answer, and the call is recorded once, as that answer. ``sent``
     takes each model call's body as it went to the endpoint, after the rewrite and any resend, and gives what joins the
-    call's record, as ``describe`` does."""
+    call's record, as ``describe`` does. ``flatten`` makes each successful Chat Completions answer that gives a
+    message's ``content`` as a list of parts, as Mistral's reasoning models do, give it as a string, the text, with
+    the thinking in ``reasoning_content`` (``flatten_content``), streamed or whole, for a CLI whose OpenAI-compatible
+    client takes only a string; an answer whose content is a string reaches the CLI as the endpoint sent it."""
     token = secrets.token_hex(16)
     async with ClientSession(timeout=ClientTimeout(total=None)) as client:
         async def forward(request: web.Request) -> web.StreamResponse:
@@ -332,7 +426,12 @@ async def model_relay(upstream: str, calls: Calls, *, headers: Mapping[str, str]
                                 await response.prepare(request)
                             except (ConnectionResetError, ClientError):
                                 listening = False
-                            async for chunk in _chunks(answer, refusal):
+                            passing = _chunks(answer, refusal)
+                            if flatten and call and answer.status < 400 and path.rstrip("/").endswith(
+                                    "/chat/completions"):
+                                passing = (_flattened_stream(passing) if answer.content_type == "text/event-stream"
+                                           else _flattened_whole(passing))
+                            async for chunk in passing:
                                 if call:
                                     reader.feed(chunk)
                                 if listening:

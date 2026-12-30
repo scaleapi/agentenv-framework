@@ -662,3 +662,95 @@ def test_the_calls_usage_sums_them_with_the_cache_in_the_input():
         "tool_call_count": 2, "input_tokens": 21948, "output_tokens": 53, "total_tokens": 22001,
         "cache_read_tokens": 11263, "cache_write_tokens": 199, "input_includes_cache": True,
         "provider_details": {"model_calls": 3, "unreported_calls": 1}}
+
+
+# Mistral 5's reasoning models give a message's content as a list of parts: the thinking first, then the text, a
+# chunk's delta as much as a whole answer's message (seen on mistral-5-0-flash and mistral-5-0-nano through SMIG).
+MISTRAL_STREAM = (
+    'data: {"object": "chat.completion.chunk", "model": "mistral-5-0-flash", "choices": [{"index": 0, "delta": '
+    '{"role": "assistant", "content": [{"type": "thinking", "thinking": [{"type": "text", "text": "Plan: "}]}]}}]}\n\n'
+    'data: {"object": "chat.completion.chunk", "model": "mistral-5-0-flash", "choices": [{"index": 0, "delta": '
+    '{"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "list the files."}]}]}}]}\n\n'
+    'data: {"object": "chat.completion.chunk", "model": "mistral-5-0-flash", "choices": [{"index": 0, "delta": '
+    '{"content": [{"type": "text", "text": "Listing them."}]}}]}\n\n'
+    'data: {"object": "chat.completion.chunk", "model": "mistral-5-0-flash", "choices": [{"index": 0, "delta": '
+    '{"content": "", "tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "ls", '
+    '"arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}\n\n'
+    'data: {"object": "chat.completion.chunk", "choices": [], "usage": {"prompt_tokens": 120, '
+    '"completion_tokens": 30}}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+def _events(text):
+    return [json.loads(line[5:]) for line in text.split("\n") if line.startswith("data:") and "[DONE]" not in line]
+
+
+@pytest.mark.parametrize("write_bytes", [None, 7], ids=["by-event", "split-mid-line"])
+def test_a_flattened_stream_gives_list_content_as_text_and_its_thinking_as_reasoning(write_bytes):
+    async def exercise(client, root, endpoint):
+        endpoint.write_bytes = write_bytes
+        return (await _chat(client, root)).text
+
+    text, calls, _ = _through_relay([(200, MISTRAL_STREAM, "text/event-stream")], exercise, flatten=True)
+
+    deltas = [event["choices"][0]["delta"] for event in _events(text) if event["choices"]]
+    assert all(not isinstance(delta.get("content"), list) for delta in deltas)
+    assert [(delta.get("content"), delta.get("reasoning_content")) for delta in deltas[:3]] == [
+        (None, "Plan: "), (None, "list the files."), ("Listing them.", None)]
+    # A string content, the tool call and the usage chunk come through as sent.
+    assert deltas[3]["content"] == "" and deltas[3]["tool_calls"][0]["function"]["name"] == "ls"
+    assert text.endswith("data: [DONE]\n\n")
+    assert MISTRAL_STREAM.split("\n\n")[3] in text
+    ((_, usage),) = calls.answered
+    assert (usage.input_tokens, usage.output_tokens) == (120, 30)
+
+
+def test_a_flattened_whole_answer_gives_its_message_content_as_text():
+    body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "Easy."}, {"type": "text", "text": "4"}]}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 2}})
+
+    async def exercise(client, root, endpoint):
+        return (await client.post(f"{root}/v1/chat/completions", json={"model": "m"})).json()
+
+    answer, calls, _ = _through_relay([(200, body, "application/json")], exercise, flatten=True)
+
+    message = answer["choices"][0]["message"]
+    assert (message["content"], message["reasoning_content"]) == ("4", "Easy.")
+    ((_, usage),) = calls.answered
+    assert (usage.input_tokens, usage.output_tokens) == (9, 2)
+
+
+def test_flatten_leaves_string_content_refusals_and_other_routes_as_the_endpoint_sent_them():
+    refusal = '{"error": {"content": [1]}}'
+    responses = 'data: {"type": "response.output_text.delta", "content": [{"type": "text"}]}\n\n'
+
+    async def exercise(client, root, endpoint):
+        return [(await _chat(client, root)).text,
+                (await _chat(client, root)).text,
+                (await client.post(f"{root}/v1/responses", json={})).text]
+
+    texts, _, _ = _through_relay([(200, CLAUDE_STREAM, "text/event-stream"), (400, refusal, "application/json"),
+                                  (200, responses, "text/event-stream")], exercise, flatten=True)
+
+    assert texts == [CLAUDE_STREAM, refusal, responses]
+
+
+def test_without_flatten_list_content_is_forwarded_as_sent():
+    async def exercise(client, root, endpoint):
+        return (await _chat(client, root)).text
+
+    text, _, _ = _through_relay([(200, MISTRAL_STREAM, "text/event-stream")], exercise)
+
+    assert text == MISTRAL_STREAM
+
+
+def test_flatten_content_appends_thinking_to_reasoning_already_given_and_skips_unknown_parts():
+    chunk = {"choices": [{"delta": {"reasoning_content": "a", "content": [
+        {"type": "thinking", "thinking": [{"type": "text", "text": "b"}, {"type": "text", "text": "c"}]},
+        {"type": "reference", "reference_ids": [1]}, {"type": "text", "text": "x"}, "y"]}}]}
+
+    assert model_relay.flatten_content(chunk) is True
+    assert chunk["choices"][0]["delta"] == {"reasoning_content": "abc", "content": "xy"}
+    assert model_relay.flatten_content({"choices": [{"delta": {"content": "s"}}]}) is False
