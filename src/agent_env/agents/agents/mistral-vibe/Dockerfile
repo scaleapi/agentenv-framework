@@ -3,10 +3,10 @@ FROM public.ecr.aws/docker/library/python:3.12-slim
 # Vibe at a pinned release, in a virtualenv of its own so its pinned dependencies never meet the agent's; ripgrep and
 # git are what its file and search tools call.
 ARG VIBE_VERSION=3.2.10
-RUN set -eu; \
-    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git ripgrep \
-      && rm -rf /var/lib/apt/lists/*; \
-    python -m venv /opt/vibe \
+# Two layers rather than one, so neither blob is large to push.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+RUN python -m venv /opt/vibe \
       && /opt/vibe/bin/pip install --no-cache-dir "mistral-vibe==${VIBE_VERSION}" \
       && ln -s /opt/vibe/bin/vibe /usr/local/bin/vibe \
       && vibe --version
