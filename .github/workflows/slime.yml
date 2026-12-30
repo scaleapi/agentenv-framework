@@ -63,10 +63,11 @@ jobs:
           checkout Megatron-LM https://github.com/NVIDIA/Megatron-LM "$megatron"
           echo "PYTHONPATH=$RUNNER_TEMP/sglang/python:$RUNNER_TEMP/Megatron-LM" >> "$GITHUB_ENV"
       - name: Install slime, its requirements and CPU torch
-        # mcp stays below 2, as the framework pins it; the rest beyond slime's requirements are what SGLang's tool-call
+        # mcp stays below 2, as the framework pins it, and torch below 2.16, which dropped the torch.jit.script that
+        # Megatron-LM's jit module calls on import; the rest beyond slime's requirements are what SGLang's tool-call
         # parser and slime's argument parser import on CPU.
         run: |
-          echo 'mcp>=1.25,<2' > "$RUNNER_TEMP/constraints.txt"
+          printf '%s\n' 'mcp>=1.25,<2' 'torch<2.16' > "$RUNNER_TEMP/constraints.txt"
           transformers=$(grep -oP '"\Ktransformers==[^"]+' "$RUNNER_TEMP/sglang/python/pyproject.toml" | head -1)
           uv pip install --python .venv/bin/python -e "$RUNNER_TEMP/slime" --no-deps
           uv pip install --python .venv/bin/python -r "$RUNNER_TEMP/slime/requirements.txt" torch "$transformers" \

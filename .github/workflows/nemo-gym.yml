@@ -47,7 +47,12 @@ jobs:
         run: |
           python -m pip install --quiet -r .github/ci-requirements.txt
           uv sync --locked --extra dev --extra nemo-gym --python "$(command -v python)"
-          if [ "${{ matrix.nemo-gym }}" = latest ]; then uv pip install --python .venv/bin/python --upgrade nemo-gym; fi
+          if [ "${{ matrix.nemo-gym }}" = latest ]; then
+            # Resolved with the project's own pins (mcp<2), as an install of agent-env resolves it, not forced past
+            # them: nemo-gym 0.7.1 allows mcp 2, which agent-env can't import. mcp moves with it, as 0.7.1 needs 1.30.
+            uv lock --upgrade-package nemo-gym --upgrade-package mcp
+            uv sync --extra dev --extra nemo-gym --python "$(command -v python)"
+          fi
           .venv/bin/python -c "import nemo_gym; print('nemo-gym', nemo_gym.__version__)"
       - name: NeMo Gym tier
         run: .venv/bin/python -m pytest tst/nemo_gym -rA --timeout=900 --junitxml=junit-nemo-gym.xml
