@@ -45,6 +45,14 @@ class UploadPolicy:
 
 
 @dataclass(frozen=True)
+class UploadedPart:
+    """One part an unfinished multipart upload holds."""
+    number: int
+    size: int
+    etag: str
+
+
+@dataclass(frozen=True)
 class ObjectMetadata:
     """Metadata of a stored object. ``content_encoding`` is how the stored bytes are encoded (such
     as ``gzip``); reads return the bytes as stored, so ``size`` counts the encoded bytes. ``etag`` is
@@ -185,6 +193,10 @@ class ObjectStore(ABC):
     ) -> str:
         """A URL a remote party can PUT part ``part_number`` (from 1) of an upload to; its
         response's ETag header is what ``complete_multipart_upload`` takes."""
+        raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
+
+    def uploaded_parts(self, object_url: str, upload_id: str) -> list[UploadedPart]:
+        """The parts an unfinished upload holds, by number, for a caller the uploader reports no ETags to."""
         raise NotImplementedError(f"{type(self).__name__} cannot presign multipart uploads")
 
     def complete_multipart_upload(self, object_url: str, upload_id: str, etags: list[str]) -> str:
