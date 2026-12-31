@@ -108,6 +108,8 @@ is `{"enabled": false}`.
 The hook keeps its state in its own records (`metadata["post_turn_hooks"]`): each turn's milestone, every gate's
 verdict and reason, the decision (passed, nudge, hold, gave_up, end) and the user sim's answer. `trajectory_judge`
 gates need the agent to offer per-turn trajectories (`turn.trajectory_urls`); without them those gates are unknown.
+The hook reads claude-code, codex, opencode, antigravity and grok-build (ACP) trajectories, each converted to
+claude-code's stream-json (`normalize_trajectory`); a turn in any other format is unknown to those gates, never a fail.
 
 The user sim should treat the note as what it found when it checked, and never judge "done" itself: the hook ends the
 conversation. A hook runs in the control-plane process with the trust of an `env_outcome_verifier` script, and its

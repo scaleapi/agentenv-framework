@@ -519,6 +519,178 @@ def test_the_renderer_keeps_writes_whole_and_shortens_reads():
         False, False, False, True, True, True]
 
 
+# ---- other harnesses' trajectories (synthetic events in each harness's own shape) ----------------------------------
+
+def _opencode_turn():
+    """opencode run --format json, one event per line (JSONL), MCP tools named <env>_<tool>."""
+    base = {"timestamp": 1, "sessionID": "ses_1"}
+    events = [
+        base | {"type": "step_start", "part": {"id": "p0", "messageID": "m1", "sessionID": "ses_1", "type": "step-start"}},
+        base | {"type": "tool_use", "part": {"type": "tool", "tool": "env0_gdrive_list_folder", "callID": "c1", "id": "p1",
+                                             "state": {"status": "completed", "input": {"folderId": "f"},
+                                                       "output": "[]" * 200}}},
+        base | {"type": "tool_use", "part": {"type": "tool", "tool": "env0_gsheets_create_spreadsheet", "callID": "c2",
+                                             "id": "p2", "state": {"status": "completed", "input": {"title": "Subs"},
+                                                                   "output": "id s1"}}},
+        base | {"type": "tool_use", "part": {"type": "tool", "tool": "env0_linear_create_comment", "callID": "c3",
+                                             "id": "p3", "state": {"status": "error", "input": {"issueId": "ENG-9"},
+                                                                   "error": "no such issue"}}},
+        base | {"type": "error", "error": {"name": "APIError", "data": {"message": "rate limited"}}},
+        base | {"type": "text", "part": {"id": "p4", "type": "text", "text": "Made it."}},
+        base | {"type": "step_finish", "part": {"id": "p5", "type": "step-finish", "reason": "stop"}},
+    ]
+    return "\n".join(json.dumps(e) for e in events)
+
+
+def _antigravity_turn():
+    return json.dumps([
+        {"type": "ToolCall", "name": "gsheets_create_spreadsheet", "args": '{"title": "Subs"}', "id": "a1",
+         "step_id": "s1", "server_name": "env0"},
+        {"kind": "tool_result", "name": "gsheets_create_spreadsheet", "id": "r1", "step_id": "s1", "result": "id s1",
+         "error": None, "server_name": "env0", "call_ref": "a1"},
+        {"type": "ToolCall", "name": "run_command", "args": {"command_line": "ls"}, "id": "a2", "step_id": "s2",
+         "server_name": None},
+        {"kind": "tool_result", "name": "run_command", "id": "r2", "step_id": "s2", "result": None,
+         "error": "denied", "server_name": None, "call_ref": "a2"},
+        {"type": "Text", "step_index": 3, "text": "Made it."},
+    ])
+
+
+def _grok_turn():
+    """grok-build (ACP session updates): text streamed in chunks; an MCP call wrapped in use_tool; updates by id."""
+    return json.dumps([
+        {"type": "available_commands", "tools": ["use_tool"], "commands": []},
+        {"type": "thought", "data": "planning"},
+        {"type": "plan", "entries": [{"content": "make the sheet", "priority": "high", "status": "pending"}]},
+        {"type": "text", "data": "Making "},
+        {"type": "text", "data": "it."},
+        {"type": "tool_call", "toolCallId": "g1", "title": "use_tool", "kind": "other", "status": "pending",
+         "toolName": "use_tool", "rawInput": {"tool_name": "env0_gsheets_create_spreadsheet",
+                                              "tool_input": {"title": "Subs"}}, "content": []},
+        {"type": "tool_call_update", "toolCallId": "g1", "status": "completed", "content": [],
+         "rawOutput": {"output": {"OkayOutput": "id s1"}}},
+        {"type": "tool_call", "toolCallId": "g2", "title": "read", "kind": "read", "status": "pending",
+         "toolName": "read_file", "rawInput": {"path": "notes.md"}, "content": []},
+        {"type": "tool_call_update", "toolCallId": "g2", "status": "completed",
+         "content": [{"type": "content", "content": {"type": "text", "text": "the notes"}}], "rawOutput": None},
+        {"type": "usage", "usage": {"input_tokens": 1, "output_tokens": 1}},
+        {"type": "end", "stopReason": "end_turn"},
+    ])
+
+
+def _codex_turn():
+    return "\n".join(json.dumps(e) for e in [
+        {"type": "thread.started", "thread_id": "t"},
+        {"type": "item.completed", "item": {"id": "i1", "type": "mcp_tool_call", "server": "env0",
+                                            "tool": "gsheets_create_spreadsheet", "arguments": {"title": "Subs"},
+                                            "result": {"content": [{"type": "text", "text": "id s1"}]},
+                                            "status": "completed"}},
+        {"type": "item.completed", "item": {"id": "i2", "type": "agent_message", "text": "Made it."}},
+        {"type": "turn.completed"},
+    ])
+
+
+def test_opencode_turns_render_with_each_call_its_result_and_the_agents_text():
+    text = mg.render_trajectory(mg.normalize_trajectory(_opencode_turn()))
+    assert "read gdrive_list_folder(" in text and "+240 chars" in text  # the read's result cut as for claude-code
+    assert "WRITE gsheets_create_spreadsheet(" in text and "-> id s1" in text
+    assert "WRITE linear_create_comment(" in text and "-> no such issue" in text  # a failed call shows its error
+    assert "AGENT SAYS: Made it." in text and "rate limited" not in text  # opencode's own error events are skipped
+    calls, said = mg._work(mg.normalize_trajectory(_opencode_turn()))
+    assert [c for c, _ in calls] == ["mcp__env0__gdrive_list_folder", "mcp__env0__gsheets_create_spreadsheet",
+                                     "mcp__env0__linear_create_comment"]
+    assert said == ["Made it."]
+
+
+def test_antigravity_turns_join_each_result_to_its_call():
+    text = mg.render_trajectory(mg.normalize_trajectory(_antigravity_turn()))
+    assert 'WRITE gsheets_create_spreadsheet({"title": "Subs"})' in text and "-> id s1" in text
+    assert "read run_command(" in text and "-> error: denied" in text
+    assert text.rstrip().endswith("AGENT SAYS: Made it.")
+    calls, _ = mg._work(mg.normalize_trajectory(_antigravity_turn()))
+    assert calls[0] == ("mcp__env0__gsheets_create_spreadsheet", {"title": "Subs"})
+
+
+def test_grok_build_turns_unwrap_use_tool_and_join_streamed_text():
+    messages = mg.normalize_trajectory(_grok_turn())
+    text = mg.render_trajectory(messages)
+    assert text.splitlines()[0] == "AGENT SAYS: Making it."
+    assert 'WRITE gsheets_create_spreadsheet({"title": "Subs"})' in text and "-> id s1" in text
+    assert "read read_file(" in text and "-> the notes" in text
+    assert "planning" not in text  # thoughts and plans aren't the agent's work
+    calls, _ = mg._work(messages)
+    assert [c for c, _ in calls] == ["mcp__env0__gsheets_create_spreadsheet", "read_file"]
+
+
+def test_codex_turns_render_and_claude_code_turns_pass_through_unchanged():
+    text = mg.render_trajectory(mg.normalize_trajectory(_codex_turn()))
+    assert "WRITE gsheets_create_spreadsheet(" in text and "id s1" in text and "AGENT SAYS: Made it." in text
+    claude = TRAJ["s3://t/1.json"]
+    assert mg.normalize_trajectory(json.dumps(claude)) == claude
+    assert mg.render_trajectory(mg.normalize_trajectory(json.dumps(claude))) == mg.render_trajectory(claude)
+
+
+
+def test_text_only_antigravity_and_grok_build_turns_still_render():
+    ag = json.dumps([{"type": "Text", "step_index": 0, "text": "Nothing to change; the sheet is right."}])
+    assert mg.render_trajectory(mg.normalize_trajectory(ag)) == "AGENT SAYS: Nothing to change; the sheet is right."
+    grok = json.dumps([{"type": "available_commands", "tools": [], "commands": []},
+                       {"type": "text", "data": "All "}, {"type": "text", "data": "done."},
+                       {"type": "usage", "usage": {}}, {"type": "end", "stopReason": "end_turn"}])
+    assert mg.render_trajectory(mg.normalize_trajectory(grok)) == "AGENT SAYS: All done."
+
+
+def test_codex_file_changes_are_writes_with_their_paths():
+    turn = "\n".join(json.dumps(e) for e in [
+        {"type": "item.started", "item": {"id": "i0", "type": "file_change", "status": "in_progress",
+                                          "changes": [{"path": "/app/hello.py", "kind": "add"}]}},
+        {"type": "item.completed", "item": {"id": "i0", "type": "file_change", "status": "completed",
+                                            "changes": [{"path": "/app/hello.py", "kind": "add"}]}},
+        {"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "Added it."}},
+    ])
+    text = mg.render_trajectory(mg.normalize_trajectory(turn))
+    assert 'WRITE edit_files({"changes": [{"path": "/app/hello.py", "kind": "add"}]})' in text
+    assert "-> completed" in text and "AGENT SAYS: Added it." in text
+
+
+@pytest.mark.asyncio
+async def test_a_no_call_rule_naming_the_full_tool_matches_a_codex_mcp_call():
+    mg._MESSAGES.clear()
+
+    class RawTurn(Turn):
+        async def read_trajectory(self, n):
+            return _codex_turn()
+
+    t = RawTurn(Env(world()), [], 1, trajectories={"s3://cx/1.jsonl": None})
+    for tool in ("mcp__env0__gsheets_create_spreadsheet", "gsheets_create_spreadsheet"):
+        passed, why = await mg._trajectory_check(t, {"milestones": []}, {"since": 1},
+                                                 {"no_call": [{"tool": tool}], "scope": "run"})
+        assert passed is False and "called gsheets_create_spreadsheet" in why
+
+@pytest.mark.asyncio
+async def test_a_trajectory_gate_judges_an_opencode_turn_instead_of_holding(monkeypatch):
+    mg._RENDERED.clear()
+    mg._MESSAGES.clear()
+    seen = []
+
+    async def judge(spec, statement, text, *, model=None, system=mg.JUDGE_SYSTEM, max_chars=40000):
+        seen.append(text)
+        return "gsheets_create_spreadsheet" in text, "judged on the log"
+
+    class RawTurn(Turn):
+        async def read_trajectory(self, n):
+            self.reads.append(self.trajectory_urls[n - 1])
+            return _opencode_turn()
+
+    monkeypatch.setattr(mg, "_judge", judge)
+    records = []
+    await post_turn(RawTurn(Env(world()), records, 1, trajectories={"s3://oc/1.jsonl": None}), TRAJ_PARAMS)
+    assert seen and "WRITE gsheets_create_spreadsheet(" in seen[0]
+    gate = records[-1]["gates"][0]
+    assert gate["passed"] is True and "isn't in a format" not in gate["why"]
+    assert records[-1]["next_index"] == 1  # M1 passed on the opencode turn
+
+
 @pytest.mark.asyncio
 async def test_a_trajectory_gate_judges_every_turn_so_far_with_the_open_milestones_turns_marked(monkeypatch):
     mg._RENDERED.clear()
