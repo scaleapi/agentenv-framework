@@ -496,11 +496,12 @@ async def test_running_out_of_time_cancels_the_task(monkeypatch):
 
     agent = _Agent(monkeypatch, answer)
 
-    with pytest.raises(TimeoutError, match="did not complete within 60s"):
+    with pytest.raises(TimeoutError, match="did not complete within 60s") as raised:
         await poll_a2a_task("http://agent", "t-1", 60, 2)
 
     assert cancelled == [{"id": "t-1"}]
     assert agent.calls[-1] == "tasks/cancel"
+    assert (raised.value.task_id, raised.value.canceled) == ("t-1", True)
 
 
 def _unsupported(request, agent):
@@ -511,8 +512,8 @@ def _unsupported(request, agent):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refusal, logged", [
     (_unsupported, "The agent didn't cancel A2A task t-1"),
-    (lambda request, agent: httpx.Response(500), "Couldn't cancel A2A task t-1: HTTPStatusError"),
-    (_refused, "Couldn't cancel A2A task t-1: ConnectError"),
+    (lambda request, agent: httpx.Response(500), "Couldn't cancel A2A task t-1 (try 2/2): HTTPStatusError"),
+    (_refused, "Couldn't cancel A2A task t-1 (try 2/2): ConnectError"),
 ], ids=["unsupported", "http-500", "unreachable"])
 async def test_a_cancel_that_fails_still_reports_the_timeout(monkeypatch, caplog, refusal, logged):
     _Agent(monkeypatch, lambda method, request, agent: refusal(request, agent) if method == "tasks/cancel" else _task("working"))
@@ -522,6 +523,30 @@ async def test_a_cancel_that_fails_still_reports_the_timeout(monkeypatch, caplog
             await poll_a2a_task("http://agent", "t-1", 60, 2)
 
     assert logged in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_the_agent_doesnt_answer_in_time_is_sent_again_with_a_longer_timeout(monkeypatch):
+    timeouts = []
+
+    def answer(request, agent):
+        timeouts.append(request.extensions["timeout"]["read"])
+        if len(timeouts) == 1:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return _task("canceled")
+
+    _Agent(monkeypatch, lambda method, request, agent: answer(request, agent))
+
+    assert await protocol.cancel_a2a_task("http://agent", "t-1") is True
+    assert timeouts == list(protocol._CANCEL_TIMEOUTS_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_the_agent_refuses_is_not_sent_again(monkeypatch):
+    agent = _Agent(monkeypatch, lambda method, request, agent: httpx.Response(400))
+
+    assert await protocol.cancel_a2a_task("http://agent", "t-1") is False
+    assert agent.calls == ["tasks/cancel"]
 
 
 @pytest.mark.asyncio

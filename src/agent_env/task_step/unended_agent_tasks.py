@@ -1,6 +1,6 @@
-"""The agent task a step gave up on without ending it (``AgentUnreachableError`` with a cancel the agent never heard),
-kept on the run's task instance so the step's next try ends it before sending: an agent whose sandbox answers again
-would go on with it beside that try's. Neither runner carries a failed try's context into the next."""
+"""The agent task a step gave up on without ending it (``AgentUnreachableError``, or a poll's ``TimeoutError``, with
+a cancel the agent never heard), kept on the run's task instance so the step's next try ends it before sending: an agent
+that answers again would go on with it beside that try's. Neither runner carries a failed try's context into the next."""
 
 from __future__ import annotations
 
@@ -22,16 +22,17 @@ UNENDED_AGENT_TASKS_KEY = "unended_agent_tasks"
 
 
 async def remember(instance_id: Optional[str], step_id: str, agent_name: str, a2a_url: str,
-                   error: protocol.AgentUnreachableError) -> None:
-    """Keep the task ``error`` gave up on, unless its cancel landed. A store error is logged: the next try then sends
-    as it would have without it."""
-    if not instance_id or error.canceled or not error.task_id:
+                   error: TimeoutError) -> None:
+    """Keep the task ``error`` gave up on (its ``task_id``), unless its cancel landed (its ``canceled``); a timeout
+    carrying neither is not kept. A store error is logged: the next try then sends as it would have without it."""
+    task_id = getattr(error, "task_id", None)
+    if not instance_id or getattr(error, "canceled", True) or not task_id:
         return
     try:
         await asyncio.to_thread(_replace, instance_id, step_id, agent_name,
-                                {"a2a_url": a2a_url, "task_id": error.task_id})
+                                {"a2a_url": a2a_url, "task_id": task_id})
     except Exception:
-        logger.warning(f"Couldn't keep task {error.task_id} of step '{step_id}' to end on its next try", exc_info=True)
+        logger.warning(f"Couldn't keep task {task_id} of step '{step_id}' to end on its next try", exc_info=True)
 
 
 async def end(instance_id: Optional[str], step_id: str, agent_name: str, a2a_url: str,

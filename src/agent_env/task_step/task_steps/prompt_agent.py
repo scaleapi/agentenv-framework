@@ -911,7 +911,7 @@ class PromptAgentTaskStep(TaskStep):
                         break
                     except (TimeoutError, asyncio.CancelledError) as e:
                         usage.cut_off(ModelRole.SOLVER)
-                        if isinstance(e, protocol.AgentUnreachableError):
+                        if isinstance(e, TimeoutError):
                             await unended_agent_tasks.remember(context.instance_id, self.id, self.agent_name,
                                                                target_url, e)
                         raise
