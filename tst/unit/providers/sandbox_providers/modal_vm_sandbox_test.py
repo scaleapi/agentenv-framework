@@ -343,16 +343,94 @@ def test_main_script_streams_logs_to_stdout_and_is_a_bulletproof_keepalive():
     #     No spool file: nothing is written to disk, so no second on-disk copy and nothing
     #     to clean up.
     assert "docker logs -f" in _MAIN_SCRIPT
-    assert "docker ps -aq" in _MAIN_SCRIPT  # -aq (not -q): also follow exited containers
-    assert "docker ps -q " not in _MAIN_SCRIPT  # would drop crashed/short-lived containers
+    assert "docker ps -aq" in _MAIN_SCRIPT  # -aq (not -q): also dump the logs of containers that already exited
+    assert "docker events" in _MAIN_SCRIPT  # every container start is followed, not each id once
     assert "sed -u" in _MAIN_SCRIPT  # unbuffered -> lines flush immediately
-    assert ") &" in _MAIN_SCRIPT  # forwarder backgrounded -> keepalive is the foreground
+    assert ") </dev/null &" in _MAIN_SCRIPT  # forwarder backgrounded -> keepalive is the foreground
     assert "/var/log/agg.log" not in _MAIN_SCRIPT  # no spool file -> no extra disk copy
     assert "tail -F" not in _MAIN_SCRIPT  # not tailing a file anymore
     # (2) a keepalive that never exits, so a forwarder crash can't take the env down
     #     (equivalent to the old `sleep infinity` main process).
     assert "while true" in _MAIN_SCRIPT
     assert "sleep 3600" in _MAIN_SCRIPT
+
+
+_FAKE_DOCKER = r"""#!/bin/sh
+# docker stand-in. `info` fails until $W/ready exists. `ps -aq` lists $W/ids (created or running). `logs -f <id>`, like
+# docker's, ends at once for a container that isn't running (it has no logs yet) and otherwise prints a line and
+# follows. `events` streams $W/events, one start per line: "<id> <unix time> <name>".
+case "$1" in
+  info) [ -f "$W/ready" ] ;;
+  ps) cat "$W/ids" 2>/dev/null ;;
+  inspect) echo "/name-$4" ;;
+  logs) for a; do last=$a; done
+        grep -qx "$last" "$W/running" 2>/dev/null || exit 0
+        echo "line from $last"; exec sleep 600 ;;
+  events) touch "$W/events"; exec tail -n +1 -f "$W/events" ;;
+esac
+"""
+
+
+def test_main_script_forwarder_follows_every_container_start(tmp_path):
+    # FD-7164: compose creates every service before it starts them, so at boot the earlier forwarder (one follower per
+    # container id, the first time `docker ps -a` listed it) followed containers that weren't running yet; those
+    # followers ended at once and were never retried, and only the servicedb's logs reached Modal. The forwarder now
+    # waits for dockerd, follows what exists, then follows each container *start*: services started later and
+    # containers that restart are followed too, and a replayed start for one it already follows isn't doubled.
+    import os
+    import shutil
+    import signal
+    import subprocess
+    import time
+
+    from agent_env.providers.sandbox_providers.modal_vm_sandbox import _MAIN_SCRIPT
+
+    if not shutil.which("timeout"):
+        pytest.skip("needs coreutils `timeout` (the sandbox VM has it)")
+    (tmp_path / "docker").write_text(_FAKE_DOCKER)
+    (tmp_path / "docker").chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", W=str(tmp_path))
+    out = open(tmp_path / "out.txt", "w")
+    proc = subprocess.Popen(["sh", "-c", _MAIN_SCRIPT], env=env, stdout=out, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+
+    def start(c):
+        with open(tmp_path / "running", "a") as f:
+            f.write(f"{c}\n")
+        with open(tmp_path / "events", "a") as f:
+            f.write(f"{c} {int(time.time()) + 5} name-{c}\n")
+
+    def wait_for(counts):
+        deadline, text = time.time() + 20, ""
+        while time.time() < deadline:
+            text = (tmp_path / "out.txt").read_text()
+            if all(text.count(f"[name-{c}] line from {c}") >= n for c, n in counts.items()):
+                break
+            time.sleep(0.3)
+        return text
+
+    try:
+        # compose has created three services and started only the servicedb; dockerd isn't up yet
+        (tmp_path / "ids").write_text("servicedb\ngateway\npennyfold\n")
+        (tmp_path / "running").write_text("servicedb\n")
+        (tmp_path / "events").write_text("servicedb 0 name-servicedb\n")  # its start, replayed by `docker events`
+        time.sleep(2)
+        assert "line from" not in (tmp_path / "out.txt").read_text()
+        (tmp_path / "ready").touch()
+        wait_for({"servicedb": 1})
+        start("gateway")
+        start("pennyfold")
+        wait_for({"gateway": 1, "pennyfold": 1})
+        start("gateway")  # a restart: its follower ended with the old run, so the new run is followed again
+        text = wait_for({"gateway": 2, "pennyfold": 1})
+        time.sleep(1)
+        text = (tmp_path / "out.txt").read_text()
+        assert text.count("[name-servicedb] line from servicedb") == 1, text
+        assert text.count("[name-gateway] line from gateway") == 2, text
+        assert text.count("[name-pennyfold] line from pennyfold") == 1, text
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out.close()
 
 
 @pytest.mark.asyncio

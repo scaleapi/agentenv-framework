@@ -10,7 +10,8 @@ A child's session is in one of three places at any moment, never two:
 
 A call that never reached the child (the child rejected the session, or its stream had closed) is retried once on
 a fresh session. A call the transport lost in flight may already have written, so its session is retired: every call
-still on it fails with CONNECTION_CLOSED at once, it is closed in the background, and the call is not retried. A
+still on it fails with CONNECTION_CLOSED at once, it is closed in the background, and the call is not retried. A call
+that times out retires its session the same way, so a stuck stream doesn't hold every later call to that child. A
 session whose ``close`` is set is never handed to a new call. Nothing here touches another child's session.
 
 Each session is held open by an owner task of its own: mcp's client contexts are anyio task groups, exited only by
@@ -81,7 +82,9 @@ class ChildSessions:
         child."""
         child = await self.ensure(url)
         try:
-            return await asyncio.wait_for(self._call_on(child, tool_name, arguments, meta), timeout=timeout)
+            return await self._call_or_retire(child, tool_name, arguments, meta, timeout)
+        except TimeoutError:
+            raise
         except Exception as e:
             if not is_dead_session(e):
                 raise
@@ -92,7 +95,20 @@ class ChildSessions:
             await self.replace(child)
             logger.warning(f"child session to {url} is dead ({e!r}), reconnecting...")
             child = await self.ensure(url)
+            return await self._call_or_retire(child, tool_name, arguments, meta, timeout)
+
+    async def _call_or_retire(self, child: ChildSession, tool_name: str, arguments: dict, meta: dict | None,
+                              timeout: float) -> CallToolResult:
+        """``tool_name`` on ``child``, within ``timeout``. A call that outlives it says the session (or the child
+        behind it) stopped answering. Left current, it would hand every later call to the same stuck stream, each
+        waiting out its own timeout, so it is retired: calls still on it fail now, and the next call opens a fresh
+        session (FD-7164). The timed-out call itself is not retried: it may have written."""
+        try:
             return await asyncio.wait_for(self._call_on(child, tool_name, arguments, meta), timeout=timeout)
+        except TimeoutError:
+            logger.warning(f"{tool_name} on {child.url} timed out after {timeout}s; retiring its session")
+            self.retire_soon(child)
+            raise
 
     async def ensure(self, url: str) -> ChildSession:
         """The current session to the child at ``url``, opened on first need, and again once the last one was retired
