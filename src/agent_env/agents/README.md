@@ -168,6 +168,14 @@ usage, and takes its model from the prompt, else `xai/grok-4.6`, which runs as t
 routing changed. It declares `install/v1` too, into a container or onto a `vm` sandbox's Linux host, on any libc. Its
 folder's `README.md` covers the extensions it implements.
 
+`agents/mistral-vibe/` runs Mistral's [Mistral Vibe](https://github.com/mistralai/mistral-vibe) CLI behind the
+protocol's A2A agent framework: each turn is one `vibe -p --output streaming` run, resumed in the context's Vibe
+session, the task env's MCP servers go to the context's own `config.toml`, and its streaming events are the turn's
+trajectory. Name it as `mistral-vibe`, its alias, or by its id, `@local/agentenv-framework/agents/mistral-vibe`. It
+calls the `[model]` endpoint under Vibe's own Mistral backend, `<base>/v1`, through a model relay that adds the run's
+attribution and counts usage, and takes its model from the prompt, else `VIBE_A2A_MODEL`. Its folder's `README.md`
+covers the extensions it implements.
+
 `agents/muse-code/` runs Meta's [Muse Code](https://dev.meta.ai/docs/muse-code/) CLI behind the protocol's A2A agent
 framework: each turn is one `muse exec --json` run, resumed in the context's Muse session, the task env's MCP servers go
 to the context's own `settings.json`, and its `exec --json` records are the turn's trajectory. Name it as `muse-code`,
@@ -243,7 +251,8 @@ an OpenAI-compatible one, `<base>/v1/chat/completions`, and takes its model from
 A release publishes Antigravity's, Codex's, Gemini's, Grok Build's, Muse Code's, Hermes', OpenCode's, pi's, Prime
 Agent's, OpenHands' and Pydantic AI's images too, at `ghcr.io/scaleapi/agentenv-antigravity:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-codex:src-<hex>`, `ghcr.io/scaleapi/agentenv-gemini:src-<hex>`,
-`ghcr.io/scaleapi/agentenv-grok-build:src-<hex>`, `ghcr.io/scaleapi/agentenv-muse-code:src-<hex>`,
+`ghcr.io/scaleapi/agentenv-grok-build:src-<hex>`, `ghcr.io/scaleapi/agentenv-mistral-vibe:src-<hex>`,
+`ghcr.io/scaleapi/agentenv-muse-code:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-hermes:src-<hex>`, `ghcr.io/scaleapi/agentenv-opencode:src-<hex>`, `ghcr.io/scaleapi/agentenv-pi:src-<hex>`,
 `ghcr.io/scaleapi/agentenv-prime-agent:src-<hex>`, `ghcr.io/scaleapi/agentenv-openhands:src-<hex>` and `ghcr.io/scaleapi/agentenv-pydantic-ai:src-<hex>`, each built again only when its folder changes, and a run deploys
 them as it does Claude Code's: it pulls the image
@@ -260,5 +269,5 @@ store credentials. A release publishes its image at `ghcr.io/scaleapi/agentenv-p
 others'. It has no alias and no smoke task: with nobody driving it, a prompt only waits out its deadline.
 
 `agent-env run agents` runs every agent's smoke task, pulling or building each image; `--task claude-code-smoke` runs
-Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task grok-build-smoke` Grok Build's, `--task muse-code-smoke` Muse Code's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
+Claude Code's alone, `--task codex-smoke` Codex's, `--task gemini-smoke` Gemini's, `--task grok-build-smoke` Grok Build's, `--task mistral-vibe-smoke` Mistral Vibe's, `--task muse-code-smoke` Muse Code's, `--task hermes-smoke` Hermes', `--task opencode-smoke` OpenCode's,
 `--task antigravity-smoke` Antigravity's, `--task pi-smoke` pi's, `--task prime-agent-smoke` Prime Agent's, `--task openhands-smoke` OpenHands', `--task pydantic-ai-smoke` Pydantic AI's.
