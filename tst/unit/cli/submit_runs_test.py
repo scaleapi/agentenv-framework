@@ -29,6 +29,7 @@ from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.verifiers.verifier import Verification, VerifierTaskStep
 
 eval_run = importlib.import_module("agent_env.cli.eval.run")  # the package's ``run`` is the click command
+task_run = importlib.import_module("agent_env.cli.task.run")
 
 pytestmark = pytest.mark.usefixtures("sigint_handled", "local_stores")
 
@@ -288,3 +289,68 @@ def test_a_run_that_ends_prints_its_result_once_in_place_of_the_runners_status(m
     assert result.exit_code == 0, result.output
     assert result.output.count("passed (check: 1); flagged: seed (task_error)") == 1, result.output
     assert "Run FAILED" not in result.output and "Task completed!" in result.output
+
+
+class _WaitsForRelease(TaskStep):
+    """Ends only once released, so the step before it is shown while this one still runs. Steps run as tasks on the
+    loop that follows them, hence an ``asyncio.Event``."""
+
+    type = "submit_runs_waits"
+    entity_refs = ()
+    WAIT_SECONDS = 10.0
+
+    def __init__(self, id):
+        super().__init__(id, None)
+        self.events, self.released = [], asyncio.Event()
+
+    def release(self, event):
+        if not self.released.is_set():
+            self.events.append(event)
+            self.released.set()
+
+    async def execute(self, context):
+        await asyncio.wait_for(self.released.wait(), self.WAIT_SECONDS)
+        self.events.append("step finished")
+        return context
+
+
+def _assert_followed_to_the_end(result, waits):
+    assert result.exit_code == 0, result.output
+    assert [r.status for r in run_store.list_runs(task_id="t")] == [RunStatus.COMPLETED]
+    assert waits.events == ["output failed", "step finished"]
+    assert "Completed step [1/2]: submit_runs_grades (id=check)" in result.output
+    assert "Completed step [2/2]: submit_runs_waits (id=after)" in result.output
+    assert "Could not show the output of step check" in result.output
+
+
+def test_a_step_output_that_cannot_be_read_does_not_end_the_runs(monkeypatch, tmp_path, torn_down):
+    waits = _WaitsForRelease("after")
+    task = Task(id="t", version=1, steps=[_Grades("check"), waits])
+
+    def unreadable(instance_id, generation=None):
+        waits.release("output failed")
+        raise TimeoutError("read timed out")
+
+    monkeypatch.setattr(get_task_instance_store(), "journal_entries_sync", unreadable)
+
+    result = _invoke(monkeypatch, task, "task", "run", "--id", "t", "--output-dir", str(tmp_path))
+
+    _assert_followed_to_the_end(result, waits)
+    assert "Could not show the output of step check (TimeoutError); still following the run" in result.output
+    assert "score (verifier_id=check)" not in result.output
+
+
+def test_a_step_output_that_cannot_be_formatted_does_not_end_the_runs(monkeypatch, tmp_path, torn_down):
+    waits = _WaitsForRelease("after")
+    task = Task(id="t", version=1, steps=[_Grades("check"), waits])
+
+    def unformattable(step, context):
+        waits.release("output failed")
+        raise KeyError("formatter bug")
+
+    monkeypatch.setattr(task_run, "_step_output_lines", unformattable)
+
+    result = _invoke(monkeypatch, task, "task", "run", "--id", "t", "--output-dir", str(tmp_path))
+
+    _assert_followed_to_the_end(result, waits)
+    assert "Could not show the output of step check (KeyError); still following the run" in result.output
