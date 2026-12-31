@@ -1,5 +1,5 @@
 # Mistral Vibe, Mistral's own coding-agent CLI, behind agent-env's A2A agent framework.
-FROM public.ecr.aws/docker/library/python:3.12-slim
+FROM public.ecr.aws/docker/library/python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 # Vibe at a pinned release, in a virtualenv of its own so its pinned dependencies never meet the agent's; ripgrep and
 # git are what its file and search tools call.
 ARG VIBE_VERSION=3.2.10

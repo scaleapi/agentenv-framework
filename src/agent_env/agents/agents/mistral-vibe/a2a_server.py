@@ -79,6 +79,8 @@ _PROVIDER = "agentenv"
 _MODEL_ALIAS = "agentenv"
 STREAM_LIMIT_BYTES = 64 * 1024 * 1024
 STDERR_TAIL_BYTES = 16 * 1024
+#: How much of the CLI's stderr a failed turn's error message carries.
+ERROR_TEXT_CHARS = 2000
 FETCH_TIMEOUT_SECONDS = 120
 MAX_ATTACHMENT_BYTES = 256 * 1024 * 1024
 # What the task's deadline leaves the CLI to write its export after ``--time-limit`` stops it.
@@ -217,14 +219,23 @@ def relay_headers(api_key: str | None, project_id: str | None, task_id: str | No
                   extra: Mapping[str, str]) -> dict[str, str]:
     """The headers the relay puts on each model call: the endpoint's key, the registration's own headers, and the
     run's attribution, whose tags join an ``x-litellm-tags`` the registration names."""
-    headers = dict(extra)
+    headers = {name: value for name, value in extra.items() if name.lower() != "x-litellm-tags"}
+    configured = ",".join(value for name, value in extra.items() if name.lower() == "x-litellm-tags")
     attribution = attribution_headers(project_id, task_id)
-    if "x-litellm-tags" in attribution and headers.get("x-litellm-tags"):
-        attribution["x-litellm-tags"] = f"{headers['x-litellm-tags']},{attribution['x-litellm-tags']}"
+    tags = _join_tags(configured, attribution.pop("x-litellm-tags", ""))
     headers.update(attribution)
+    if tags:
+        headers["x-litellm-tags"] = tags
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
+
+
+def _join_tags(configured: str, run: str) -> str:
+    """x-litellm-tags as configured, then each of the run's tags whose key (the part before ``:``) they don't name."""
+    tags = [tag.strip() for tag in configured.split(",") if tag.strip()]
+    keys = {tag.partition(":")[0] for tag in tags}
+    return ",".join([*tags, *(tag for tag in run.split(",") if tag and tag.partition(":")[0] not in keys)])
 
 
 @dataclass
@@ -307,8 +318,9 @@ def without_refused_fields(status: int, body: bytes, refusal: bytes) -> tuple[by
                 or loc[:2] != ["body", "messages"] or not isinstance(loc[2], int)):
             continue
         index, name = loc[2], loc[-1]
-        if 0 <= index < len(request["messages"]) and isinstance(request["messages"][index], dict) \
-                and request["messages"][index].pop(name, None) is not None:
+        message = request["messages"][index] if 0 <= index < len(request["messages"]) else None
+        if isinstance(message, dict) and name in message:
+            del message[name]
             dropped.append(f"messages[{index}].{name}")
     return (json.dumps(request).encode(), dropped) if dropped else None
 
@@ -579,13 +591,14 @@ class VibeAgent(AgentEnvAgent):
                                                  "session_id", "vibe_version", "started_at", "ended_at", "exit_code")}})
         if returncode == 0 and answer is not None:
             return builder.succeeded().add_text(answer)
-        detail = export.get("error") or export.get("stop_reason") or stderr[-2000:] or f"exit status {returncode}"
+        detail = (export.get("error") or export.get("stop_reason") or stderr[-ERROR_TEXT_CHARS:]
+                  or f"exit status {returncode}")
         if returncode == _EXIT_LIMIT:
             message = f"vibe stopped at a limit: {detail}"
             return builder.failed("vibe.limit", message).add_text(answer or message)
         if returncode == 0:
             message = "vibe finished without an answer"
-            return builder.failed("vibe.no_answer", message).add_text(stderr[-2000:] or message)
+            return builder.failed("vibe.no_answer", message).add_text(stderr[-ERROR_TEXT_CHARS:] or message)
         message = f"vibe exited with status {returncode}: {detail}"
         return builder.failed("vibe.exited", message, error_type="infra_error").add_text(message)
 
