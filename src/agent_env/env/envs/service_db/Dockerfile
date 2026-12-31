@@ -18,3 +18,7 @@ HEALTHCHECK --interval=5s --timeout=5s --retries=5 \
     CMD pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB} || exit 1
 
 EXPOSE 5432
+
+# Every MCP server and website of a deploy connects to this one database. A deploy passes the same command
+# (LocalPostgresStateProvider's SERVICE_DB_COMMAND); this is for the image started without one.
+CMD ["postgres", "-c", "max_connections=300"]

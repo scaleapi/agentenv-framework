@@ -13,6 +13,7 @@ SQL, and the container healthcheck. ``ServiceDBEnv`` keeps only the docker image
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Optional, TYPE_CHECKING
@@ -54,6 +55,10 @@ INIT_SCRIPT_MOUNT_PATH = "/docker-entrypoint-initdb.d/init-schemas.sql"
 
 _STOCK_POSTGRES_IMAGE = "public.ecr.aws/docker/library/postgres:16-alpine"
 
+# Every MCP server and website of a deploy holds connections to this one Postgres, so its default of 100 runs out a few
+# dozen servers in. The service-db Dockerfile's CMD is the same, for its image started with no command.
+SERVICE_DB_COMMAND = ("postgres", "-c", "max_connections=300")
+
 
 @dataclass
 class ContainerSpec:
@@ -77,6 +82,7 @@ class LocalPostgresStoreSpec:
     healthcheck: dict
     init_sql: str
     port: int
+    command: list[str]
 
 
 @dataclass
@@ -167,6 +173,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
             },
             init_sql=self.get_init_script(environment_names),
             port=SERVICE_DB_PORT,
+            command=list(SERVICE_DB_COMMAND),
         )
 
     async def acquire(self, ctx: StateContext) -> EnvStateInstance:
@@ -237,6 +244,7 @@ class LocalPostgresStateProvider(DatabaseStateProvider):
         return [
             f"  {self.env_state_docker_service_name()}:",
             f"    image: {_checked_image(cfg.db_image)}",
+            f"    command: {json.dumps(spec.command)}",
             "    environment:",
             *[f"      - {key}={value}" for key, value in spec.env.items()],
             "    healthcheck:",

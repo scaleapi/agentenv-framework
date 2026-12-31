@@ -131,6 +131,11 @@ async def test_the_reload_writes_its_compose_over_stdin_on_no_command_line():
     assert not any("touch pwned" in call.args[0] for call in env._sandbox.exec_script.await_args_list)
 
 
+def test_the_snapshot_servicedb_keeps_the_command_the_deploy_started_it_with():
+    servicedb = yaml.safe_load(snapshot_compose(_deployed_compose(), "snap:1"))["services"]["servicedb"]
+    assert servicedb["command"] == ["postgres", "-c", "max_connections=300"]
+
+
 def test_a_second_reload_swaps_the_image_again():
     once = snapshot_compose(_deployed_compose(), "snap:1")
     assert yaml.safe_load(snapshot_compose(once, "snap:2"))["services"]["servicedb"]["image"] == "snap:2"
