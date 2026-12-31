@@ -6,5 +6,5 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         qemu-system-x86 qemu-system-arm qemu-utils ovmf qemu-efi-aarch64 dosfstools mtools socat zstd swtpm \
     && rm -rf /var/lib/apt/lists/*
-COPY launch launch-android seed /usr/local/bin/
+COPY launch launch-android device-root seed /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/launch"]

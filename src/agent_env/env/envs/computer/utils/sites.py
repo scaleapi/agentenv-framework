@@ -46,6 +46,7 @@ from agent_env.env.env import Env, EnvCapabilityUnsupported, gateway_url_of
 from agent_env.env.envs.computer.utils.site_proxy import is_local, matches
 from agent_env.env.gateway.constants import AGENT_ENV_COMPUTER_HEADER, AGENT_ENV_ROLE_TOKEN_HEADER
 from agent_env.env.gateway.rest_proxy import fallback_name, served_names
+from agent_env.providers.sandbox_providers.disk_launcher import LAUNCH
 from agent_env.providers.sandbox_providers.local_docker.provider import LOCAL_TRUST_ENV
 from agent_env.providers.sandbox_providers.sandbox import NetworkPolicy, VmSandbox
 from agent_env.store.base import NotFoundError
@@ -377,6 +378,15 @@ def _allows(policy: NetworkPolicy, host: str) -> bool:
     return False
 
 
+def vm_root(container: str, argv: list[str]) -> str:
+    """Root's ``argv`` on a VM sandbox, as one shell line: the command itself where the launcher is (the sandbox is
+    the computer's launcher), else ``docker exec -u 0`` into ``container``. One quoted line, since sandboxes rewrite
+    the separate arguments of an exec (``/app`` paths, ``sudo``) meant for themselves."""
+    command = shlex.join(argv)
+    return (f"if [ -x {shlex.quote(LAUNCH)} ]; then exec {command}; fi; "
+            f"exec docker exec -u 0 {shlex.quote(container)} {command}")
+
+
 class RootChannel:
     """Root inside a booted computer, through its sandbox: on a VM sandbox ``docker exec -u 0`` into its container,
     elsewhere the sandbox's own exec, which must run as root, as a container sandbox running the image as its own user
@@ -422,10 +432,11 @@ class RootChannel:
         return await self._exec(argv)
 
     async def exec(self, argv: list[str]) -> tuple[int, str, str]:
-        """``argv`` run as root: its exit code, stdout and stderr, whatever the code."""
+        """``argv`` run as root: its exit code, stdout and stderr, whatever the code. On a VM sandbox that is itself a
+        computer's launcher, as a Modal VM booting a disk or an emulator is, with no Docker in it, it runs there, as
+        that sandbox's own exec, which is root's; on any other, in its container."""
         if isinstance(self.sandbox, VmSandbox):
-            return await self.sandbox.exec_with_output(
-                "sudo", "bash", "-c", f"docker exec -u 0 {shlex.quote(self.sandbox.container_name)} {shlex.join(argv)}")
+            return await self.sandbox.exec_with_output("sudo", "sh", "-c", vm_root(self.sandbox.container_name, argv))
         await self._check_root()
         return await self.sandbox.exec_with_output(*argv)
 

@@ -2,21 +2,25 @@
 given or through ``sh -c``, in a folder and with variables of its own, its run recorded; a failure or a timeout failing
 the step unless ``check`` is off; a ``background`` command started and left running, and failing when its program
 isn't there or it exits non-zero right after starting, a string command's included; a ``system`` command run as root
-through the computer's sandbox, in the session user's folder; a multi env's computer found by name; and the configs it
+through the computer's sandbox, in the session user's folder, and on an Android emulator on through the launcher's
+device-root to the device; a multi env's computer found by name; and the configs it
 refuses."""
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import os
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from agentenv_protocol.client import control_headers
 from agentenv_protocol.computer import COMPUTER
 
+import agent_env
 from agent_env.env.env import DeployedGatewayEnv
 from agent_env.env.envs.computer.env import ComputerEnv
 from agent_env.env.envs.multi_env import MultiEnv, WebsiteBrowser
@@ -26,6 +30,8 @@ from agent_env.task_step.task_step import TaskStep
 from agent_env.task_step.task_steps.computer import computer_exec
 from agent_env.task_step.task_steps.computer.computer_exec import RECORDS_KEY, ComputerExecTaskStep
 from tst.unit.computer_home import CARD, TOKEN, Computer
+
+LAUNCHER = Path(agent_env.__file__).parent / "computers" / "disk" / "linux" / "launcher"
 
 
 @pytest.fixture
@@ -234,12 +240,54 @@ async def test_a_system_command_is_refused_on_a_disk_computer_and_on_a_sandbox_w
         computer, sandbox):
     with pytest.raises(RuntimeError, match="boots from a disk"):
         await _step("true", scope="system").execute(_context(computer.deployed(form="disk")))
-    with pytest.raises(RuntimeError, match="Android emulator"):
-        await _step("true", scope="system").execute(_context(computer.deployed(form="emulator")))
 
     sandbox.uid = "1000"
     with pytest.raises(RuntimeError, match="as uid 1000; deploy it on a VM sandbox"):
         await _step("true", scope="system").execute(_context(computer.deployed()))
+
+
+@pytest.fixture
+def device(tmp_path, monkeypatch):
+    """An Android emulator's launcher: the real device-root, with a stand-in adb under ``VM_STATE`` that runs the
+    device's line here, writing the server socket it was given beside itself, and a stand-in su that runs its command
+    once asked for uid 0; the device's home a folder here."""
+    adb = tmp_path / "state" / "android" / "ro" / "base" / "sdk" / "platform-tools" / "adb"
+    adb.parent.mkdir(parents=True)
+    adb.write_text('#!/bin/sh\n[ "$1 $2 $3" = "-s emulator-5554 shell" ] || exit 99\n'
+                   'printf %s "$ADB_SERVER_SOCKET" >"$0.socket"\nexec sh -c "$4"\n')
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "su").write_text('#!/bin/sh\n[ "$1" = 0 ] || exit 98\nshift\nexec "$@"\n')
+    for script in (adb, bin_ / "su"):
+        script.chmod(0o755)
+    home = tmp_path / "sdcard"
+    home.mkdir()
+    monkeypatch.setenv("VM_STATE", str(tmp_path / "state"))
+    monkeypatch.setenv("PATH", f"{bin_}:{os.environ['PATH']}")
+    monkeypatch.setattr(computer_exec, "DEVICE_ROOT", str(LAUNCHER / "device-root"))
+    monkeypatch.setattr(computer_exec, "ANDROID_HOME", str(home))
+    return SimpleNamespace(home=home, socket=adb.with_name("adb.socket"), state=tmp_path / "state")
+
+
+@pytest.mark.asyncio
+async def test_on_an_android_emulator_a_system_command_runs_on_the_device_as_root_through_the_launcher(
+        computer, sandbox, device):
+    (device.home / "work").mkdir()
+
+    ctx = await _step("""pwd; echo "$HOME it's $GREETING" """, scope="system", cwd="work",
+                      env={"GREETING": "a 'quoted' $hi"}).execute(_context(computer.deployed(form="emulator")))
+
+    record = ctx.metadata[RECORDS_KEY]["exec"]
+    assert record["exit_code"] == 0
+    assert record["stdout"] == f"{device.home}/work\n{device.home} it's a 'quoted' $hi\n"
+    assert device.socket.read_text() == f"localfilesystem:{device.state}/android/run/adb.sock"
+    assert sandbox.calls[-1][4:9] == ["65536", "timeout", "-k", "5", "120"]
+    assert computer.calls == []
+
+    for command, cwd, code in (("exit 3", None, 3), ("true", "missing", 125)):
+        ctx = await _step(command, scope="system", cwd=cwd, check=False).execute(
+            _context(computer.deployed(form="emulator")))
+        assert ctx.metadata[RECORDS_KEY]["exec"]["exit_code"] == code
 
 
 @pytest.mark.asyncio

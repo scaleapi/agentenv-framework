@@ -1,0 +1,11 @@
+#!/bin/sh
+# device-root LINE: runs the shell command line LINE on launch-android's device as root (su 0, which the device's
+# shell user may run on a userdebug image and its apps may not), through the adb server launch-android started; its
+# output and exit status are LINE's. Core runs it as root in the launcher's container (RootChannel), for a
+# computer-exec 'system' command. A timeout killing it closes adb's shell, which ends LINE on the device.
+set -eu
+[ $# -eq 1 ] || { echo "usage: device-root LINE" >&2; exit 2; }
+android=${VM_STATE:-/var/lib/agentenv-vm}/android
+export ADB_SERVER_SOCKET="localfilesystem:$android/run/adb.sock"
+quoted=$(printf '%s' "$1" | sed "s/'/'\\\\''/g")
+exec "$android/ro/base/sdk/platform-tools/adb" -s emulator-5554 shell "su 0 sh -c '$quoted'"

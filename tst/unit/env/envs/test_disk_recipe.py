@@ -507,7 +507,7 @@ def test_a_reset_isnt_run_by_a_launcher_older_than_reset_in_place():
 def test_the_launcher_images_entrypoint_is_the_launch_script_its_providers_run():
     lines = (DISK / "launcher" / "Dockerfile").read_text().splitlines()
 
-    assert f'ENTRYPOINT ["{LAUNCH}"]' in lines and f"COPY launch launch-android seed {PurePosixPath(LAUNCH).parent}/" in lines
+    assert f'ENTRYPOINT ["{LAUNCH}"]' in lines and f"COPY launch launch-android device-root seed {PurePosixPath(LAUNCH).parent}/" in lines
 
 
 def _seed(folder, env: dict[str, str]) -> None:

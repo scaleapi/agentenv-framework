@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import os
 import re
 import shlex
 import subprocess
@@ -53,6 +54,10 @@ LAUNCHER_APPS = ("cmd package query-activities --brief -a android.intent.action.
 URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[^\s\x00-\x1f\x7f]+")
 #: How long one adb shell command that opens an app may take.
 OPEN_TIMEOUT_S = 30.0
+#: Nanoseconds in a millisecond: `cmd alarm set-time` takes Unix milliseconds.
+NS_PER_MS = 1_000_000
+#: The zone a deploy gives the computer, its ``timezone`` setting, which the phone is put in once it has booted.
+TIMEZONE_ENV = "AGENTENV_SETTING_TIMEZONE"
 _ABI_ARCH = {"x86_64": "amd64", "arm64-v8a": "arm64"}
 
 
@@ -101,6 +106,8 @@ class AndroidDriver(ComputerDriverEnvironment):
         self._last: tuple[tuple[int, int], Image | PILImage.Image, int] | None = None
         #: Held by each capture: one beside another waits for it, then starts from the frame it was sent.
         self._grabbing = asyncio.Lock()
+        #: The zone this driver last put the phone in, with its time: None until it has.
+        self._zone: str | None = None
 
     def make_backend(self) -> AndroidBackend:
         """The backend this driver's calls go through: the emulator's gRPC API."""
@@ -241,7 +248,28 @@ class AndroidDriver(ComputerDriverEnvironment):
         return [ReadyCheck("grpc", True, f"emulator {status.version}"),
                 ReadyCheck("booted", status.booted, "booted" if status.booted else "still booting"),
                 ReadyCheck("keyboard", keyboard, "hw.keyboard" if keyboard else
-                           "the AVD has hw.keyboard = no, so the emulator drops typed letters", final=not keyboard)]
+                           "the AVD has hw.keyboard = no, so the emulator drops typed letters", final=not keyboard),
+                await self._clock() if status.booted else ReadyCheck("clock", False, "waiting for Android to boot")]
+
+    async def _clock(self) -> ReadyCheck:
+        """The phone in the computer's zone (``TIMEZONE_ENV``, else UTC) and on this machine's time, set as root once
+        it has booted, which a snapshot loaded at the time it was saved; once for each driver, which a reset starts
+        afresh. Its automatic zone and time are off, since the emulator's modem would hand it this machine's zone; and
+        the zone is read back, since Android puts a zone it doesn't know in GMT and says nothing."""
+        zone = os.environ.get(TIMEZONE_ENV) or "UTC"
+        if self._zone != zone:
+            quoted = shlex.quote(zone)
+            line = ("settings put global auto_time 0 && settings put global auto_time_zone 0 && "
+                    f"cmd alarm set-timezone {quoted} && cmd alarm set-time {time.time_ns() // NS_PER_MS} && "
+                    f'{{ [ "$(getprop persist.sys.timezone)" = {quoted} ] || '
+                    f"{{ echo Android has no zone {quoted}; exit 1; }}; }}")
+            code, out = await self._adb_shell(f"su 0 sh -c {shlex.quote(line)}")
+            if code:
+                said = out.splitlines()[-1] if out else f"exit {code}"
+                return ReadyCheck("clock", False, f"setting the phone's zone and time failed: {said}",
+                                  final=said.startswith("Android has no zone"))
+            self._zone = zone
+        return ReadyCheck("clock", True, zone)
 
     @click
     async def click_at(self, x, y, button, count, modifiers) -> None:
