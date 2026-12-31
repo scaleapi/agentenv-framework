@@ -150,9 +150,11 @@ class ToolSession:
                     raise ToolSessionError(f"{message['method']}: the event stream ended before the reply")
                 if content_type.startswith("application/json"):
                     reply = json.loads(await response.aread())
-                    if isinstance(reply, dict):
-                        return reply
-                    raise ToolSessionError(f"{message['method']}: the reply is not a JSON-RPC object")
+                    if not isinstance(reply, dict):
+                        raise ToolSessionError(f"{message['method']}: the reply is not a JSON-RPC object")
+                    if reply.get("id") != message["id"]:
+                        raise ToolSessionError(f"{message['method']}: the reply ID does not match the request")
+                    return reply
             except ValueError as e:
                 raise ToolSessionError(f"{message['method']}: unreadable reply: {e}") from e
             raise ToolSessionError(f"{message['method']}: unexpected content type {content_type!r}")
