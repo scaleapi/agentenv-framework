@@ -166,7 +166,8 @@ class FrameStore:
         return self._frames.get(self._latest.get(identity, ""))
 
     def check_current(self, frame: Frame, now: Display) -> None:
-        if (frame.display.width, frame.display.height, frame.display.scale) != (now.width, now.height, now.scale):
+        if (frame.display.width, frame.display.height, frame.display.scale, frame.display.turns) != \
+                (now.width, now.height, now.scale, now.turns):
             raise StaleFrame(
                 f"frame {frame.id} was captured at {_size(frame.display)} and the display is now {_size(now)}: "
                 "take a new screenshot")
@@ -210,4 +211,5 @@ def _png(image: PILImage.Image) -> bytes:
 
 
 def _size(display: Display) -> str:
-    return f"{display.width}×{display.height} at scale {display.scale:g}"
+    turned = f", turned {display.turns} quarter turns" if display.turns else ""
+    return f"{display.width}×{display.height} at scale {display.scale:g}{turned}"

@@ -15,7 +15,9 @@ class Shot:
     height: int
     format: Literal["rgb", "png"]
     data: bytes
-    portrait: bool = True
+    #: How far the phone is turned, in quarter turns counterclockwise from portrait: 1 is landscape. The frame is
+    #: turned with it; a touch's point isn't (``AndroidBackend.touch``).
+    turns: int = 0
     #: When the device drew it, in Unix microseconds on the host's clock; 0 when the backend can't tell.
     taken_us: int = 0
 
@@ -45,7 +47,12 @@ class AndroidBackend(Protocol):
         ...
 
     async def touch(self, x: int, y: int, pressure: int) -> None:
-        """The one finger at (x, y) on the screen, down when ``pressure`` is above 0, lifted at 0."""
+        """The one finger at (x, y) on the screen held in portrait, however it's turned, down when ``pressure`` is
+        above 0, lifted at 0."""
+        ...
+
+    async def turn(self, turns: int) -> None:
+        """Turn the phone ``turns`` quarter turns counterclockwise from portrait, as a person holding it would."""
         ...
 
     async def key(self, key: str, down: bool) -> None:
