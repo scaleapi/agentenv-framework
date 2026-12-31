@@ -65,6 +65,17 @@ def test_a_resumed_turn_reports_its_attempts(calls, client):
     assert data == [{"tool_call_count": 1, "cli_attempts": 3}, {"usage": {"tool_call_count": 1}}]
 
 
+def test_a_turn_cut_off_at_its_deadline_after_answering_completes_and_says_so(calls, client):
+    calls.result_for = lambda kwargs: claude_bridge.ClaudeResult(
+        response="done", tool_call_count=1, session_id=kwargs["session_id"], cut_at_deadline=True,
+    )
+
+    state, text, data = terminal(send(client, "hello"))
+
+    assert (state, text) == ("completed", "done")
+    assert data == [{"tool_call_count": 1, "cut_at_deadline": True}, {"usage": {"tool_call_count": 1}}]
+
+
 def test_a_cli_error_is_a_failed_task_with_the_capped_message(calls, client):
     error = "claude CLI exited 1: " + "x" * 2000
     calls.result_for = lambda kwargs: claude_bridge.ClaudeResult(

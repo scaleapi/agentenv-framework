@@ -54,6 +54,23 @@ def test_the_cli_offers_its_tools_up_front_unless_tool_search_is_asked_for():
     assert claude_bridge.cli_env({**GATEWAY, "ENABLE_TOOL_SEARCH": "auto"})["ENABLE_TOOL_SEARCH"] == "auto"
 
 
+def test_background_work_may_use_the_whole_turn_after_the_model_answers():
+    """The CLI's wait counts from when the model first goes idle, so the turn's budget always outlasts the turn; a
+    short turn gets less than the CLI's own 10 min, which it couldn't use."""
+    for budget in (1800, 300):
+        env = claude_bridge.cli_env(GATEWAY, turn_budget_s=budget)
+
+        assert env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == str(budget * 1000)
+        assert "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" not in env
+
+
+def test_a_wait_already_set_is_kept_and_none_is_set_without_a_turn_budget():
+    env = claude_bridge.cli_env({**GATEWAY, "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "1000"}, turn_budget_s=1800)
+
+    assert env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "1000"
+    assert "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS" not in claude_bridge.cli_env(GATEWAY)
+
+
 @pytest.mark.parametrize("model, disabled", [
     ("fireworks_ai/glm-5p3-flash", "1"),
     ("claude-sonnet-5-5", None),
@@ -201,3 +218,19 @@ def test_the_cli_runs_in_the_workspace(spawned, monkeypatch, tmp_path):
     asyncio.run(claude_bridge.run_claude(prompt="p", session_id="s", resume=False, web_tools=True))
 
     assert spawned["cwd"] == tmp_path / "repo" and (tmp_path / "repo").is_dir()
+
+
+def test_a_spawned_cli_waits_for_background_work_as_its_attempts_budget_allows(monkeypatch, tmp_path):
+    spawned = {}
+
+    async def fake_exec(*cmd, env, **_):
+        spawned.update(env)
+        raise RuntimeError("not starting the CLI")
+
+    monkeypatch.setattr(claude_bridge.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(claude_bridge.os, "environ", dict(GATEWAY))
+    monkeypatch.setattr(claude_bridge, "WORKSPACE_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="not starting the CLI"):
+        asyncio.run(claude_bridge._spawn_claude("hi", "s", False, timeout_s=3600, web_tools=True))
+
+    assert spawned["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "3600000"
