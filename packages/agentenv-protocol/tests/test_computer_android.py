@@ -1,6 +1,7 @@
 """AndroidDriver against a stand-in emulator: an in-process gRPC server that records the touches and keys it gets."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import re
@@ -15,10 +16,12 @@ PIL = pytest.importorskip("PIL.Image")
 
 from google.protobuf import empty_pb2  # noqa: E402
 
-from agentenv_protocol.computer._android import GRPC_ENV, GRPC_TOKEN_ENV, SETTLE_S, AndroidDriver  # noqa: E402
+from agentenv_protocol.computer._android import FRESH_WAIT_S, GRPC_ENV, GRPC_TOKEN_ENV, SETTLE_S, AndroidDriver  # noqa: E402
 from agentenv_protocol.computer._emulator import emulator_controller_pb2 as pb  # noqa: E402
 from agentenv_protocol.computer._emulator import emulator_controller_pb2_grpc as pb_grpc  # noqa: E402
 from agentenv_protocol.computer._android import AndroidSettings  # noqa: E402
+from agentenv_protocol.computer._android_backend import NoNewFrame  # noqa: E402
+from agentenv_protocol.computer._android_grpc import GrpcBackend  # noqa: E402
 from agentenv_protocol.computer.errors import DeliveryFailed, DeviceUnavailable, Unsupported  # noqa: E402
 from agentenv_protocol.computer.frames import to_pil  # noqa: E402
 from agentenv_protocol.computer.platform import Platform  # noqa: E402
@@ -39,6 +42,15 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
         self.rotation = pb.Rotation.PORTRAIT
         #: Refuse raw screenshots as an emulator does when the screen hasn't changed.
         self.unchanged = False
+        #: Send the next raw screenshot, then refuse the rest, as an emulator does once it has sent the newest.
+        self.unchanged_after_next = False
+        #: When the screen was last drawn, in Unix microseconds, as getScreenshot's timestampUs; 0 when unknown.
+        self.drawn_us = 0
+        #: Redraw the screen, its colours swapped, this long after a finger lifts; never when None.
+        self.redraw_s: float | None = None
+        self.swapped = False
+        #: The format of each getScreenshot asked for.
+        self.formats: list[int] = []
         #: Scale a screenshot a pixel shorter than asked, as keeping the aspect can.
         self.short = False
         self.touches: list[tuple[int, int, int]] = []
@@ -63,23 +75,33 @@ class FakeEmulator(pb_grpc.EmulatorControllerServicer):
 
     async def getScreenshot(self, request, context):
         await self._authorized(context)
+        self.formats.append(request.format)
         width, height = ((request.width, request.height) if request.width else SCREEN) if self.screen_on else (0, 0)
         height -= self.short and request.width > 0
         fmt = pb.ImageFormat(format=request.format, width=width, height=height,
                              rotation=pb.Rotation(rotation=self.rotation))
-        rows = [bytes(TOP if y < height // 2 else BOTTOM) * width for y in range(height)]
+        top, bottom = (BOTTOM, TOP) if self.swapped else (TOP, BOTTOM)
+        rows = [bytes(top if y < height // 2 else bottom) * width for y in range(height)]
+        if not width:
+            return pb.Image(format=fmt)
         if request.format == pb.ImageFormat.PNG:
             png = io.BytesIO()
             PIL.frombytes("RGB", (width, height), b"".join(rows)).save(png, "PNG")
-            return pb.Image(format=fmt, image=png.getvalue())
+            return pb.Image(format=fmt, image=png.getvalue(), timestampUs=self.drawn_us)
         if self.unchanged:
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "no new frame")
-        return pb.Image(format=fmt, image=b"".join(rows))
+        self.unchanged = self.unchanged_after_next
+        return pb.Image(format=fmt, image=b"".join(rows), timestampUs=self.drawn_us)
+
+    def _redraw(self) -> None:
+        self.swapped, self.unchanged, self.drawn_us = not self.swapped, False, time.time_ns() // 1000
 
     async def sendTouch(self, request, context):
         await self._authorized(context)
         self.touches += [(t.x, t.y, t.pressure) for t in request.touches]
         self.touched_at.append(time.monotonic())
+        if self.redraw_s is not None and any(t.pressure == 0 for t in request.touches):
+            asyncio.get_running_loop().call_later(self.redraw_s, self._redraw)
         return await self._answered("sendTouch", request, context)
 
     async def sendKey(self, request, context):
@@ -123,10 +145,62 @@ async def test_the_display_is_the_screen_and_a_capture_is_a_scaled_frame_the_rig
 
 
 @pytest.mark.asyncio
-async def test_an_unchanged_screen_is_captured_as_png(emulator):
+async def test_an_unchanged_screen_is_captured_as_png_once_then_the_frame_kept_is_returned(emulator):
     emulator.unchanged = True
     d = driver()
-    assert (await d.grab()).mode == "png" and await captured(d) == ((720, 1600), TOP, BOTTOM)
+    first = await d.grab()
+    assert first.mode == "png" and await captured(d) == ((720, 1600), TOP, BOTTOM)
+    assert await d.grab() is first
+    assert emulator.formats.count(pb.ImageFormat.PNG) == 2  # the display's size, then the first capture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_redraw", ["an old frame", "no new frame"])
+async def test_a_capture_after_a_tap_waits_for_the_frame_drawn_after_it(emulator, before_redraw):
+    d = driver()
+    emulator.drawn_us = time.time_ns() // 1000
+    assert (await captured(d))[1] == TOP
+    emulator.unchanged = before_redraw == "no new frame"
+    emulator.redraw_s = 0.05
+    await d.click_at(540, 1200, "left", 1, [])
+    assert (await captured(d))[1:] == (BOTTOM, TOP)
+
+
+@pytest.mark.asyncio
+async def test_a_capture_keeps_a_newer_frame_drawn_before_the_tap_over_the_last_one_it_returned(emulator):
+    d = driver()
+    emulator.drawn_us = time.time_ns() // 1000
+    assert (await captured(d))[1] == TOP
+    emulator._redraw()
+    await d.click_at(540, 1200, "left", 1, [])
+    emulator.unchanged_after_next = True
+    assert (await captured(d))[1:] == (BOTTOM, TOP)
+
+
+@pytest.mark.asyncio
+async def test_two_captures_after_a_tap_both_return_the_new_frame_the_device_sent_only_one_of_them(emulator):
+    d = driver()
+    emulator.drawn_us = time.time_ns() // 1000
+    assert (await captured(d))[1] == TOP
+    emulator.unchanged = emulator.unchanged_after_next = True
+    emulator.redraw_s = 0.05
+    await d.click_at(540, 1200, "left", 1, [])
+    started = time.monotonic()
+    frames = await asyncio.gather(d.grab(), d.grab())
+    display = await d.screen()
+    assert [to_pil(f, display).convert("RGB").getpixel((0, 0)) for f in frames] == [BOTTOM, BOTTOM]
+    assert time.monotonic() - started < FRESH_WAIT_S
+
+
+@pytest.mark.asyncio
+async def test_a_capture_after_a_tap_the_screen_never_redraws_for_gives_up_and_returns_the_frame_it_has(emulator):
+    d = driver()
+    emulator.drawn_us = time.time_ns() // 1000
+    await d.grab()
+    await d.click_at(540, 1200, "left", 1, [])
+    started = time.monotonic()
+    assert (await captured(d))[1] == TOP
+    assert FRESH_WAIT_S <= time.monotonic() - started < FRESH_WAIT_S + 0.5
 
 
 @pytest.mark.asyncio
@@ -190,6 +264,14 @@ async def test_a_drag_presses_slides_in_small_steps_and_lifts(emulator):
     assert pressed[0] == (100, 2000, 1) and pressed[-1] == (100, 400, 1) and len(pressed) > 10
     assert all(p == 1 for _, _, p in pressed) and lifted == (100, 400, 0)
     assert emulator.touched_at[-1] - emulator.touched_at[-2] >= SETTLE_S, "a finger lifted as it moves flings"
+
+
+@pytest.mark.asyncio
+async def test_a_drag_that_stays_put_is_a_long_press_held_for_its_duration(emulator):
+    await driver().drag_along([(540, 1200), (540, 1200)], "left", 600, [])
+    assert {(x, y) for x, y, _ in emulator.touches} == {(540, 1200)}
+    assert emulator.touches[0][2] == 1 and emulator.touches[-1][2] == 0
+    assert emulator.touched_at[-1] - emulator.touched_at[0] >= 0.6, "Android takes a press under 500 ms for a tap"
 
 
 @pytest.mark.asyncio
@@ -268,3 +350,32 @@ def test_the_vendored_proto_is_the_one_its_record_names_with_its_license_beside_
     [(name, digest)] = re.findall(r"^\| `([^`]+)` \| `([0-9a-f]{64})` \|$", api.joinpath("VENDORED.md").read_text(), re.M)
     assert hashlib.sha256(api.joinpath(name).read_bytes()).hexdigest() == digest
     assert "Apache License" in api.joinpath("LICENSE").read_text()
+
+
+#: Every backend, each made to reach the fake device: what AndroidBackend promises, each must keep.
+BACKENDS = {"grpc": GrpcBackend}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_a_backend_sends_raw_frames_stamped_when_drawn_and_says_when_none_is_new(emulator, backend):
+    b = BACKENDS[backend]()
+    emulator.drawn_us = 1_700_000_000_000_000
+    shot = await b.screenshot(720, 1600)
+    assert (shot.width, shot.height, shot.format, shot.taken_us) == (720, 1600, "rgb", emulator.drawn_us)
+    emulator.unchanged = True
+    with pytest.raises(NoNewFrame):
+        await b.screenshot(720, 1600)
+    assert (await b.screenshot(720, 1600, png=True)).format == "png"
+    emulator.screen_on = False
+    assert (await b.screenshot(png=True)).width == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("send", ["touch", "key", "text"])
+async def test_a_backend_reports_an_input_that_may_have_landed_as_not_delivered(emulator, backend, send):
+    b = BACKENDS[backend]()
+    emulator.failing = lambda rpc, request: True
+    with pytest.raises(DeliveryFailed):
+        await {"touch": lambda: b.touch(1, 1, 1), "key": lambda: b.key("a", True), "text": lambda: b.text("a")}[send]()

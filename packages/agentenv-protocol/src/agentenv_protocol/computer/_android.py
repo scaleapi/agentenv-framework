@@ -1,8 +1,6 @@
-"""The computer/v1 operations on an Android Emulator, from beside it, through the emulator's gRPC API.
-
-The driver reaches gRPC at ``AGENTENV_EMULATOR_GRPC`` with the emulator's ``-grpc-use-token`` token in
-``AGENTENV_EMULATOR_GRPC_TOKEN``, kept out of the settings, which the card reports. Commands and files go through adb,
-as the base class's Android defaults do."""
+"""The computer/v1 operations on an Android device's touch screen, from beside it: the rules here, each carried to the
+device by a backend (``_android_backend``), the emulator's gRPC API unless a subclass picks another. Commands and
+files go through adb, as the base class's Android defaults do."""
 from __future__ import annotations
 
 import asyncio
@@ -11,40 +9,37 @@ import io
 import os
 import shutil
 import subprocess
-from typing import TYPE_CHECKING, Any
+import time
 
-import grpc
-from google.protobuf import empty_pb2
 from PIL import Image as PILImage
 from pydantic import Field
 
+from ._android_backend import AndroidBackend, NoNewFrame, Shot
+from ._android_grpc import GRPC_ENV, GRPC_TOKEN_ENV, GrpcBackend
 from ._desktop import drag_steps
-from ._emulator import emulator_controller_pb2 as pb
 from .driver import ComputerDriverEnvironment
-from .errors import ComputerError, DeliveryFailed, DeviceUnavailable, Unsupported
+from .errors import ComputerError, DeviceUnavailable, Unsupported
 from .operations import Display, Effect, Image, ReadyCheck, capture, click, display, drag, press, scroll, type_text
 from .platform import Platform
 from .settings import ComputerSettings
 
-if TYPE_CHECKING:
-    from ._emulator.emulator_controller_pb2_grpc import EmulatorControllerStub
+__all__ = ["AndroidDriver", "AndroidGrpcDriver", "AndroidSettings", "GRPC_ENV", "GRPC_TOKEN_ENV"]
 
-GRPC_ENV = "AGENTENV_EMULATOR_GRPC"
-GRPC_TOKEN_ENV = "AGENTENV_EMULATOR_GRPC_TOKEN"
-DEFAULT_GRPC = "127.0.0.1:8554"
-#: A raw 1080x2400 frame is over gRPC's default 4 MB limit.
-MAX_MESSAGE_BYTES = 32 << 20
-CALL_TIMEOUT_S = 10.0
 GETPROP_TIMEOUT_S = 30.0
 #: Android takes taps closer than 40 ms apart for one; the design's double tap waits twice that.
 DOUBLE_TAP_GAP_S = 0.08
 #: Android flings a finger that lifts within 40 ms of moving; a moved finger rests this long first.
 SETTLE_S = 0.1
-#: A scroll is a swipe the other way.
+#: A scroll is a swipe the other way: the emulator drops wheel input on a phone AVD, whose only pointer is its
+#: touchscreen.
 SCROLL_STEP_PX = 200
 SCROLL_SWIPE_MS = 300
 #: The emulator warns that more than about 1 KB of text at once can overrun the keyboard's buffer.
 TEXT_CHUNK = 256
+#: A frame drawn before the last input can't show it: Android redraws about 66 ms after a tap (p95 68 ms, A0b), so a
+#: capture asks again for this long, this often, before it settles for the newest frame it has.
+FRESH_WAIT_S = 0.15
+FRESH_POLL_S = 0.02
 _ABI_ARCH = {"x86_64": "amd64", "arm64-v8a": "arm64"}
 
 
@@ -69,7 +64,7 @@ def device_platform() -> Platform:
 
 
 class AndroidDriver(ComputerDriverEnvironment):
-    """The computer/v1 operations on an Android Emulator's touch screen, beside the device."""
+    """The computer/v1 operations on an Android device's touch screen, beside it, through ``backend``'s calls."""
 
     placement = "beside"
     screen_kind = "touch"
@@ -83,49 +78,34 @@ class AndroidDriver(ComputerDriverEnvironment):
 
     def __init__(self, settings: ComputerSettings | None = None, platform: Platform | None = None) -> None:
         super().__init__(settings, platform if platform is not None else device_platform())
-        self._address = os.environ.get(GRPC_ENV) or DEFAULT_GRPC
-        token = os.environ.get(GRPC_TOKEN_ENV)
-        self._metadata = (("authorization", f"Bearer {token}"),) if token else ()
-        self._stub: EmulatorControllerStub | None = None
+        self.backend = self.make_backend()
         self._screen: tuple[int, int] | None = None
         self._held: tuple[float, float] | None = None
+        #: When this driver last sent the device an input, in Unix microseconds: frames drawn before it can't show it.
+        self._input_us = 0
+        #: The last frame ``grab`` returned, its size and when the device drew it: what an unchanged screen shows.
+        self._last: tuple[tuple[int, int], Image | PILImage.Image, int] | None = None
+        #: Held by each capture: one beside another waits for it, then starts from the frame it was sent.
+        self._grabbing = asyncio.Lock()
 
-    async def _call(self, rpc: str, request: Any, failure: type[ComputerError] = DeviceUnavailable) -> Any:
-        """One call to the emulator, on a channel opened on first use; a failed one raises ``failure``: an input's
-        DeliveryFailed, since it may have reached the device."""
-        if self._stub is None:
-            # Here, not at module top: the generated stubs read grpc.__version__ on import, which _declare's stub
-            # grpc lacks.
-            from ._emulator.emulator_controller_pb2_grpc import EmulatorControllerStub
+    def make_backend(self) -> AndroidBackend:
+        """The backend this driver's calls go through: the emulator's gRPC API."""
+        return GrpcBackend()
 
-            options = [("grpc.max_receive_message_length", MAX_MESSAGE_BYTES)]
-            self._stub = EmulatorControllerStub(grpc.aio.insecure_channel(self._address, options=options))
-        try:
-            return await getattr(self._stub, rpc)(request, metadata=self._metadata, timeout=CALL_TIMEOUT_S)
-        except grpc.aio.AioRpcError as e:
-            if rpc == "getScreenshot" and e.code() == grpc.StatusCode.FAILED_PRECONDITION:
-                raise _NoNewFrame from None
-            raise failure(f"the emulator's {rpc} failed: {e.code().name}: {e.details()}") from None
-
-    async def _screenshot(self, width: int = 0, height: int = 0) -> Any:
-        """A frame at ``width`` x ``height``, or at the screen's size when they are 0: raw RGB, or PNG when the screen
-        hasn't changed, which the emulator refuses raw."""
-        request = pb.ImageFormat(format=pb.ImageFormat.RGB888, width=width, height=height)
-        try:
-            shot = await self._call("getScreenshot", request)
-        except _NoNewFrame:
-            request.format = pb.ImageFormat.PNG
-            shot = await self._call("getScreenshot", request)
-        if not shot.format.width:
+    async def _screenshot(self, width: int = 0, height: int = 0, png: bool = False) -> Shot:
+        """A frame at ``width`` x ``height``, or at the screen's size when they are 0, of a screen that's on and
+        upright; raw unless ``png``, so ``NoNewFrame`` when nothing has been drawn since the last."""
+        shot = await self.backend.screenshot(width, height, png)
+        if not shot.width:
             raise DeviceUnavailable("the screen is off")
-        if shot.format.rotation.rotation != pb.Rotation.PORTRAIT:
+        if not shot.portrait:
             raise Unsupported("the screen is rotated, and this driver works in portrait only")
         return shot
 
     async def _screen_size(self) -> tuple[int, int]:
         if self._screen is None:
-            shot = await self._screenshot()
-            self._screen = (shot.format.width, shot.format.height)
+            shot = await self._screenshot(png=True)
+            self._screen = (shot.width, shot.height)
         return self._screen
 
     def _scale(self, screen: tuple[int, int]) -> float:
@@ -136,9 +116,17 @@ class AndroidDriver(ComputerDriverEnvironment):
         scale = self._scale(screen)
         return round(screen[0] * scale), round(screen[1] * scale)
 
+    def _sending(self) -> None:
+        """Note that an input is about to go to the device."""
+        self._input_us = time.time_ns() // 1000
+
     async def _touch(self, x: float, y: float, pressure: int) -> None:
-        touch = pb.Touch(x=round(x), y=round(y), identifier=0, pressure=pressure)
-        await self._call("sendTouch", pb.TouchEvent(touches=[touch]), DeliveryFailed)
+        self._sending()
+        await self.backend.touch(round(x), round(y), pressure)
+
+    async def _key(self, key: str, down: bool) -> None:
+        self._sending()
+        await self.backend.key(key, down)
 
     async def _gesture(self, points: list, pause_s: float) -> None:
         """Press at the first point, move through the rest, and lift where the finger got to, even when a touch
@@ -164,15 +152,12 @@ class AndroidDriver(ComputerDriverEnvironment):
         await self._touch(*at, 0)
         self._held = None
 
-    async def _key(self, key: str, event: int) -> None:
-        await self._call("sendKey", pb.KeyboardEvent(key=key, eventType=event), DeliveryFailed)
-
     async def _release(self, keys: list[str]) -> None:
         """Release ``keys`` in reverse, each even when one before it fails."""
         failed: ComputerError | None = None
         for key in reversed(keys):
             try:
-                await self._key(key, pb.KeyboardEvent.keyup)
+                await self._key(key, False)
             except ComputerError as e:
                 failed = failed or e
         if failed:
@@ -185,31 +170,60 @@ class AndroidDriver(ComputerDriverEnvironment):
 
     @capture
     async def grab(self) -> Image | PILImage.Image:
-        """The frame at ``_frame_size``, resized when the emulator's scaling kept the aspect to a pixel off it."""
+        """The frame at ``_frame_size``: the device's newest, waiting up to ``FRESH_WAIT_S`` for one drawn after the
+        last input, and the last one again when nothing has been drawn since."""
+        async with self._grabbing:
+            return await self._grab()
+
+    async def _grab(self) -> Image | PILImage.Image:
         size = self._frame_size(await self._screen_size())
-        shot = await self._screenshot(*size)
-        got = (shot.format.width, shot.format.height)
-        if shot.format.format == pb.ImageFormat.PNG:
+        deadline = time.monotonic() + FRESH_WAIT_S
+        #: The newest frame the device sent while waiting: one too old to show the input still beats the last.
+        shot: Shot | None = None
+        while True:
+            last = self._last if self._last is not None and self._last[0] == size else None
+            try:
+                shot = await self._screenshot(*size)
+            except NoNewFrame:
+                # Nothing drawn since the frame it last sent; right after an input, that can mean not drawn yet.
+                pass
+            drawn_us = shot.taken_us if shot is not None else last[2] if last is not None else 0
+            # 0: the backend can't tell when it drew the frame, so it can't be judged stale.
+            if not drawn_us or drawn_us >= self._input_us or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(FRESH_POLL_S)
+        if shot is None:
+            if last is not None:
+                return last[1]
+            shot = await self._screenshot(*size, png=True)
+        frame = self._decoded(shot, size)
+        self._last = (size, frame, shot.taken_us)
+        return frame
+
+    @staticmethod
+    def _decoded(shot: Shot, size: tuple[int, int]) -> Image | PILImage.Image:
+        """``shot`` as a frame at ``size``, resized when the emulator's scaling kept the aspect to a pixel off it."""
+        got = (shot.width, shot.height)
+        if shot.format == "png":
             if got == size:
-                return Image(*size, shot.image, "png")
-            frame = PILImage.open(io.BytesIO(shot.image))
+                return Image(*size, shot.data, "png")
+            frame = PILImage.open(io.BytesIO(shot.data))
         else:
             try:
-                frame = PILImage.frombytes("RGB", got, shot.image)
+                frame = PILImage.frombytes("RGB", got, shot.data)
             except ValueError:
-                raise DeviceUnavailable(f"the emulator sent {len(shot.image)} bytes, not a {got[0]}x{got[1]} RGB "
+                raise DeviceUnavailable(f"the device sent {len(shot.data)} bytes, not a {got[0]}x{got[1]} RGB "
                                         "frame") from None
         return frame if frame.size == size else frame.resize(size)
 
     async def ready_checks(self) -> list[ReadyCheck]:
         try:
-            status = await self._call("getStatus", empty_pb2.Empty())
+            status = await self.backend.status()
         except DeviceUnavailable as e:
             return [ReadyCheck("grpc", False, e.message)]
         major = (self.platform.version or "").split(".")[0]
         older = major.isdigit() and int(major) < self.KEYBOARD_REQUIRED_FROM
-        hardware = {entry.key: entry.value for entry in status.hardwareConfig.entry}
-        keyboard = hardware.get("hw.keyboard", "true") not in ("false", "no") or older
+        keyboard = status.hardware.get("hw.keyboard", "true") not in ("false", "no") or older
         return [ReadyCheck("grpc", True, f"emulator {status.version}"),
                 ReadyCheck("booted", status.booted, "booted" if status.booted else "still booting"),
                 ReadyCheck("keyboard", keyboard, "hw.keyboard" if keyboard else
@@ -247,7 +261,8 @@ class AndroidDriver(ComputerDriverEnvironment):
         for start in range(0, len(text), TEXT_CHUNK):
             if start:
                 await asyncio.sleep(TEXT_CHUNK * self.settings.type_delay_ms / 1000)
-            await self._call("sendKey", pb.KeyboardEvent(text=text[start:start + TEXT_CHUNK]), DeliveryFailed)
+            self._sending()
+            await self.backend.text(text[start:start + TEXT_CHUNK])
 
     @press
     async def press_keys(self, keys) -> None:
@@ -255,7 +270,7 @@ class AndroidDriver(ComputerDriverEnvironment):
         try:
             for key in keys:
                 pressed.append(key)
-                await self._key(key, pb.KeyboardEvent.keydown)
+                await self._key(key, True)
             await asyncio.sleep(self.settings.tap_hold_ms / 1000)
         except BaseException:
             with contextlib.suppress(Exception):
@@ -264,5 +279,8 @@ class AndroidDriver(ComputerDriverEnvironment):
         await self._release(pressed)
 
 
-class _NoNewFrame(Exception):
-    """The emulator refused a raw screenshot because the screen hasn't changed since its last frame."""
+class AndroidGrpcDriver(AndroidDriver):
+    """The Android driver on the emulator's gRPC API: frames, touch, keys and text."""
+
+    def make_backend(self) -> AndroidBackend:
+        return GrpcBackend()
