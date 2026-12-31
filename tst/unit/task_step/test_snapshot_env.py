@@ -1028,6 +1028,20 @@ async def test_export_reads_the_child_env_from_the_stored_card(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
+async def test_a_service_gets_the_stores_snapshot_credentials_not_its_shared_ones(monkeypatch, tmp_path):
+    s3_ext = {"uri": "urn:agentenv:add-s3-credentials/v1",
+              "params": {"endpoint": "/agentenv/ext/add_s3_credentials", "methods": {"add_s3_credentials": {"method": "POST"}}}}
+    record = _carded(await _card({"mcp-gdrive": [s3_ext]}))
+    sent = _mock_http(monkeypatch, rpc_result={"parts": [{"kind": "file", "file": {"uri": "export-snapshot", "name": "gdrive.zip"}}]})
+    _fake_aws(monkeypatch, {"AWS_ACCESS_KEY_ID": "NARROW", "AWS_SECRET_ACCESS_KEY": "NSK", "AWS_SESSION_TOKEN": "NT"})
+
+    await SnapshotEnvTaskStep._export_environment_to_file("https://gw-1", "gdrive", str(tmp_path / "export-tmp"), 30, record)
+
+    assert json.loads(sent[0].content) == {"aws_access_key_id": "NARROW", "aws_secret_access_key": "NSK",
+                                           "aws_session_token": "NT", "region_name": None, "bucket": "bucket"}
+
+
+@pytest.mark.asyncio
 async def test_export_of_a_child_env_missing_from_the_card_streams_legacy_export_state(monkeypatch, tmp_path):
     from agent_env.task_step.task_steps import snapshot_env as mod
 
@@ -1427,7 +1441,7 @@ def _mock_http(monkeypatch, *, rpc_result: dict | None = None, body: bytes = b"{
     return sent
 
 
-def _fake_aws(monkeypatch):
+def _fake_aws(monkeypatch, snapshot_credentials: dict[str, str] | None = None):
     """An S3 object store that shares AWS creds, so the S3-credentials push actually sends.
 
     The push only runs on an S3ObjectStore, which needs the ``aws`` extra."""
@@ -1437,6 +1451,9 @@ def _fake_aws(monkeypatch):
     class _SharingS3Store(S3ObjectStore):
         def shared_credentials_env(self) -> dict[str, str]:
             return {"AWS_ACCESS_KEY_ID": "AK", "AWS_SECRET_ACCESS_KEY": "SK"}
+
+        def snapshot_credentials_env(self) -> dict[str, str]:
+            return snapshot_credentials or super().snapshot_credentials_env()
 
     store = _SharingS3Store(client=object(), bucket="bucket")
     monkeypatch.setattr(snapshot_mod, "get_config", lambda: type("Cfg", (), {"get_object_store": lambda self: store})())
