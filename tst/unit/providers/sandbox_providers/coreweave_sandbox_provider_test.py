@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import cwsandbox
 import pytest
 from cwsandbox import CidrBlock, EgressRule, EndpointAuth, EndpointKind, SandboxFailedError, SandboxStatus
 from cwsandbox import ServiceVisibility
+from cwsandbox._sandbox import _validate_display_name
 
 from agent_env.config.errors import ConfigError
 from agent_env.providers.sandbox_providers.coreweave import provider as provider_module
@@ -22,6 +24,7 @@ from agent_env.providers.sandbox_providers.coreweave.provider import (
     auth_headers,
     docker_disk_gb,
     resources,
+    sandbox_display_name,
     sandbox_tags,
 )
 from agent_env.providers.sandbox_providers.coreweave.sandbox import CoreWeaveContainerSandbox, CoreWeaveSandbox
@@ -67,10 +70,43 @@ def test_the_provider_creates_vms_and_containers_and_implements_what_it_must():
     ({"api_key": "a", "docker_storage": "vfs"}, "'docker_storage' must be 'loop' or 'memory'"),
     ({"api_key": "a", "runner_ids": "runner-a"}, "'runner_ids' must be a non-empty list"),
     ({"api_key": "a", "runner_ids": []}, "'runner_ids' must be a non-empty list"),
+    *(({"api_key": "a", "create_retry_budget_seconds": budget}, "'create_retry_budget_seconds' must be a finite number")
+      for budget in (-1, float("inf"), float("nan"), True, "60")),
+    ({"api_key": "a", "placement_spillover": "sideways"}, "'placement_spillover' must be one of"),
+    ({"api_key": "a", "placement_spillover": ""}, "'placement_spillover' must be a non-empty string"),
 ])
 def test_from_config_refuses_a_bad_section(config, message):
     with pytest.raises(ConfigError, match=message):
         CoreWeaveSandboxProvider.from_config(**config)
+
+
+_REFUSED_PLACEMENTS = [
+    {"placement_spillover": "cks_then_serverless", "placement_mode": "serverless"},
+    {"placement_spillover": "serverless_then_cks", "placement_mode": "cks"},
+    {"placement_spillover": "SERVERLESS_THEN_CKS", "placement_mode": "CKS"},
+    {"placement_spillover": "serverless_then_cks", "runner_ids": ["runner-a"]},
+]
+_TAKEN_PLACEMENTS = [
+    {"placement_spillover": "strict", "placement_mode": "serverless", "runner_ids": ["runner-a"]},
+    {"placement_spillover": "cks_then_serverless"},
+    {"placement_spillover": "cks_then_serverless", "placement_mode": "cks", "runner_ids": ["runner-a"]},
+    {"placement_spillover": "serverless_then_cks", "placement_mode": "serverless"},
+    {"placement_spillover": "Serverless_Then_CKS"},
+]
+
+
+@pytest.mark.parametrize("placement", _REFUSED_PLACEMENTS)
+def test_from_config_refuses_the_spillover_and_placement_pairs_the_sdk_refuses(placement):
+    with pytest.raises(ConfigError, match="'placement_spillover'"):
+        CoreWeaveSandboxProvider.from_config(api_key="a", **placement)
+    with pytest.raises(ValueError):
+        cwsandbox.Sandbox(auth=auth_headers({"api_key": "a"}), container_image="busybox", **placement)
+
+
+@pytest.mark.parametrize("placement", _TAKEN_PLACEMENTS)
+def test_from_config_takes_the_spillover_and_placement_pairs_the_sdk_takes(placement):
+    CoreWeaveSandboxProvider.from_config(api_key="a", **placement)
+    cwsandbox.Sandbox(auth=auth_headers({"api_key": "a"}), container_image="busybox", **placement)
 
 
 def test_from_config_takes_every_documented_key(sandbox_cls, monkeypatch):
@@ -78,11 +114,14 @@ def test_from_config_takes_every_documented_key(sandbox_cls, monkeypatch):
     provider = CoreWeaveSandboxProvider.from_config(
         wandb_api_key="wb", wandb_entity="team", wandb_project="evals", base_url="https://api.test",
         image="registry.test/host:1", docker_storage="memory", runtime_class="kata-clh", placement_mode="cks",
-        runner_ids=["runner-a"],
+        placement_spillover="cks_then_serverless", runner_ids=["runner-a"], create_retry_budget_seconds=120,
     )
     assert provider._client.base_url == "https://api.test"
     assert (provider._image, provider._docker_storage, provider._runtime_class) == (
         "registry.test/host:1", "memory", "kata-clh")
+    assert (provider._placement_mode, provider._placement_spillover, provider._runner_ids) == (
+        "cks", "cks_then_serverless", ["runner-a"])
+    assert provider._create_retry_budget_seconds == 120
 
 
 def test_auth_headers_for_a_coreweave_key():
@@ -110,6 +149,39 @@ def test_resources_refuse_a_nonsense_shape(cpu, memory):
 def test_dockers_disk_has_a_floor():
     assert docker_disk_gb(10) == MIN_DOCKER_DISK_GB
     assert docker_disk_gb(40.2) == 41
+
+
+@pytest.mark.parametrize(("mode", "attribution", "name"), [
+    ("vm", {}, "agentenv-vm-0123456789ab"),
+    ("container", {"run_id": "r1"}, "agentenv-container-0123456789ab"),
+    ("container", {"pipeline_step": "@local/agentenv-framework/examples/hello/hello_box"},
+     "agentenv-container-hello_box-0123456789ab"),
+    ("vm", {"pipeline_step": "task: one\\two_deploy env\n"}, "agentenv-vm-task-one-two_deploy-env-0123456789ab"),
+])
+def test_a_sandbox_is_named_by_its_mode_and_the_step_that_made_it(mode, attribution, name):
+    assert sandbox_display_name(mode, attribution, "0123456789ab") == name
+
+
+@pytest.mark.parametrize(("image", "short"), [
+    ("ghcr.io/org/postgres:16-alpine@sha256:" + "a" * 64, "postgres"),
+    ("localhost:5000/team/agent", "agent"),
+    ("busybox:latest", "busybox"),
+    ("registry.example/a/b/c@sha256:" + "b" * 64, "c"),
+    ("registry.example/Agent+Tools:1", "Agent-Tools"),
+])
+def test_a_container_no_step_made_is_named_by_its_images_short_name(image, short):
+    assert sandbox_display_name("container", {}, "0123456789ab", image) == f"agentenv-container-{short}-0123456789ab"
+    assert sandbox_display_name("container", {"pipeline_step": "t_deploy"}, "0123456789ab", image) == (
+        "agentenv-container-t_deploy-0123456789ab")
+
+
+@pytest.mark.parametrize("step", ["x" * 300, "/".join(["a"] * 50), "\u00e9\u00e8" * 100, ":::",
+                                  "12345678-1234-1234-1234-123456789abc"])
+def test_a_sandbox_name_keeps_to_the_sdks_naming_rules(step):
+    for name in (sandbox_display_name("container", {"pipeline_step": step}, "0123456789ab"),
+                 sandbox_display_name("container", {}, "0123456789ab", f"registry.example/{step}:1")):
+        assert _validate_display_name(name) == name
+        assert len(name.encode()) <= 128 and name.endswith("-0123456789ab")
 
 
 def test_tags_are_slugged_into_coreweaves_alphabet_and_length():
@@ -145,6 +217,8 @@ async def test_create_vm_makes_a_privileged_docker_host_with_https_endpoints(san
     assert kwargs["auth"].headers == {"Authorization": "Bearer cw_test"}
     assert kwargs["tags"][0] == SANDBOX_TAG and kwargs["tags"][1].startswith(f"{SANDBOX_TAG}-")
     assert "run_id.r1" in kwargs["tags"]
+    assert kwargs["display_name"] == "agentenv-vm-" + kwargs["tags"][1].removeprefix(f"{SANDBOX_TAG}-")
+    assert (kwargs["placement_spillover"], kwargs["create_retry_budget_seconds"]) == (None, None)
     services = kwargs["services"]
     assert [service.port for service in services] == [8080, 9000]
     assert {(s.visibility, s.endpoint.kind, s.endpoint.auth, s.endpoint.request_timeout_seconds) for s in services} == {
@@ -208,6 +282,48 @@ async def test_the_sdk_sends_a_container_with_no_command_so_the_image_starts_as_
     assert (container.image, container.command, list(container.args)) == ("registry.example/agent:1", "", [])
     assert dict(container.environment_variables) == {"A": "1"}
     assert not container.HasField("security_context")
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_takes_capacity_retries_and_spillover(sandbox_cls):
+    provider = _provider(sandbox_cls, placement_spillover="cks_then_serverless", create_retry_budget_seconds=90)
+    await provider.create_container(image_name="registry.example/agent:1", port=8000, env={})
+    real = cwsandbox.Sandbox(**sandbox_cls.server.created[0].kwargs)
+    assert (real._placement_spillover, real._create_retry_budget_seconds) == ("cks_then_serverless", 90)
+
+
+@pytest.mark.asyncio
+async def test_the_sdk_sends_the_sandboxs_name(sandbox_cls):
+    await _provider(sandbox_cls).create_container(image_name="registry.example/agent:1", port=8000, env={},
+                                                  attribution={"pipeline_step": "@local/x/tasks/solve_deploy_agent"})
+    kwargs = sandbox_cls.server.created[0].kwargs
+    real = cwsandbox.Sandbox(**kwargs)
+    request = real._build_create_request(request_id="r", start_kwargs=dict(real._start_kwargs))
+    suffix = kwargs["tags"][1].removeprefix(f"{SANDBOX_TAG}-")
+    assert request.sandbox.display_name == f"agentenv-container-solve_deploy_agent-{suffix}"
+
+
+@pytest.mark.asyncio
+async def test_a_container_no_step_made_is_named_by_the_image_it_runs(sandbox_cls):
+    provider = _provider(sandbox_cls)
+    name, digest = "registry.example/agent:1", "sha256:" + "a" * 64
+    await provider.prepare_image(SimpleNamespace(image_name=name, image_digest=digest, pinned_name=f"{name}@{digest}"))
+    await provider.create_sandbox(image_name=name, port=8000, env={})
+    kwargs = sandbox_cls.server.created[0].kwargs
+    assert kwargs["containers"][0].image == f"{name}@{digest}"
+    assert kwargs["display_name"] == "agentenv-container-agent-" + kwargs["tags"][1].removeprefix(f"{SANDBOX_TAG}-")
+
+
+@pytest.mark.asyncio
+async def test_each_create_names_its_sandbox_anew(sandbox_cls):
+    """The Sandbox API refuses a name another active sandbox holds, so a step that makes two sandboxes, or makes one
+    again, never collides with itself."""
+    provider = _provider(sandbox_cls)
+    attribution = {"pipeline_step": "t_deploy_env"}
+    for _ in range(2):
+        await provider.create_container(image_name="registry.example/a:1", port=8000, env={}, attribution=attribution)
+    names = [raw.kwargs["display_name"] for raw in sandbox_cls.server.created]
+    assert len(set(names)) == 2 and all(name.startswith("agentenv-container-t_deploy_env-") for name in names)
 
 
 @pytest.mark.asyncio
@@ -302,6 +418,53 @@ async def test_a_failed_start_deletes_the_sandbox_it_made(sandbox_cls, monkeypat
     with pytest.raises(SandboxFailedError, match="image pull failed"):
         await _provider(sandbox_cls).create_vm()
     assert sandbox_cls.server.deleted == ["sb-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("result", "accepted"), [
+    (SimpleNamespace(purge_count=1, failed_sandbox_ids=()), True),
+    (SimpleNamespace(purge_count=0, failed_sandbox_ids=()), False),
+    (SimpleNamespace(purge_count=1, failed_sandbox_ids=("sb-1",)), False),
+    (RuntimeError("purge unavailable"), False),
+])
+async def test_unreachable_failed_create_requests_a_stop_by_its_unique_tag(sandbox_cls, monkeypatch, caplog,
+                                                                           result, accepted):
+    provider = _provider(sandbox_cls, base_url="https://api.test")
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+    delete = AsyncMock(side_effect=cwsandbox.SandboxUnavailableError("unreachable"))
+    purge = AsyncMock(side_effect=[result])
+    monkeypatch.setattr(sandbox_cls, "delete", delete)
+    monkeypatch.setattr(sandbox_cls, "purge", purge, raising=False)
+
+    async def failed(self):
+        raise SandboxFailedError("original create failure")
+
+    monkeypatch.setattr(sandbox_cls, "__await__", lambda self: failed(self).__await__())
+    with pytest.raises(SandboxFailedError, match="original create failure"):
+        await provider.create_vm(attribution={"pipeline_step": "shared"})
+    tag = sandbox_cls.server.created[0].kwargs["tags"][1]
+    assert delete.await_count == 3
+    purge.assert_awaited_once_with(tags=[tag], auth=provider._client.auth, base_url="https://api.test",
+                                   timeout_seconds=10)
+    assert ("may still be running" in caplog.text) is not accepted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("list_result", [[], cwsandbox.SandboxUnavailableError("list unavailable")],
+                         ids=["empty", "unavailable"])
+async def test_lost_create_response_with_no_id_found_uses_the_same_tag_for_purge(sandbox_cls, monkeypatch, list_result):
+    provider = _provider(sandbox_cls)
+    sandbox_cls.server.start_error = ConnectionError("lost response")
+    sandbox_cls.server.start_commits = True
+    listing = AsyncMock(side_effect=[list_result])
+    purge = AsyncMock(return_value=SimpleNamespace(purge_count=1, failed_sandbox_ids=()))
+    monkeypatch.setattr(sandbox_cls, "list", listing)
+    monkeypatch.setattr(sandbox_cls, "purge", purge, raising=False)
+    with pytest.raises(ConnectionError, match="lost response"):
+        await provider.create_vm()
+    tag = sandbox_cls.server.created[0].kwargs["tags"][1]
+    purge.assert_awaited_once()
+    assert listing.await_args.kwargs["tags"] == purge.await_args.kwargs["tags"] == [tag]
 
 
 @pytest.mark.asyncio
@@ -443,6 +606,31 @@ async def test_a_port_without_an_endpoint_fails_the_create_and_deletes_the_sandb
     with pytest.raises(RuntimeError, match=r"no endpoint for port\(s\) \[8080\]"):
         await _provider(sandbox_cls).create_vm(exposed_ports=[8080], setup_for_gateway=False)
     assert sandbox_cls.server.deleted == ["sb-1"]
+
+
+@pytest.mark.asyncio
+async def test_closed_network_requires_confirmed_dns_denial_on_create_and_reconnect(sandbox_cls, monkeypatch):
+    monkeypatch.setattr("agent_env.providers.sandbox_providers.sandbox_provider.all_sandbox_egress_hosts", lambda: ())
+    provider = _provider(sandbox_cls)
+    policy = NetworkPolicy(mode=ALLOWLIST)
+    args = dict(image_name="busybox", port=8000, env={}, network_policy=policy)
+    sandbox = await provider.create_container(**args)
+    assert sandbox.network_policy == (await provider.get_sandbox(sandbox.sandbox_id)).network_policy == policy
+
+    # An older sandbox may have an empty egress list while still allowing DNS.
+    raw = sandbox_cls.server.created[0]
+    raw.effective_dns_egress = None
+    assert (await provider.get_sandbox(sandbox.sandbox_id)).network_policy is None
+
+    start = sandbox_cls.start
+    async def start_without_dns(self):
+        await start(self)
+        self.effective_dns_egress = cwsandbox.DNSEgressMode.ALLOW
+
+    monkeypatch.setattr(sandbox_cls, "start", start_without_dns)
+    with pytest.raises(NetworkPolicyUnsupportedError, match="including DNS"):
+        await provider.create_container(**args)
+    assert sandbox_cls.server.deleted == ["sb-2"]
 
 
 @pytest.mark.asyncio

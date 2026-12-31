@@ -11,11 +11,14 @@ import pytest
 from cwsandbox import (
     CidrBlock,
     Container,
+    ContainerStatus,
+    DNSEgressMode,
     EgressRule,
     SandboxError,
     SandboxExecutionError,
     SandboxNotRunningError,
     SandboxRequestTimeoutError,
+    SandboxStatus,
     SandboxStreamTruncatedError,
     SandboxTimeoutError,
     SandboxUnavailableError,
@@ -217,12 +220,15 @@ def test_network_options_for_allow_all_leaves_the_runner_default():
 
 
 def test_network_options_for_an_empty_allowlist_denies_all_egress():
-    assert network_options(NetworkPolicy(mode=ALLOWLIST)).deny_egress is True
+    options = network_options(NetworkPolicy(mode=ALLOWLIST))
+    assert options.deny_egress is True
+    assert options.dns_egress == DNSEgressMode.DENY
 
 
 def test_network_options_split_hostnames_from_addresses_and_ranges():
     options = network_options(NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org", "*.vercel.run", "10.1.2.3"),
                                             allow_cidrs=("1.1.1.0/24",)))
+    assert options.dns_egress is None
     assert [(rule.dns_name, rule.cidr.cidr if rule.cidr else None) for rule in options.egress] == [
         ("pypi.org", None), ("*.vercel.run", None), (None, "10.1.2.3/32"), (None, "1.1.1.0/24"),
     ]
@@ -241,7 +247,7 @@ def test_network_options_refuse_an_entry_coreweave_cannot_take(policy):
 @pytest.mark.parametrize(("rules", "policy"), [
     ((EgressRule(any=True),), NetworkPolicy()),
     ((EgressRule(cidr=CidrBlock(cidr="0.0.0.0/0", except_cidrs=("10.0.0.0/8",))),), NetworkPolicy()),
-    ((), NetworkPolicy(mode=ALLOWLIST)),
+    ((), None),
     ((EgressRule(dns_name="pypi.org"), EgressRule(cidr="1.1.1.0/24")),
      NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org",), allow_cidrs=("1.1.1.0/24",))),
     ((EgressRule(tenant=TenantScope.SAME_ORG),), None),
@@ -249,12 +255,12 @@ def test_network_options_refuse_an_entry_coreweave_cannot_take(policy):
     ((EgressRule(cidr=CidrBlock(cidr="1.0.0.0/8", except_cidrs=("1.1.0.0/16",))),), None),
 ])
 def test_policy_from_egress(rules, policy):
-    assert policy_from_egress(rules) == policy
+    assert policy_from_egress(rules, None) == policy
 
 
 def test_policy_from_egress_reads_back_what_network_options_sends():
     policy = NetworkPolicy(mode=ALLOWLIST, allow_hosts=("pypi.org",), allow_cidrs=("1.1.1.0/24",))
-    assert policy_from_egress(network_options(policy).egress) == policy
+    assert policy_from_egress(network_options(policy).egress, None) == policy
 
 
 @pytest.mark.parametrize(("policy", "url", "allowed"), [
@@ -351,6 +357,49 @@ async def test_files_staged_into_a_container_are_written_into_it_directly(monkey
     assert loaded == {"d/x.txt": "/work/d/x.txt"}
     assert raw.files == {"/work/d/x.txt": b"s3://b/x"}
     assert all(call["argv"][:2] == ["mkdir", "-p"] for call in raw.exec_calls)
+
+
+def _row(state: SandboxStatus, exit_code: int | None = None, restarts: int = 0) -> ContainerStatus:
+    return ContainerStatus(name="sb-1", state=state, exit_code=exit_code, restart_count=restarts)
+
+
+RUNNING, COMPLETED, FAILED = SandboxStatus.RUNNING, SandboxStatus.COMPLETED, SandboxStatus.FAILED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reported", "status"), [
+    ((RUNNING, (_row(RUNNING),), None), None),
+    # A process that exits non-zero is restarted: the sandbox runs on, its container reports the code until then.
+    ((RUNNING, (_row(FAILED, 3, restarts=1),), None), 3),
+    ((RUNNING, (_row(RUNNING, restarts=2),), None), None),
+    ((COMPLETED, (_row(COMPLETED, 0),), "Completed: "), 0),
+    # The image never ran, as when its pull failed: no code to report.
+    ((FAILED, (_row(SandboxStatus.CREATING),), "ErrImagePull: not found"), None),
+])
+async def test_a_containers_exit_status_is_its_process_exit_code_read_afresh(reported, status):
+    sandbox, raw = _container()
+    raw.reported = reported
+    assert await sandbox.exit_status() == status
+    assert raw.status_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_running_containers_output_tail_is_its_last_lines_without_line_ends():
+    sandbox, raw = _container()
+    raw.reported = (RUNNING, (_row(FAILED, 1, restarts=1),), None)
+    raw.log = ["booting\n", "error: no display\r\n", "exiting\n"]
+    assert await sandbox.output_tail(2) == ["error: no display", "exiting"]
+    assert raw.log_reads == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "tail"), [("Evicted: low on memory", ["Evicted: low on memory"]), (None, [])])
+async def test_an_ended_containers_output_tail_is_the_reason_the_platform_gives_since_its_logs_are_gone(reason, tail):
+    sandbox, raw = _container()
+    raw.reported = (FAILED, (), reason)
+    raw.log = ["never served\n"]
+    assert await sandbox.output_tail(200) == tail
+    assert raw.log_reads == []
 
 
 @pytest.mark.parametrize(("containers", "docker_host"), [
