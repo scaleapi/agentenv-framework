@@ -28,7 +28,7 @@ from agent_env.providers.sandbox_providers.tenki.sandbox import ENDED_STATES, Te
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_BASE_URL = "https://api.tenki.cloud"
+DEFAULT_BASE_URL = "https://api.luxor.ai"
 SESSION_TAG = "agentenv"
 _SECTION = "[sandbox.providers.tenki.config]"
 _STRING_KEYS = ("api_key", "base_url", "image", "snapshot_id")

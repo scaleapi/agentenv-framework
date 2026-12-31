@@ -1,9 +1,10 @@
 """The Tinker helper's episodes on the Episode API's fake steps, as tinker-cookbook's rollouts step them: a rollout's
-tool calls run on its turn and its reply ends it with the task's reward, filed in its run group; a later turn's new
-system prompt comes before its prompt; a turn with skills is refused; the turn bound ends a turn; a step's logs are
-clipped; a rollout whose first prompt can't be written is abandoned and frees its slot; a rollout the cookbook cuts is
-scored as it is cut, freeing its slot for the rest of its group; a bundle's splits as prepared for a trainer to play;
-the tasks a dataset plays; and its batches, each pass playing every task once."""
+tool calls run on its turn and its reply ends it with the task's reward, filed in its run group; on Qwen3's renderer,
+its tools declared and a sampled call parsed, run and answered; a later turn's new system prompt comes before its
+prompt; a turn with skills is refused; the turn bound ends a turn; a step's logs are clipped; a rollout whose first
+prompt can't be written is abandoned and frees its slot; a rollout the cookbook cuts is scored as it is cut, freeing its
+slot for the rest of its group; the dataset builder's renderer, the model's default unless given; a bundle's splits as
+prepared for a trainer to play; the tasks a dataset plays; and its batches, each pass playing every task once."""
 
 import asyncio
 import json
@@ -21,37 +22,39 @@ from tst.util.capabilities import TINKER, missing_capability_reason
 
 tinker = pytest.importorskip("agent_env.training.tinker", reason=missing_capability_reason(TINKER),
                              exc_type=ImportError)
-base = pytest.importorskip("tinker_cookbook.renderers.base", reason=missing_capability_reason(TINKER))
-sdk = pytest.importorskip("tinker", reason=missing_capability_reason(TINKER))
+messages = pytest.importorskip("tinker_cookbook.messages", reason=missing_capability_reason(TINKER))
+chat = pytest.importorskip("tml_renderers.chat", reason=missing_capability_reason(TINKER))
 
 GROUP = "dock-run/train/step-0003"
+QWEN3_TOOL_CALL = 151657, 151658
 ADD_ANOTHER = {**TURN, "id": "again", "prompt_id": "again", "prompt": "Add another.", "depends_on": ["turn"]}
 
 
 class _Renderer:
-    """Stands in for a cookbook renderer: the system prompt and the names of the tools it is given, as one message,
-    and a conversation as a token per message."""
+    """Stands in for a tml-renderers renderer: a conversation as a token per message, its end token 0."""
 
-    def create_conversation_prefix_with_tools(self, tools, system_prompt=""):
-        return [{"role": "system", "content": json.dumps({"system": system_prompt,
-                                                          "tools": [tool["name"] for tool in tools]})}]
+    def stop(self):
+        return [0]
 
-    def get_stop_sequences(self):
-        return []
+    def render_for_completion(self, conversation):
+        return [chat.TokenSpan(chat.EncodedTextTokenSpan(list(range(1, len(conversation) + 1))))], None
 
-    def build_generation_prompt(self, messages, **kwargs):
-        return sdk.ModelInput.from_ints(list(range(len(messages))))
+
+class _UnwritableRenderer(_Renderer):
+    """Stands in for a renderer that can't write the conversation, as one without tool calling can't declare tools."""
+
+    def render_for_completion(self, conversation):
+        raise NotImplementedError("this renderer does not support tool calling")
 
 
 def _env(*steps, max_turns=8):
-    return tinker.EpisodeEnv("dock", _spec(*steps), renderer=_Renderer(), reward=_score_at("replies"),
-                             model_name="policy", sandbox=None, max_turns=max_turns, tool_timeout=5,
-                             max_concurrent_episodes=4, run_group_id=GROUP)
+    return tinker.EpisodeEnv("dock", _spec(*steps), reward=_score_at("replies"), model_name="policy", sandbox=None,
+                             max_turns=max_turns, tool_timeout=5, max_concurrent_episodes=4, run_group_id=GROUP)
 
 
 def _call(name, **arguments):
-    return base.ToolCall(function=base.ToolCall.FunctionBody(name=name, arguments=json.dumps(arguments)),
-                         id=f"call-{name}")
+    return messages.ToolCall(function=messages.ToolCall.FunctionBody(name=name, arguments=json.dumps(arguments)),
+                             id=f"call-{name}")
 
 
 @pytest.mark.asyncio
@@ -59,9 +62,11 @@ async def test_a_rollouts_calls_run_on_its_turn_and_its_reply_ends_it_with_the_t
         teardowns, tools):
     env = _env(ITEMS, ALICE, TURN, REPLIES)
 
-    system, user = await env.initial_observation()
-    assert json.loads(system["content"]) == {"system": "You keep the items.", "tools": ["add_item"]}
-    assert user == {"role": "user", "content": "Add a crate."}
+    declared, system, user = await env.initial_observation()
+    assert declared["role"] == "tool_declare"
+    assert [tool["function"]["name"] for tool in json.loads(declared["content"])] == ["add_item"]
+    assert (system, user) == ({"role": "system", "content": "You keep the items."},
+                              {"role": "user", "content": "Add a crate."})
     called = await env.step({"role": "assistant", "content": "", "tool_calls": [_call("add_item", item="crate")]})
     assert not called.episode_done
     assert called.next_messages[-1] == {"role": "tool", "content": "add_item {'item': 'crate'}",
@@ -136,34 +141,24 @@ async def test_a_rollout_the_cookbook_cut_has_its_open_turn_ended_and_is_scored_
     assert await env.score_cut() == (0.0, {"cut": 0.0})
 
 
-class _ToollessRenderer(_Renderer):
-    """Stands in for a cookbook renderer that can't write tools, as ``role_colon`` can't."""
-
-    def create_conversation_prefix_with_tools(self, tools, system_prompt=""):
-        raise NotImplementedError("this renderer does not support tool calling")
+def _group(group_size, max_concurrent_episodes, max_trajectory_tokens=None, renderer=None):
+    settings = tinker._Settings(model_name="policy", renderer=renderer or _Renderer(), sandbox=None, max_turns=8,
+                                tool_timeout=5, max_concurrent_episodes=max_concurrent_episodes,
+                                max_trajectory_tokens=max_trajectory_tokens, failed_reward=-0.5, tag="dock")
+    steps = tinker.TrainingSteps()
+    return tinker.EpisodeGroupBuilder("dock", _spec(ITEMS, ALICE, TURN, REPLIES), _score_at("replies"), settings,
+                                      group_size, tinker.RunGroup("dock-run", steps, steps.trained(3)))
 
 
 @pytest.mark.asyncio
 async def test_a_rollout_whose_first_prompt_cant_be_written_is_abandoned_and_frees_its_slot(teardowns, tools):
-    env = tinker.EpisodeEnv("dock", _spec(ITEMS, ALICE, TURN, REPLIES), renderer=_ToollessRenderer(),
-                            reward=_score_at("replies"), model_name="policy", sandbox=None, max_turns=8,
-                            tool_timeout=5, max_concurrent_episodes=1, run_group_id=GROUP)
+    [env] = await _group(group_size=1, max_concurrent_episodes=1, renderer=_UnwritableRenderer()).make_envs()
 
     with pytest.raises(NotImplementedError, match="does not support tool calling"):
         await env.initial_observation()
 
     assert not tinker._slots(1).locked()
-    assert run_store.get_run(f"episode-{env._episode.id}").status == "CANCELED"
-
-
-def _group(group_size, max_concurrent_episodes, max_trajectory_tokens=None):
-    settings = tinker._Settings(model_name="policy", renderer_name="stub", sandbox=None, max_turns=8, tool_timeout=5,
-                                max_concurrent_episodes=max_concurrent_episodes,
-                                max_trajectory_tokens=max_trajectory_tokens, failed_reward=-0.5, tag="dock")
-    settings.renderer = _Renderer
-    steps = tinker.TrainingSteps()
-    return tinker.EpisodeGroupBuilder("dock", _spec(ITEMS, ALICE, TURN, REPLIES), _score_at("replies"), settings,
-                                      group_size, tinker.RunGroup("dock-run", steps, steps.trained(3)))
+    assert run_store.get_run(f"episode-{env.message_env._episode.id}").status == "CANCELED"
 
 
 @pytest.mark.asyncio
@@ -199,6 +194,38 @@ async def test_a_rollout_whose_prompt_is_over_the_token_budget_is_scored_and_fre
 
     assert [(type(o).__name__, o.reward, o.metrics["cut"]) for o in overflows] == [
         ("InitialObservationOverflow", -0.5, 1.0)] * 2
+
+
+@pytest.mark.asyncio
+async def test_on_qwen3s_renderer_the_tools_are_declared_and_a_sampled_call_is_parsed_run_and_answered(
+        teardowns, tools):
+    renderer = tinker.get_default_renderer("Qwen/Qwen3-8B")
+    tokenizer, [end] = renderer.tokenizer, renderer.stop()
+    opening, closing = QWEN3_TOOL_CALL
+    call = [opening, *tokenizer.encode_ordinary('\n{"name": "add_item", "arguments": {"item": "crate"}}\n'), closing]
+    group = _group(group_size=1, max_concurrent_episodes=1, renderer=renderer)
+    [env] = await group.make_envs()
+    try:
+        observation, _ = await env.initial_observation()
+        called = await env.step([*call, end])
+        ended = await env.step([*tokenizer.encode_ordinary("Added a crate."), end])
+    finally:
+        await group.cleanup()
+
+    prompt = tokenizer.decode(observation.to_ints())
+    assert all(text in prompt for text in ('"name": "add_item"', "You keep the items.", "Add a crate."))
+    answered = tokenizer.decode(called.next_observation.to_ints())
+    assert "<tool_response>\nadd_item {'item': 'crate'}\n</tool_response>" in answered
+    assert (called.episode_done, ended.episode_done, ended.reward, ended.metrics["tool_calls"]) == (False, True, 1.0, 1)
+
+
+def test_the_dataset_builders_renderer_is_the_models_default_unless_its_given():
+    builder = dict(bundle="dock", run_name="dock-run", model_name="Qwen/Qwen3-8B", group_size=2, groups_per_batch=1)
+    given = tinker.get_default_renderer("Qwen/Qwen3-4B-Instruct-2507")
+
+    assert tinker.AgentEnvDatasetBuilder(**builder).get_renderer().to_config() == (
+        tinker.get_default_renderer("Qwen/Qwen3-8B").to_config())
+    assert tinker.AgentEnvDatasetBuilder(**builder, renderer=given).get_renderer() is given
 
 
 def test_a_split_is_an_evals_tasks_prepared_without_the_agent_the_trainer_plays(teardowns, tmp_path, monkeypatch):
@@ -263,7 +290,7 @@ def test_a_dataset_whose_tasks_make_no_reward_or_no_episode_is_refused(tasks, re
 def test_each_pass_plays_every_task_once_its_last_batch_the_tasks_left_over():
     tasks = tinker.playable([_task(f"task-{n}", ENV, AGENT, PLAY, _verifier("records")) for n in range(10)],
                             "records", None)
-    settings = tinker._Settings(model_name="policy", renderer_name="stand-in", sandbox=None, max_turns=8,
+    settings = tinker._Settings(model_name="policy", renderer=_Renderer(), sandbox=None, max_turns=8,
                                 tool_timeout=5, max_concurrent_episodes=4, max_trajectory_tokens=None,
                                 failed_reward=0.0, tag="dock")
     dataset = tinker.EpisodeDataset(tasks, settings, group_size=2, groups_per_batch=3, epochs=2, seed=0, shuffle=True,

@@ -272,7 +272,7 @@ requires-dist = [
     { name = "sail", marker = "extra == 'sail'", specifier = "~=0.12.8" },
     { name = "smolmachines", marker = "extra == 'smol'", specifier = ">=1.27.0" },
     { name = "starlette", specifier = ">=0.40" },
-    { name = "tenki", extras = ["async"], marker = "extra == 'tenki'", specifier = "~=1.4.1" },
+    { name = "tenki", extras = ["async"], marker = "extra == 'tenki'", specifier = "~=1.4.4" },
     { name = "tensorlake", marker = "extra == 'tensorlake'", specifier = "~=0.5.140" },
     { name = "tomli-w", marker = "extra == 'dev'", specifier = "==1.2.0" },
     { name = "transformers", marker = "extra == 'skyrl'", specifier = ">=5" },
@@ -6923,16 +6923,16 @@ wheels = [
 
 [[package]]
 name = "tenki"
-version = "1.4.1"
+version = "1.4.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3c/59/93036224f9c175af8d7653e618f385ded93f873da5b727755f519ca5b75c/tenki-1.4.1.tar.gz", hash = "sha256:ff361ce1ef7b1676ce8fea519aa63cbce8cb1c1d98fc989d1fde1ff6ef8a79ae", size = 290340, upload-time = "2026-10-01T15:26:19.115Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f2/f6/b98e927c13fa7537eef5c6ea4beb28d82ef038b132894c542d086282c700/tenki-1.4.4.tar.gz", hash = "sha256:157eb7664c426d9cab6b918a8df4c359b009271af7873e8fec098f7e38ebeb3d", size = 361266, upload-time = "2026-11-10T13:27:03.783Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/00/f5c5d6b8f75acf6cc2e25128e9418eddadf63571497b6b04e524d5ac09c8/tenki-1.4.1-py3-none-any.whl", hash = "sha256:c48352be3d1c514c7e47aa5264e55723675510ce4a20a025a2dedb1d83dcfada", size = 199117, upload-time = "2026-10-01T15:26:17.517Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/cb/241a31fd52a6541f9438107155e8555ffc502335f2db3a9ba69fae80b048/tenki-1.4.4-py3-none-any.whl", hash = "sha256:a34d72eba445d6d0b54d6d10f5a29a4b5dd189cfbd8b89dfc436f3dbe2350b47", size = 237507, upload-time = "2026-11-10T13:27:01.282Z" },
 ]
 
 [package.optional-dependencies]

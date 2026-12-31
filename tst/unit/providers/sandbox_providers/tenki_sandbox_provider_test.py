@@ -96,6 +96,17 @@ def test_from_config_takes_the_known_keys():
     assert provider._base_url == DEFAULT_BASE_URL
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", ["lx_test", "tk_test"])
+async def test_the_sdk_takes_current_and_older_keys_on_the_default_host(api_key):
+    """The fakes skip the SDK's own key check, so this builds its real client, which connects only on a call."""
+    client = TenkiSandboxProvider.from_config(api_key=api_key)._client()
+    try:
+        assert client.base_url == "https://api.luxor.ai"
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize(("config", "message"), [
     ({"api_key": "k", "region": "us"}, "unknown key"),
     ({}, "requires a non-empty 'api_key'"),
