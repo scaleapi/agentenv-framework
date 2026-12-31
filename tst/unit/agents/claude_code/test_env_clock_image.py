@@ -33,7 +33,7 @@ def test_on_an_armed_clock_the_cli_goes_out_through_the_proxy_and_to_loopback_di
 @pytest.mark.parametrize("resume", [False, True])
 def test_every_cli_run_keeps_transcripts_whatever_date_the_clock_shows(resume):
     command = claude_bridge._command("sess", resume, model=None, allowed_tools=None, mcp_servers=None,
-                                     system_prompt=None, output_format=None, role=None, effort=None, max_turns=None,
+                                     system_prompt_file=None, output_format=None, role=None, effort=None, max_turns=None,
                                      web_tools=True)
 
     assert command[command.index("--setting-sources") + 1] == "user"

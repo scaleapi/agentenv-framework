@@ -10,7 +10,7 @@ End-to-end behavioral test:
 
 Catches things the static `verify_a2a_agent_config_identity` step does NOT:
   - `system_prompt` in `_AGENT_CONFIG_SUPPORTED` but bridge silently drops it
-  - claude-code-cli's `--append-system-prompt` flag renamed / removed
+  - claude-code-cli's `--system-prompt-file` flag (the prompt handed over in a file) renamed / removed
   - codex's AGENTS.md not loaded (cwd drift, perms, codex CLI regression) —
     most pertinent for codex since AGENTS.md auto-load is its ONLY system_prompt
     delivery mechanism (no `--system-prompt` flag exists)

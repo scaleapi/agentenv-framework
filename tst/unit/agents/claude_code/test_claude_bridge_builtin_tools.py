@@ -15,7 +15,7 @@ from tst.unit.agents.claude_code.agent import AGENT_DIR, a2a_server, claude_brid
 def _command(selection: dict | None, web_tools: bool = True) -> list[str]:
     config = a2a_server.ClaudeCodeConfig(builtin_tools=selection, web_tools=web_tools)
     return claude_bridge._command(
-        "sess-1", False, model=None, allowed_tools=None, mcp_servers=None, system_prompt=None, output_format=None,
+        "sess-1", False, model=None, allowed_tools=None, mcp_servers=None, system_prompt_file=None, output_format=None,
         role=None, effort=None, max_turns=None, builtin_tools=config.builtin_tools, web_tools=config.web_tools)
 
 

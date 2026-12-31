@@ -11,8 +11,9 @@ import os
 import re
 import signal
 import stat
+import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -922,7 +923,7 @@ def _with_1m_window(model: str) -> str:
 
 
 def _command(session_id: str, resume: bool, *, model: str | None, allowed_tools: list[str] | None,
-             mcp_servers: dict[str, dict] | None, system_prompt: str | None, output_format: dict | None,
+             mcp_servers: dict[str, dict] | None, system_prompt_file: Path | None, output_format: dict | None,
              role: str | None, effort: str | None, max_turns: int | None,
              builtin_tools: ClaudeCodeTools | None = None, web_tools: bool) -> list[str]:
     """The CLI's argv. The prompt goes on stdin, since one argument over 128 KiB fails exec. ``builtin_tools`` selects
@@ -934,8 +935,8 @@ def _command(session_id: str, resume: bool, *, model: str | None, allowed_tools:
     cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
     if model:
         cmd += ["--model", _with_1m_window(model)]
-    if system_prompt:
-        cmd += ["--system-prompt", system_prompt]
+    if system_prompt_file:
+        cmd += ["--system-prompt-file", str(system_prompt_file)]
     if effort:
         cmd += ["--effort", effort]
     if max_turns:
@@ -972,6 +973,22 @@ def _command(session_id: str, resume: bool, *, model: str | None, allowed_tools:
     return cmd
 
 
+@contextlib.contextmanager
+def _system_prompt_file(system_prompt: str | None) -> Iterator[Path | None]:
+    # On argv, the prompt's words would match any command-line pattern a process in the sandbox looks for.
+    if not system_prompt:
+        yield None
+        return
+    fd, name = tempfile.mkstemp(prefix="claude-system-prompt-", suffix=".md")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(system_prompt.encode())
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
 async def _spawn_claude(
     prompt: str,
     session_id: str,
@@ -994,95 +1011,96 @@ async def _spawn_claude(
     event_callback: Callable[[dict], None] | None = None,
     on_stdout: set[str] | None = None,
 ) -> ClaudeResult:
-    cmd = _command(session_id, resume, model=model, allowed_tools=allowed_tools, mcp_servers=mcp_servers,
-                   system_prompt=system_prompt, output_format=output_format, role=role, effort=effort,
-                   max_turns=max_turns, builtin_tools=builtin_tools, web_tools=web_tools)
-    logger.info(f"Running claude CLI (resume={resume}, session_id={session_id}, model={model})")
-    WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
-    proc = await _started(asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=cli_env(os.environ, model=model, project_id=project_id, task_id=task_id,
-                    max_thinking_tokens=max_thinking_tokens, clock_armed=clock_armed(),
-                    mcp_urls=[info["url"] for info in (mcp_servers or {}).values()]),
-        cwd=WORKSPACE_DIR,
-        start_new_session=True,
-    ))
-    trajectory: list[dict] = []
-    tool_count = 0
-    cli_session_id: str | None = None
-    final_response: str | None = None
-    structured_output: dict | None = None
-    # A trailing `result` is run_claude's to report, since it knows whether the attempt is resumed.
-    held_result: dict | None = None
+    with _system_prompt_file(system_prompt) as prompt_file:
+        cmd = _command(session_id, resume, model=model, allowed_tools=allowed_tools, mcp_servers=mcp_servers,
+                       system_prompt_file=prompt_file, output_format=output_format, role=role, effort=effort,
+                       max_turns=max_turns, builtin_tools=builtin_tools, web_tools=web_tools)
+        logger.info(f"Running claude CLI (resume={resume}, session_id={session_id}, model={model})")
+        WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+        proc = await _started(asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=cli_env(os.environ, model=model, project_id=project_id, task_id=task_id,
+                        max_thinking_tokens=max_thinking_tokens, clock_armed=clock_armed(),
+                        mcp_urls=[info["url"] for info in (mcp_servers or {}).values()]),
+            cwd=WORKSPACE_DIR,
+            start_new_session=True,
+        ))
+        trajectory: list[dict] = []
+        tool_count = 0
+        cli_session_id: str | None = None
+        final_response: str | None = None
+        structured_output: dict | None = None
+        # A trailing `result` is run_claude's to report, since it knows whether the attempt is resumed.
+        held_result: dict | None = None
 
-    def on_line(line: str) -> None:
-        nonlocal tool_count, cli_session_id, final_response, structured_output, held_result
-        if not line.strip():
-            return
+        def on_line(line: str) -> None:
+            nonlocal tool_count, cli_session_id, final_response, structured_output, held_result
+            if not line.strip():
+                return
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                logger.warning(f"claude CLI emitted non-JSON line: {line[:_LOGGED_LINE_CHARS]}")
+                return
+            if not isinstance(event, dict):
+                logger.warning(f"claude CLI emitted a non-object JSON line: {line[:_LOGGED_LINE_CHARS]}")
+                return
+            if _is_api_error(event):
+                # A failure's text can echo the endpoint's key, and the event is kept and streamed like any other.
+                event = _redact_values(event)
+            trajectory.append(event)
+            if on_stdout is not None and isinstance(event.get("uuid"), str):
+                on_stdout.add(event["uuid"])
+            etype = event.get("type")
+            if etype == "system" and event.get("subtype") == "init":
+                cli_session_id = event.get("session_id", cli_session_id)
+            elif etype == "assistant":
+                # Only tool calls count: the answer is the terminal `result`, not the narration between calls.
+                for block in (event.get("message") or {}).get("content", []):
+                    if block.get("type") == "tool_use":
+                        tool_count += 1
+            elif etype == "result":
+                cli_session_id = event.get("session_id", cli_session_id)
+                if event.get("subtype") == "success" and isinstance(event.get("result"), str):
+                    final_response = event["result"]
+                if isinstance(event.get("structured_output"), dict):
+                    structured_output = event["structured_output"]
+            if event_callback is None:
+                return
+            if held_result is not None:
+                event_callback(held_result)
+                held_result = None
+            if etype == "result":
+                held_result = event
+            else:
+                event_callback(event)
+
+        _RUNNING.add(proc)
         try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            logger.warning(f"claude CLI emitted non-JSON line: {line[:_LOGGED_LINE_CHARS]}")
-            return
-        if not isinstance(event, dict):
-            logger.warning(f"claude CLI emitted a non-object JSON line: {line[:_LOGGED_LINE_CHARS]}")
-            return
-        if _is_api_error(event):
-            # A failure's text can echo the endpoint's key, and the event is kept and streamed like any other.
-            event = _redact_values(event)
-        trajectory.append(event)
-        if on_stdout is not None and isinstance(event.get("uuid"), str):
-            on_stdout.add(event["uuid"])
-        etype = event.get("type")
-        if etype == "system" and event.get("subtype") == "init":
-            cli_session_id = event.get("session_id", cli_session_id)
-        elif etype == "assistant":
-            # Only tool calls count: the answer is the terminal `result`, not the narration between calls.
-            for block in (event.get("message") or {}).get("content", []):
-                if block.get("type") == "tool_use":
-                    tool_count += 1
-        elif etype == "result":
-            cli_session_id = event.get("session_id", cli_session_id)
-            if event.get("subtype") == "success" and isinstance(event.get("result"), str):
-                final_response = event["result"]
-            if isinstance(event.get("structured_output"), dict):
-                structured_output = event["structured_output"]
-        if event_callback is None:
-            return
-        if held_result is not None:
-            event_callback(held_result)
-            held_result = None
-        if etype == "result":
-            held_result = event
-        else:
-            event_callback(event)
-
-    _RUNNING.add(proc)
-    try:
-        stderr = await asyncio.wait_for(_stream_cli(proc, prompt.encode(), on_line), timeout=timeout_s)
-    except asyncio.CancelledError:
-        _kill_cli(proc)
-        await _reap(proc)
-        raise
-    except asyncio.TimeoutError:
-        _kill_cli(proc)
-        await _reap(proc)
-        # A CLI that wrote its `result` and then hung keeps the usage it reported.
-        used = _usage_of_run(trajectory)
-        return ClaudeResult(response="", tool_call_count=tool_count, session_id=session_id,
-                            error=f"claude CLI timed out after {timeout_s}s", run_usage=used.results,
-                            model_usage=used.model_usage, subagent_calls=used.subagent_calls,
-                            unreported_calls=used.unreported_calls)
-    except Exception:
-        # Reading failed, as when an event_callback raises: the CLI mustn't keep running.
-        _kill_cli(proc)
-        await _reap(proc)
-        raise
-    finally:
-        _RUNNING.discard(proc)
+            stderr = await asyncio.wait_for(_stream_cli(proc, prompt.encode(), on_line), timeout=timeout_s)
+        except asyncio.CancelledError:
+            _kill_cli(proc)
+            await _reap(proc)
+            raise
+        except asyncio.TimeoutError:
+            _kill_cli(proc)
+            await _reap(proc)
+            # A CLI that wrote its `result` and then hung keeps the usage it reported.
+            used = _usage_of_run(trajectory)
+            return ClaudeResult(response="", tool_call_count=tool_count, session_id=session_id,
+                                error=f"claude CLI timed out after {timeout_s}s", run_usage=used.results,
+                                model_usage=used.model_usage, subagent_calls=used.subagent_calls,
+                                unreported_calls=used.unreported_calls)
+        except Exception:
+            # Reading failed, as when an event_callback raises: the CLI mustn't keep running.
+            _kill_cli(proc)
+            await _reap(proc)
+            raise
+        finally:
+            _RUNNING.discard(proc)
 
     err: str | None = None
     detail: str | None = None

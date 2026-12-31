@@ -58,11 +58,11 @@ def _date(zone: str) -> str:
 
 
 def _turn(claude: Path, home: Path, endpoint: FakeAnthropic, session_id: str, resume: bool, prompt: str,
-          zone: str) -> set[str]:
+          zone: str, system_prompt_file: Path | None = None) -> set[str]:
     """One turn with the bridge's own argv, in ``zone``; the dates the zone had while it ran."""
     argv = claude_bridge._command(session_id, resume, model="claude-sonnet-4-6", allowed_tools=None, mcp_servers=None,
-                                  system_prompt=None, output_format=None, role=None, effort=None, max_turns=None,
-                                  web_tools=True)
+                                  system_prompt_file=system_prompt_file, output_format=None, role=None, effort=None,
+                                  max_turns=None, web_tools=True)
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"), "TZ": zone,
            "ANTHROPIC_BASE_URL": endpoint.url, "ANTHROPIC_API_KEY": "sk-fake", "DISABLE_AUTOUPDATER": "1",
            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
@@ -95,3 +95,21 @@ def test_a_resumed_turn_tells_the_model_the_date_changed(claude, tmp_path):
         assert any(f"The date has changed. Today's date is now {date}." in history for date in second), (
             f"Claude Code {VERSION} didn't tell the model the date changed to {second}: a clock that jumps between "
             "turns would leave it on the first turn's date")
+
+
+def test_the_cli_reads_its_system_prompt_from_the_file(claude, tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    system_prompt = "fake prompt 1: answer in one word"
+
+    with FakeAnthropic(host="127.0.0.1") as endpoint, claude_bridge._system_prompt_file(system_prompt) as prompt_file:
+        _turn(claude, home, endpoint, str(uuid.uuid4()), False, "PROMPT FILE TURN", FIRST_ZONE,
+              system_prompt_file=prompt_file)
+        calls = [seen.body for seen in endpoint.messages()]
+
+    turns = [body for body in calls if any("PROMPT FILE TURN" in text for message in body.get("messages") or []
+                                           for text in _texts(message))]
+    assert turns, f"Claude Code {VERSION} sent no request for the turn"
+    systems = ["\n".join(_texts({"content": body.get("system")})) for body in turns]
+    assert any(system_prompt in system for system in systems), (
+        f"Claude Code {VERSION} did not send the prompt file's text as its system prompt: {systems}")
