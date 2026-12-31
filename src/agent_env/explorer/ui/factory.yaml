@@ -1,0 +1,13 @@
+# Factory browser checks for the agent-env explorer UI (docs/specs/browser-checks.md in scaleapi/factory).
+# Each passing case keeps a screenshot as visual evidence.
+browser_checks:
+  runner: playwright
+  evidence: [screenshot]
+  allow_skipped: false
+  timeout_minutes: 10
+  server:
+    command: [sh, -c, 'npx next dev --port "$FACTORY_BROWSER_PORT"']
+    ready_path: /
+    ready_timeout_seconds: 180
+  playwright:
+    config: e2e/playwright.config.ts
