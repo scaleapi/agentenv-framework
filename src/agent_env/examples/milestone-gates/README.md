@@ -162,3 +162,7 @@ up: the `status` and `closed_turn` of the furthest revision reached (`reached_re
 nudges of all of them and `revisions_done`. The summary's `done` and `total` count milestones, `revisions_done` and
 `revisions_total` revisions, and `reached_revision` names the furthest revision. A task without revisions has the
 same summary as before.
+
+## The TaskGen hook
+
+`artifacts/milestone-gates-taskgen/hook.py` is a different, larger hook: TaskGen's g4 milestone-gates hook with per-gate nudge caps, holds and the trajectory converters for codex, opencode, antigravity and grok-build. It's the source of the hub's `py9-slh-milestone-gates` v11, which every SLH task pins. The hub's `kai-slh-milestone-gates` v2 was a byte copy of the version before these fixes (v7). The file is the published bytes, so check its sha256 against the hub's (v11 `54f1779c…`) before changing it.
