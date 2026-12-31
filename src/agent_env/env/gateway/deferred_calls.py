@@ -1,6 +1,9 @@
-"""Calls a server's tool result declares (``AGENT_ENV_DEFERRED_CALLS_META_KEY``) for the gateway to make on that server
-when its clock gets to their time, as the declaring call's role, each reported to the trigger engine as the call it
-stands for, so what a server does later by itself (a scheduled message posted) provokes triggers as a live call would."""
+"""Calls a server declares for the gateway to make on that server when its clock gets to their time. A tool result
+declares them (``AGENT_ENV_DEFERRED_CALLS_META_KEY``), made as the declaring call's role and each reported to the
+trigger engine as the call it stands for, so what a server does later by itself (a scheduled message posted) provokes
+triggers as a live call would. A server's activity state declares wakes (``declare``) for what no tool call
+started (a build a push set off, a job that ended in the background): they wait here on the same clock, and are sent
+to the server's `wake` operation, not to a tool."""
 from __future__ import annotations
 
 import asyncio
@@ -9,21 +12,26 @@ import logging
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
+import httpx
 from mcp.types import CallToolResult
 
 from .caller import Caller
 from .clock import ClockError, _iso, _parse_rfc3339
-from .constants import AGENT_ENV_DEFERRED_CALLS_META_KEY, DEFERRED_CALL_DONE, DEFERRED_CALL_FAILED, DEFERRED_CALL_PENDING
+from .constants import AGENT_ENV_DEFERRED_CALLS_META_KEY, DEFAULT_ROLE, DEFERRED_CALL_DONE, DEFERRED_CALL_FAILED, DEFERRED_CALL_PENDING
 from .triggers import _ECHO_DIGEST_CHARS, _VIRTUAL_RECHECK_S, _VIRTUAL_RESOLUTION_S, _result_text
 
 logger = logging.getLogger(__name__)
 
 
+WAKE = "urn:agentenv:activity/v1#wake"  # what a wake is listed and logged as, where a call names its tool
+STATE_DECLARED_MAX = 200
+
+
 class DeferredCalls:
     """The calls servers declared, by server and key. One made stays known, so its server declaring the key again is
-    ignored; one that failed may be declared afresh."""
+    ignored; one that failed may be declared afresh, bar a wake, which is sent once."""
 
     RETRY_ATTEMPTS = 5  # a call a transport failure stopped is made again, so the tool a server defers is idempotent
     RETRY_BACKOFF_S = 1.0  # real seconds before the second attempt, doubled before each later one
@@ -57,6 +65,27 @@ class DeferredCalls:
             self._schedule(entry, server_url, role, report)
         return result
 
+    def declare(self, wakes: list, wake_url: str, send: Callable[[dict], Awaitable[None]]) -> None:
+        """Schedule the wakes a server's activity state declares: ``send`` is awaited with each entry when the clock
+        gets to its time, tried again after a failure unless the server refused it (4xx). The server declares its list
+        on every read, so a wake that failed stays known like one sent, and at most ``STATE_DECLARED_MAX`` of a
+        server's wait at once."""
+        waiting = sum(1 for url, _ in self._calls if url == wake_url)
+        for entry in wakes:
+            key = entry.get("key") if isinstance(entry, dict) else None
+            if not isinstance(key, str):
+                logger.warning(f"ignoring a wake declared for {wake_url}: its key is not a string")
+                continue
+            if (wake_url, key) in self._calls or (wake_url, key) in self._made:
+                continue
+            if waiting >= STATE_DECLARED_MAX:
+                logger.warning(f"ignoring further wakes declared for {wake_url}: {waiting} of its wait already")
+                return
+            waiting += 1
+            call = {"tool": WAKE, "arguments": {}}
+            entry = {**entry, "call": call, "report_as": call}
+            self._schedule(entry, wake_url, DEFAULT_ROLE, report=False, send=send)
+
     def state(self) -> list[dict]:
         """The latest calls finished, then each still to make, for GET /triggers/state. ``due`` marks one still to make
         whose time the gateway clock has reached: it, and the triggers it provokes, are under way, so a settle check
@@ -87,7 +116,8 @@ class DeferredCalls:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
 
-    def _schedule(self, entry: Any, server_url: str, role: str, report: bool) -> None:
+    def _schedule(self, entry: Any, server_url: str, role: str, report: bool,
+                  send: Callable[[dict], Awaitable[None]] | None = None) -> None:
         if self._closed:
             return
         try:
@@ -97,7 +127,8 @@ class DeferredCalls:
             return
         if (server_url, key) in self._calls or (server_url, key) in self._made:
             return
-        record = _Call(at, call["tool"], call["arguments"], report_as, role, report)
+        record = _Call(at, call["tool"], call["arguments"], report_as, role, report,
+                       None if send is None else (lambda: send({"key": key, "at": entry["at"]})))
         self._calls[(server_url, key)] = record
         task = asyncio.get_running_loop().create_task(self._make(key, record, server_url))
         self._tasks.add(task)
@@ -111,7 +142,7 @@ class DeferredCalls:
         for good once made."""
         try:
             await self._until(record.at)
-            result, error, windows = None, None, []
+            result, error, windows, refused = None, None, [], False
             while result is None and record.attempts < self.RETRY_ATTEMPTS:
                 if record.attempts:
                     await asyncio.sleep(self.RETRY_BACKOFF_S * 2 ** (record.attempts - 1))
@@ -119,14 +150,22 @@ class DeferredCalls:
                 async with self._gw._tool_call_guard():
                     before = self._gw._query_changelog_id()
                     try:
-                        result = await self._gw._call_child_tool(server_url, record.tool, record.arguments,
-                                                                 caller=Caller(role=record.role), report=record.report)
+                        if record.send is not None:
+                            await record.send()
+                            result = CallToolResult(content=[], isError=False)
+                        else:
+                            result = await self._gw._call_child_tool(
+                                server_url, record.tool, record.arguments, caller=Caller(role=record.role),
+                                report=record.report)
                     except Exception as e:
                         error = (str(e) or type(e).__name__)[:self.ERROR_TEXT_LIMIT]
                         logger.warning(f"deferred call {key!r} ({record.tool}) attempt {record.attempts} failed: {error}")
+                        refused = isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500
                     windows.append([before, self._gw._query_changelog_id()])
+                if refused:
+                    break
             ok = result is not None and not result.isError
-            text = None if result is None else _result_text(result)
+            text = None if result is None or record.send is not None else _result_text(result)
             if text is not None and not ok:
                 error = text[:self.ERROR_TEXT_LIMIT]
             report_as = record.report_as
@@ -144,7 +183,7 @@ class DeferredCalls:
             logger.exception(f"deferred call {key!r} ({record.tool}) failed")
             if record.status == DEFERRED_CALL_PENDING:
                 record.status = DEFERRED_CALL_FAILED
-        if record.status == DEFERRED_CALL_DONE:
+        if record.status == DEFERRED_CALL_DONE or record.send is not None:
             self._made.add((server_url, key))
         self._calls.pop((server_url, key), None)
         self._finished.append(((server_url, key), record))
@@ -202,5 +241,6 @@ class _Call:
     report_as: dict
     role: str
     report: bool
+    send: Callable[[], Awaitable[None]] | None = None  # a wake: sent this way, not as a tool call; its key is spent
     status: str = DEFERRED_CALL_PENDING
     attempts: int = 0

@@ -11,6 +11,7 @@ import posixpath
 import socket
 import subprocess
 import time
+from functools import partial
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -80,11 +81,12 @@ from .constants import (
     SITE_LEGACY_STATE_ROUTES,
     tool_name_clashes_text,
 )
+from .activity import Activity, ServerActivity, send_wake
 from .browser_proxy import PING_INTERVAL_S, BrowserRoutes, TokenRedaction
 from .caller import Caller
 from .changes import ChangeAttribution
 from .child_sessions import ChildSessions, is_dead_session
-from .clock import Clock, ClockError, _iso
+from .clock import Clock, ClockError, _iso, _parse_rfc3339
 from .clock_followers import ClockFollowers, parse_wait
 from .console_session import ConsoleSession, LinkRedaction, without_session_cookie
 from .deferred_calls import DeferredCalls
@@ -286,6 +288,7 @@ class Gateway:
         self._mcp.settings.transport_security.enable_dns_rebinding_protection = False
         self._trigger_engine = TriggerEngine(self)
         self._deferred = DeferredCalls(self)
+        self._server_activity = ServerActivity()
         if self.website_urls:
             @self._mcp.tool(name="list_website_urls", description="List available website URLs that can be browsed.")
             async def list_website_urls() -> list[str]:
@@ -408,7 +411,9 @@ class Gateway:
 
         @self._mcp.custom_route("/triggers/state", methods=["GET"])
         async def triggers_state(request: Request) -> Response:
-            return self._json_response(self._deferred.in_state(self._trigger_engine.state()), 200)
+            activity = await self._read_activity()  # first: the wakes it declares are in the state read next
+            state = self._deferred.in_state(self._trigger_engine.state())
+            return self._json_response({**state, "at_work": activity.at_work}, 200)
 
         @self._mcp.custom_route("/triggers/usage", methods=["GET"])
         async def triggers_usage(request: Request) -> Response:
@@ -435,7 +440,8 @@ class Gateway:
 
         @self._mcp.custom_route("/clock/advance", methods=["PUT"])
         async def clock_advance(request: Request) -> Response:
-            return await self._clock_write(request, lambda body: self._clock.advance(body.get("virtual_time")))
+            return await self._clock_write(request, lambda body: self._clock.advance(body.get("virtual_time")),
+                                           past_work=False)
 
         @self._mcp.custom_route("/clock/clear", methods=["POST"])
         async def clock_clear(request: Request) -> Response:
@@ -652,6 +658,14 @@ class Gateway:
         if owner is None:
             return value
         return value if path == CLOCK_WATCH_PATH or child == owner else None
+
+    def _child_control_headers(self, child: str) -> dict[str, str] | None:
+        """The headers that carry the control token the backing server ``child`` takes, for a call the gateway makes to
+        it itself: the child's own token, or the gateway's for a child that takes that; None for one that takes none."""
+        bearer = self._child_bearers.get(child) or (self._control_bearer if child in self._control_token_children else None)
+        if bearer is None:
+            return None
+        return {"Authorization": bearer.decode(), CONTROL_TOKEN_HEADER: bearer.decode().removeprefix("Bearer ")}
 
     def _with_token_header(self, path: str, headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
         """``headers`` going on to ``path``, with the token they carry to a child's /svc route in ``CONTROL_TOKEN_HEADER``
@@ -917,16 +931,47 @@ class Gateway:
         except Exception:
             logger.exception("Awaiting trigger barriers failed (fail-open)")
 
-    async def _clock_write(self, request: Request, change, *, body_optional: bool = False) -> Response:
+    async def _read_activity(self) -> Activity:
+        """What the backing servers are doing now (urn:agentenv:activity/v1). The wakes a server declares for later
+        wait with the deferred calls (``DeferredCalls.declare``), so from here on the gateway sends them on time."""
+        names = {key: self._environment_name(key) for key in self.rest_proxy_urls}
+        headers = {url: found for key, url in self.rest_proxy_urls.items() if (found := self._child_control_headers(key))}
+        activity = await self._server_activity.read(
+            [(names[key], url) for key, url in self.rest_proxy_urls.items()], headers)
+        for _, base, wake_url, wakes in activity.declared:
+            self._deferred.declare(wakes, wake_url, partial(send_wake, wake_url, headers=headers.get(base)))
+        return activity
+
+    async def _work_a_jump_would_pass(self, virtual_time) -> list[str]:
+        """What the backing servers have under way that a jump to ``virtual_time`` would pass: nothing when the clock
+        is already there, isn't armed, or will refuse the time anyway."""
+        now = self._clock.now()
+        try:
+            if now is None or _parse_rfc3339(virtual_time) <= now:
+                return []
+        except ClockError:
+            return []
+        return (await self._read_activity()).at_work
+
+    async def _clock_write(self, request: Request, change, *, body_optional: bool = False,
+                           past_work: bool = True) -> Response:
         """A clock write route: its JSON object body (none at all when ``body_optional``) applied by ``change`` through
         ``_change_clock``; 400 for a body or value the clock refuses, else 200, or 504 naming the followers behind, with
-        what each follower last showed and when it last watched."""
+        what each follower last showed and when it last watched. A write that may not jump past work (``past_work``
+        False, an advance) answers 409 naming the work under way that takes real time, unless its body says
+        ``past_work`` true."""
         try:
             body = await request.json() if not body_optional or await request.body() else {}
         except Exception:
             return self._json_response({"ok": False, "error": "Invalid JSON body"}, 400)
         if not isinstance(body, dict):
             return self._json_response({"ok": False, "error": "body must be a JSON object"}, 400)
+        if not past_work and not isinstance(body.get("past_work", False), bool):
+            return self._json_response({"ok": False, "error": "past_work must be true or false"}, 400)
+        if not (past_work or body.get("past_work")) and (work := await self._work_a_jump_would_pass(body.get("virtual_time"))):
+            return self._json_response({"ok": False, "at_work": work, "error": (
+                f"work that takes real time is under way ({', '.join(work)}), so the clock doesn't jump past it: ask "
+                "again when it ends, or send past_work true to jump anyway")}, 409)
         try:
             wait = parse_wait(body.get("wait_followers_s"))
             state, stale = await self._change_clock(lambda: change(body), wait)

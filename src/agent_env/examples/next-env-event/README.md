@@ -23,7 +23,8 @@ Its params, all optional:
 
 - `end_time`: an RFC 3339 instant with an offset, or an ISO 8601 duration from the clock's t0 (`P5D`).
 - `nudge`: the message that wakes the agent; `{virtual_time}` is its one placeholder.
-- `settle_timeout_seconds`: how long to wait for triggers to settle before going on anyway, 300 by default.
+- `settle_timeout_seconds`: how long to wait for triggers to settle, and for work a backing server reports under
+  way (`urn:agentenv:activity/v1`) to end, before going on anyway, 300 by default.
 
 It is made for a frozen clock (`virtual_seconds_per_real_second: 0`): on a running clock a trigger that recurs
 faster than a turn keeps firing, and each settle waits out its timeout. The envs need a gateway image that offers
