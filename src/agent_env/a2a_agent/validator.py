@@ -34,6 +34,7 @@ from agent_env.a2a_agent.object_transfer import (
 )
 from agent_env.a2a_agent.staging import transfer_store
 from agent_env.a2a_agent.a2a_agent import A2AAgent
+from agent_env.a2a_agent.proxy_player import ProxyPlayer
 from agent_env.bundle.run import _write_bundle
 from agent_env.config import get_config
 from agent_env.env.gateway.constants import EXT_CLOCK_URI
@@ -473,32 +474,34 @@ class A2AAgentValidator:
         num_deploy_steps = 2
         run_kwargs = {"on_step_start": on_start, "on_step_complete": on_complete}
 
-        # Phase 1: deploy steps (must succeed)
-        context = await task.run(start_step=0, end_step=num_deploy_steps, context=initial_context, **run_kwargs)
+        # A proxy's turns wait for a player outside it: validate plays each deployment of one the checks make.
+        async with ProxyPlayer(initial_context):
+            # Phase 1: deploy steps (must succeed)
+            context = await task.run(start_step=0, end_step=num_deploy_steps, context=initial_context, **run_kwargs)
 
-        # Phase 2: validation DAG — every step opts into fail_task_on_error=False
-        # at construction so independent chains keep running on per-step failures.
-        context = await task.run(start_step=num_deploy_steps, context=context, **run_kwargs)
+            # Phase 2: validation DAG — every step opts into fail_task_on_error=False
+            # at construction so independent chains keep running on per-step failures.
+            context = await task.run(start_step=num_deploy_steps, context=context, **run_kwargs)
 
-        # agent-changelog: the validator drives apply directly — it discovers the
-        # captured prefix from context, applies it onto the fresh apply agent,
-        # and checks the marker file was reconstructed.
-        await A2AAgentValidator._validate_agent_changelog(
-            agent, context,
-            capture_agent_name=changelog_capture_agent_name,
-            apply_agent_name=changelog_apply_agent_name,
-            marker_path=changelog_marker_path, token=changelog_token,
-            on_progress=on_progress,
-        )
+            # agent-changelog: the validator drives apply directly — it discovers the
+            # captured prefix from context, applies it onto the fresh apply agent,
+            # and checks the marker file was reconstructed.
+            await A2AAgentValidator._validate_agent_changelog(
+                agent, context,
+                capture_agent_name=changelog_capture_agent_name,
+                apply_agent_name=changelog_apply_agent_name,
+                marker_path=changelog_marker_path, token=changelog_token,
+                on_progress=on_progress,
+            )
 
-        # clock/v1 after the DAG: arming the validation env's clock moves the clock of every agent that follows it.
-        await A2AAgentValidator._validate_clock(agent, context, task_id=task_id, on_progress=on_progress)
+            # clock/v1 after the DAG: arming the validation env's clock moves the clock of every agent that follows it.
+            await A2AAgentValidator._validate_clock(agent, context, task_id=task_id, on_progress=on_progress)
 
-        # install/v1: gated on the LIVE deployed card (not the stored one), so it
-        # runs identically regardless of whether this agent was validated before.
-        await A2AAgentValidator._validate_install(
-            agent, context, task_id=task_id, on_progress=on_progress,
-        )
+            # install/v1: gated on the LIVE deployed card (not the stored one), so it
+            # runs identically regardless of whether this agent was validated before.
+            await A2AAgentValidator._validate_install(
+                agent, context, task_id=task_id, on_progress=on_progress,
+            )
 
         await A2AAgentValidator._cleanup_sandboxes(context)
         return context.metadata.get("verifications", {})

@@ -10,6 +10,7 @@ from typing import ClassVar, Optional
 
 import httpx
 
+from agent_env.config.model import ModelRole, resolve_model
 from agent_env.task_step.context import TaskStepContext
 from agent_env.entity.refs import EntityRef
 from agent_env.task_step.task_step import StepRole, TaskStep, TaskStepDependency
@@ -69,6 +70,14 @@ class VerifyA2AAgentMCPStep(TaskStep):
 
         a2a_url = deployed_agent.a2a_url or deployed_agent.api_url
         message_id = uuid.uuid4().hex
+
+        # Its prompt names no model, so an agent with none of its own is sent the run's solver model first, rather than
+        # left to whichever prompt step running beside it configures one.
+        model = resolve_model(ModelRole.SOLVER, run=context.agent_model, agent=context.default_agent_model).model
+        negotiated = A2AAgent.negotiate_agent_config(deployed_agent.a2a_card or {}, {"model": model} if model else {})
+        if negotiated:
+            await protocol.post_agent_config(a2a_url + negotiated.endpoint, negotiated.fields,
+                                             headers=deployed_agent.control_headers)
 
         # Send test prompt via message/send (A2A spec 0.3)
         logger.info(f"Sending test prompt to agent at {a2a_url}...")
