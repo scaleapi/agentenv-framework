@@ -199,6 +199,46 @@ def test_a_cli_that_prints_nothing_while_no_tool_runs_is_killed_as_stalled(cli, 
     assert result.error.startswith("grok printed nothing for") and hung[0].killed
 
 
+class LaterCLI(FakeCLI):
+    """A `grok` run that prints ``first``, nothing for ``after_s``, then ``then`` and exits."""
+
+    def __init__(self, first: bytes, then: bytes, after_s: float):
+        super().__init__(first, hang=True)
+        self._code = 0
+        asyncio.get_running_loop().call_later(after_s, self._finish, then)
+
+    def _finish(self, then: bytes) -> None:
+        if not self.killed:
+            self.stdout.feed_data(then)
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+
+MONITOR = [{"type": "tool_call", "toolCallId": "m-1", "status": "pending", "toolName": "monitor"},
+           {"type": "tool_call_update", "toolCallId": "m-1", "status": "completed",
+            "rawOutput": {"type": "Monitor", "taskId": "t-1", "timeoutMs": 2000, "persistent": False}}]
+
+
+@pytest.mark.parametrize("monitor", [True, False])
+def test_a_cli_waiting_on_a_background_monitor_is_not_stalled(cli, monkeypatch, monitor):
+    queue, _ = cli
+    monkeypatch.setattr(grok_bridge, "_INACTIVITY_TIMEOUT_S", 0.2)
+    runs: list[LaterCLI] = []
+
+    def later(session):
+        first = _lines(*(MONITOR if monitor else []), {"type": "text", "data": "waiting"}, USAGE)
+        runs.append(LaterCLI(first, _lines({"type": "text", "data": "done"}, USAGE, _end(session)), after_s=0.6))
+        return runs[-1]
+    queue.append(later)
+
+    result, _ = _run(timeout_s=30)
+
+    if monitor:  # quiet for 0.6 s, past the 0.2 s limit, but inside the monitor's 2 s
+        assert result.error is None and result.response == "done" and not runs[0].killed
+    else:
+        assert result.error.startswith("grok printed nothing for") and runs[0].killed
+
+
 def test_structured_output_is_held_to_the_schema(cli):
     queue, started = cli
     schema = {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
