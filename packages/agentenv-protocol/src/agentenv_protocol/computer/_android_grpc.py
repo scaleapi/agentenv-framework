@@ -66,9 +66,6 @@ class GrpcBackend:
         event = pb.KeyboardEvent.keydown if down else pb.KeyboardEvent.keyup
         await self._call("sendKey", pb.KeyboardEvent(key=key, eventType=event), DeliveryFailed)
 
-    async def text(self, text: str) -> None:
-        await self._call("sendKey", pb.KeyboardEvent(text=text), DeliveryFailed)
-
     async def status(self) -> Status:
         status = await self._call("getStatus", empty_pb2.Empty())
         return Status(status.version, status.booted,

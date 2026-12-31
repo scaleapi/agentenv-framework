@@ -24,7 +24,7 @@ The page group, for a driver whose screen is a website browser's active tab:
 The phone group, for a driver whose screen is a phone's touch screen:
 
     phone_button(button)                                  one of PHONE_BUTTONS, as the device's own button does
-    phone_open(target)                                    an installed app, by package or launcher label, or a URL
+    phone_open(target)                                    an installed app, by package, or a URL
 
 A page driver's ``capture`` may return its ``Image`` with the ``page`` it shows, read with it, which every frame then
 carries rather than one ``page_state`` reads after.

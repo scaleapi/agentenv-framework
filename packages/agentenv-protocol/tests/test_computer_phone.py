@@ -87,7 +87,7 @@ async def test_the_phone_tools_reach_the_driver_and_a_button_the_card_doesnt_lis
     assert opened.structuredContent["summary"].startswith("Opened com.android.settings")
     assert "frame" in opened.structuredContent
     assert power.isError and "this phone has no power button; it has back, home, recents" in power.content[0].text
-    assert blank.isError and "give an app's package name or label, or a URL" in blank.content[0].text
+    assert blank.isError and "give an app's package name or a URL" in blank.content[0].text
 
 
 @pytest.mark.asyncio

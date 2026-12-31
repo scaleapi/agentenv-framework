@@ -462,14 +462,14 @@ class Tools:
         self,
         ctx: ToolContext,
         target: Annotated[str, Field(
-            description="An installed app, by its package name (com.android.settings) or the label its launcher icon "
-                        "shows (Settings), or a URL, which opens in the app that handles it")],
+            description="An installed app, by its package name (com.android.settings), or a URL, which opens in the "
+                        "app that handles it. To open an app by the label its icon shows, tap the icon")],
         screenshot: Screenshot = False,
     ) -> Annotated[CallToolResult, InputResult]:
         """Open an app, as tapping its launcher icon does, or a link, in the app that handles it."""
         target = target.strip()
         if not target:
-            raise InvalidArgument("give an app's package name or label, or a URL")
+            raise InvalidArgument("give an app's package name or a URL")
         return await _at_latest_frame(self, ctx, "phone_open", (target,), screenshot, f"Opened {target}")
 
 
