@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 SECTION = "[sandbox.providers.boat.config]"
 DEFAULT_API_URL = "https://boat.dev/api/v1"
-CONFIG_KEYS = ("api_key", "api_url")
+CONFIG_KEYS = ("api_key", "api_url", "snapshot")
 
 # boat's sandbox types, smallest first: (type, vCPU, GiB of memory, GB of disk).
 SIZES = (("small", 2, 4, 51), ("default", 4, 8, 51), ("large", 8, 16, 111), ("xlarge", 16, 32, 251))
@@ -39,6 +39,8 @@ class Settings:
 
     api_key: str = field(repr=False)
     api_url: str = DEFAULT_API_URL
+    # A saved snapshot every sandbox starts from, by name or share code; None starts boat's image.
+    snapshot: str | None = None
 
 
 def parse_settings(config: Mapping[str, Any]) -> Settings:
@@ -51,7 +53,11 @@ def parse_settings(config: Mapping[str, Any]) -> Settings:
     api_url = config.get("api_url", DEFAULT_API_URL)
     if not isinstance(api_url, str) or not api_url.strip():
         raise ConfigError(f"{SECTION} 'api_url' must be a non-empty string")
-    return Settings(api_key=api_key.strip(), api_url=api_url.strip().rstrip("/"))
+    snapshot = config.get("snapshot")
+    if snapshot is not None and (not isinstance(snapshot, str) or not snapshot.strip()):
+        raise ConfigError(f"{SECTION} 'snapshot' must be a non-empty string, the name of a saved snapshot")
+    return Settings(api_key=api_key.strip(), api_url=api_url.strip().rstrip("/"),
+                    snapshot=snapshot.strip() if snapshot else None)
 
 
 def sandbox_type(*, cpu: float, memory_mb: int, disk_gb: float) -> str:

@@ -149,7 +149,7 @@ daytona = [
 ]
 # The boat.dev sandbox provider, selected as the built-in `boat` backend.
 boat = [
-    "boat-sdk~=1.13.0",  # sandboxes, labels, hosted ports, detached commands and their output stream validated against 1.13
+    "boat-sdk~=1.15.0",  # sandboxes, labels, hosted ports, network policies, saved snapshots, detached commands and their output stream validated against 1.15
     "urllib3>=2.1.0,<3",  # the SDK's transport, whose errors are what a dropped connection raises
 ]
 # The CoreWeave Sandbox provider, selected as the built-in `coreweave` backend.
