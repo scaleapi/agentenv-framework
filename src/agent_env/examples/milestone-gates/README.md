@@ -59,7 +59,7 @@ Params:
   gates; a small model misreads long logs, so pick a strong one.
 - `trajectory_max_chars`: the most rendered trajectory one judge call gets (600000 by default); the oldest turns before
   the open milestone are cut first.
-- `excerpt_chars` (600), `final_note`, `idle_end` (2; 0 never ends on it). An answer that passes on the hook's own note doesn't count toward `idle_end`: a nudge repeats while its gate keeps failing, and `max_nudges` bounds that.
+- `excerpt_chars` (600), `final_note`, `idle_end` (2; 0 never ends on it). An answer that passes on what the hook's note gave the sim to say (a failing gate's nudge, or the next milestone's line, compared without the note's wrapper or excerpt) doesn't count toward `idle_end`, and it breaks a streak rather than being skipped over: a nudge repeats while its gate keeps failing, and `max_nudges` bounds that.
 - `nudge_note`: how a failing gate's nudge reaches the sim, with `{nudge}` where it goes. The default says the work isn't done and gives the nudge as the line to say (`This isn't done yet. Push the assistant on it by saying something like: "{nudge}"`), so a sim reads a question-shaped nudge as something to ask rather than as its own reaction. `"{nudge}"` passes the bare nudge.
 
 A gate is `{id, nudge, check}`. The check kinds, by the gate types of a multiturn task:

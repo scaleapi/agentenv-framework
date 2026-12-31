@@ -192,6 +192,8 @@ async def _post_turn(turn, spec):
     answer = await turn.ask_user(note=note)
     record = {**entry, "decision": "nudge" if failed else "hold", "note": note, "nudges": state["nudges"] + 1,
               "sim_nudged": _sim_field(turn, "nudged")}
+    if failed:
+        record["relay"] = failed[0]["nudge"]
     return await _after_answer(turn, spec, env, state, record, answer, state["index"])
 
 
@@ -199,17 +201,22 @@ async def _after_answer(turn, spec, env, state, record, answer, expected):
     """Record the sim's answer, follow it to a later milestone if it opened one, and end if it has gone idle."""
     message = _answer_text(answer)
     record["sim_message"] = message[:300]
+    if len(message) > 300:  # the agent gets all of it, so a judge reading what the user asked needs all of it too
+        record["sim_ask"] = message
+    record["relayed"] = _relays(record.get("relay"), message)
     moved = _sim_milestone(turn, spec, message)
     if moved is not None and moved > expected:
         record.update(followed_sim=spec["milestones"][moved]["id"], next_index=moved, wrap_up=False,
                       baselines=await _baselines(env, spec, spec["milestones"][moved]))
     idle = spec["idle_end"]
     # A nudge repeats while its gate keeps failing, and a sim that relays it says the same thing again: that's the
-    # hook's repetition, bounded by max_nudges, not the sim running out of things to say.
-    if idle >= 2 and message.strip() and not _relays(record.get("note"), message):
-        before = [r.get("sim_message") for r in turn.records()
-                  if "sim_message" in r and not _relays(r.get("note"), r["sim_message"])][-(idle - 1):]
-        if len(before) == idle - 1 and all(_same(b, message) for b in before):
+    # hook's repetition, bounded by max_nudges, not the sim running out of things to say. So a relayed answer neither
+    # counts toward the streak nor is skipped over: it breaks it, and the window is always the last idle_end - 1
+    # answers, so two equal answers with a different one between them are never a streak.
+    if idle >= 2 and message.strip() and not record["relayed"]:
+        before = [r for r in turn.records() if "sim_message" in r][-(idle - 1):]
+        if len(before) == idle - 1 and not any(r.get("relayed") for r in before) and all(
+                _same(r["sim_message"], message) for r in before):
             # A hook that asked returns the answer, so the agent gets this message and the next turn ends.
             record["idle"] = True
     turn.record(record)
@@ -381,6 +388,8 @@ async def _advance(turn, spec, env, state, entry, how):
         note = (f"{head} Open {milestones[nxt]['id']} now: send this line: {line}" if line
                 else f"{head} Open {milestones[nxt]['id']} now: send its line.")
         record = {**entry, "decision": how, "next_index": nxt, "baselines": baselines, "note": note}
+        if line:
+            record["relay"] = line
     else:
         let_go = how == "gave_up" or any(r.get("decision") == "gave_up" for r in turn.records())
         final = spec["final_note_gave_up"] if let_go else spec["final_note"]
@@ -419,11 +428,14 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
-def _relays(note: Optional[str], message: str) -> bool:
-    """The sim's message is its note passed on: the note's first line (an excerpt may follow it) is in the message,
-    or the message is in that line."""
-    line, said = (re.sub(r"[^a-z0-9]", "", t.lower()) for t in ((note or "").split("\n", 1)[0], message))
-    return bool(line and said) and (line in said or said in line)
+def _relays(relay: Optional[str], message: str) -> bool:
+    """The sim's message passes on ``relay``, the text the note gave it to say (a failing gate's nudge, or the next
+    milestone's line), compared without the note's wrapper or excerpt: the relay is in the message, or the message is
+    most of the relay. A short reply that happens to sit inside it ("Done.") is the sim's own words."""
+    text, said = (re.sub(r"[^a-z0-9]", "", t.lower()) for t in (relay or "", message))
+    if not (text and said):
+        return False
+    return text in said or (said in text and 2 * len(said) >= len(text))
 
 
 def _same(a: Optional[str], b: str) -> bool:
@@ -776,7 +788,7 @@ def _user_asks(spec: dict, records: list[dict]) -> dict[int, str]:
     asks = {1: spec["milestones"][0]["line"]} if spec["milestones"][0].get("line") else {}
     for r in records:
         if r.get("sim_message"):
-            asks[int(r.get("turn", 0)) + 1] = r["sim_message"]
+            asks[int(r.get("turn", 0)) + 1] = r.get("sim_ask") or r["sim_message"]
     return asks
 
 

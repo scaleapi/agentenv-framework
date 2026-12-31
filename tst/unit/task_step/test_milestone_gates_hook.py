@@ -1228,8 +1228,61 @@ async def test_a_sim_relaying_the_same_nudge_turn_after_turn_is_not_idle():
     await post_turn(t3, PARAMS)
     assert records[-1]["decision"] == "gave_up" or records[-1]["decision"] == "end"  # max_nudges bounds it, not idle
     assert records[-1].get("end") != "sim_idle"
-    assert mg._relays("I don't see the sheet yet.\nYou opened it and saw:\nvendor,status", "i dont see the sheet yet")
+    assert mg._relays("I don't see the sheet yet.", "i dont see the sheet yet")
+    assert mg._relays("I don't see the sheet yet.", "Hm, I don't see the sheet yet. Where is it?")
     assert not mg._relays("I don't see the sheet yet.", "thanks, that's all for now")
+    assert not mg._relays("I don't see the sheet yet.", "sheet")  # a word of it is the sim's own reply
+    assert not mg._relays(None, "I don't see the sheet yet.")
+
+
+@pytest.mark.asyncio
+async def test_a_relayed_answer_between_two_equal_ones_breaks_the_streak():
+    params = copy.deepcopy(PARAMS)
+    params["milestones"][0]["max_nudges"] = 5
+    env, records = Env(world()), []  # no sheet: M1 keeps nudging
+    await post_turn(Turn(env, records, 1, reply="Any update?"), params)
+    await post_turn(Turn(env, records, 2, reply="I don't see the sheet yet."), params)  # relays the nudge
+    assert records[-1]["relayed"] is True and "idle" not in records[-1]
+    await post_turn(Turn(env, records, 3, reply="Any update?"), params)
+    assert "idle" not in records[-1]  # the relayed answer sat between the two, so they weren't in a row
+    assert (await post_turn(Turn(env, records, 4, reply="Any update?"), params))["message"]
+    assert records[-1]["idle"] is True  # now they are
+
+
+@pytest.mark.asyncio
+async def test_the_sims_own_repeated_reply_is_idle_even_when_the_wrapper_has_the_same_word():
+    env, records = Env(world()), []  # the default wrapper says the work "isn't done yet"
+    await post_turn(Turn(env, records, 1, reply="Done."), PARAMS)
+    assert records[-1]["relayed"] is False
+    await post_turn(Turn(env, records, 2, reply="Done."), PARAMS)
+    assert records[-1]["idle"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_nudge_relayed_under_a_custom_wrapper_is_not_idle():
+    params = {**PARAMS, "nudge_note": "Still unfinished:\n{nudge}"}
+    env, records = Env(world()), []
+    for n in (1, 2):
+        await post_turn(Turn(env, records, n, reply="I don't see the sheet yet."), params)
+        assert records[-1]["relayed"] is True and "idle" not in records[-1]
+
+
+@pytest.mark.asyncio
+async def test_the_trajectory_judge_sees_the_users_whole_message_past_300_characters(monkeypatch):
+    seen = []
+
+    async def judge(spec, statement, text, *, model=None, system=mg.JUDGE_SYSTEM, max_chars=40000):
+        seen.append(text)
+        return False, "not yet"
+
+    monkeypatch.setattr(mg, "_judge", judge)
+    long_ask = "Where's the sheet? " + "Some context. " * 30 + "And sort it by monthly cost, highest first."
+    assert len(long_ask) > 300
+    records = []
+    await post_turn(Turn(Env(world()), records, 1, trajectories=TRAJ, reply=long_ask), TRAJ_PARAMS)
+    assert len(records[-1]["sim_message"]) == 300 and records[-1]["sim_ask"] == long_ask
+    await post_turn(Turn(Env(world()), records, 2, trajectories=TRAJ), TRAJ_PARAMS)
+    assert "And sort it by monthly cost, highest first." in seen[-1].split("Turn 2")[1]
 
 
 @pytest.mark.asyncio
