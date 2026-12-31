@@ -23,6 +23,7 @@ AGENTS = {
     "grok-build": ("grok-streaming-json/1", "tst.unit.agents.grok_build.agent", "a2a_server"),
     "hermes": ("hermes-hook-events/1", "tst.unit.agents.hermes.agent", "a2a_server"),
     "letta-code": ("letta-code-events/1", "tst.unit.agents.letta_code.agent", "a2a_server"),
+    "mistral-vibe": ("mistral-vibe-events/1", "tst.unit.agents.mistral_vibe.agent", "a2a_server"),
     "muse-code": ("muse-exec-json/1", "tst.unit.agents.muse_code.agent", "a2a_server"),
     "opencode": ("opencode-events/1", "tst.unit.agents.opencode.agent", "a2a_server"),
     "openhands": ("openhands-events/v1", "tst.unit.agents.openhands.agent", "openhands_agent"),

@@ -61,6 +61,7 @@ IMAGES = {
     "agentenv-grok-build": "src/agent_env/agents/agents/grok-build/Dockerfile",
     "agentenv-hermes": "src/agent_env/agents/agents/hermes/Dockerfile",
     "agentenv-letta-code": "src/agent_env/agents/agents/letta-code/Dockerfile",
+    "agentenv-mistral-vibe": "src/agent_env/agents/agents/mistral-vibe/Dockerfile",
     "agentenv-muse-code": "src/agent_env/agents/agents/muse-code/Dockerfile",
     "agentenv-opencode": "src/agent_env/agents/agents/opencode/Dockerfile",
     "agentenv-openhands": "src/agent_env/agents/agents/openhands/Dockerfile",
@@ -111,7 +112,7 @@ _PUSHES = (["docker", "push"], ["docker", "buildx", "imagetools", "create"])
 _RETRY_WAITS_SECONDS = (30, 60, 120)
 
 # Each image's check, beyond its build: the gateway imports its server, Postgres turns healthy, the sidecars and the
-# browser answer their own commands, Claude Code's, Codex's, Gemini's, Grok Build's, Hermes', Muse Code's, OpenCode's,
+# browser answer their own commands, Claude Code's, Codex's, Gemini's, Grok Build's, Hermes', Mistral Vibe's, Muse Code's, OpenCode's,
 # pi's and Prime Agent's agents run their CLIs and import their servers, Antigravity's imports its server and starts its
 # SDK's harness, which refuses the config it isn't given, OpenHands' imports its server, which loads the OpenHands SDK,
 # Pydantic AI's imports its server, which loads Pydantic AI, Browser Use's loads browser-use in its own environment and
@@ -142,6 +143,8 @@ _SMOKES = {
                         'hermes --version && python -c "import a2a_server"'],
     "agentenv-letta-code": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                             'letta --version && python -c "import a2a_server"'],
+    "agentenv-mistral-vibe": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
+                              'vibe --version && python -c "import a2a_server"'],
     "agentenv-muse-code": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
                            'muse --version && python -c "import a2a_server"'],
     "agentenv-opencode": ["docker", "run", "--rm", "--entrypoint", "sh", "{image}", "-c",
