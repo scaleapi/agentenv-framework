@@ -187,7 +187,7 @@ class Rig:
     def app_write(self, table: str, summary: str = "", *, tool: str = "app_tool", role: Optional[str] = ROLE,
                   trigger_id: Optional[str] = None) -> int:
         """One change to an app's data: by ``role``'s tool call, by trigger ``trigger_id``'s tool action, or, with
-        neither, by nothing the gateway served (a website reached directly). Returns its changelog id."""
+        neither, by no call at all (a site's own background write, say). Returns its changelog id."""
         before = self.changelog[-1]["id"] if self.changelog else 0
         self.changelog.append({"id": before + 1, "timestamp": "2026-11-09T14:00:00", "schema_name": "public",
                                "table_name": table, "operation": "INSERT", "row_id": str(before + 1),
