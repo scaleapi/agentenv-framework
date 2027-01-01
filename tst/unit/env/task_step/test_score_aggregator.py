@@ -42,6 +42,60 @@ class TestAllPassAggregator:
         assert aggregate_score(results, ScoreAggregator.ALL_PASS) == 0.0
 
 
+class TestWeightedAverageAggregator:
+    def test_weighted_average_and_negative_penalty(self):
+        results = [
+            {"id": "a", "score": 1.0, "weight": 2.0},
+            {"id": "b", "score": 0.5, "weight": 2.0},
+            {"id": "penalty", "score": 0.0, "weight": -1.0},
+        ]
+        assert aggregate_score(results, ScoreAggregator.WEIGHTED_AVERAGE) == pytest.approx(0.5)
+
+    def test_tiny_positive_weight_with_penalty_clamps_to_zero(self):
+        results = [
+            {"id": "a", "score": 0.5, "weight": 1e-320},
+            {"id": "penalty", "score": 0.0, "weight": -1.0},
+        ]
+        assert aggregate_score(results, ScoreAggregator.WEIGHTED_AVERAGE) == 0.0
+
+    @pytest.mark.parametrize(
+        "bad_score",
+        [float("nan"), float("inf"), float("-inf"), "NaN", "inf", "1e999", 10**400, True, "bad"],
+    )
+    @pytest.mark.parametrize("weight", [1.0, -1.0, 0.0])
+    def test_non_finite_or_invalid_score_raises(self, bad_score, weight):
+        results = [
+            {"id": "fail", "score": 0.0, "weight": 1.0},
+            {"id": "bad", "score": bad_score, "weight": weight},
+        ]
+        with pytest.raises(ValueError, match="Criterion score must be a finite number"):
+            aggregate_score(results, ScoreAggregator.WEIGHTED_AVERAGE)
+
+    @pytest.mark.parametrize(
+        "bad_weight",
+        [float("nan"), float("inf"), float("-inf"), "NaN", "inf", "1e999", 10**400, True, "bad"],
+    )
+    def test_non_finite_or_invalid_weight_raises(self, bad_weight):
+        results = [
+            {"id": "pass", "score": 1.0, "weight": 1.0},
+            {"id": "fail", "score": 0.0, "weight": bad_weight},
+        ]
+        with pytest.raises(ValueError, match="Criterion weight must be a finite number"):
+            aggregate_score(results, ScoreAggregator.WEIGHTED_AVERAGE)
+
+    @pytest.mark.parametrize(
+        "results",
+        [
+            [{"id": "a", "score": 0.0, "weight": 1e308}, {"id": "b", "score": 1.0, "weight": 1e308}],
+            [{"id": "a", "score": 1e308, "weight": 10.0}],
+            [{"id": "a", "score": 1.0, "weight": 1.0}, {"id": "b", "score": -1e308, "weight": -10.0}],
+        ],
+    )
+    def test_overflow_during_accumulation_raises(self, results):
+        with pytest.raises(ValueError, match="overflowed to a non-finite value"):
+            aggregate_score(results, ScoreAggregator.WEIGHTED_AVERAGE)
+
+
 def _criteria(ids: list[str]) -> list[dict]:
     return [{"id": cid, "title": f"Test {cid}"} for cid in ids]
 
